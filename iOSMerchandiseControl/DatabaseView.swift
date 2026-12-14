@@ -4417,7 +4417,13 @@ struct DatabaseView: View {
                 })
                 request.fetchLimit = 2
                 let matching = try context.fetch(request)
-                if matching.count == 1 { productToEdit = matching[0] }
+                if matching.count == 1 {
+                    productToEdit = matching[0]
+                    #if DEBUG
+                    Task144RootObservation.recordEditorCutover("cutover-editor-restored", "current.\(mountedPresentationID == generationController.presentationID)",
+                        callsite: "DatabaseView.restoreLocalPresentation")
+                    #endif
+                }
             } catch {
                 // A vanished/ambiguous target cannot rebind an old model or
                 // authorize a Save in a different generation.

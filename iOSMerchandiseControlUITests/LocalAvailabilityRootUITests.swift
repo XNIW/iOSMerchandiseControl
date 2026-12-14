@@ -25,6 +25,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
 
     func testRealRootRemainsUsableWithHeldRecoveryAndPreservesSavedAndUnsavedIntentAcrossCutover() {
+        app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_EDITOR_CUTOVER"] = "1"
         app.launch()
         XCTAssertTrue(app.staticTexts["task144.controlled.held"].waitForExistence(timeout: 20),
                       "The real recovery RPC must enter its held boundary before business input")
@@ -41,6 +42,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 5)); row.tap()
         let name = app.textFields["task144.product.name"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
+        // The first edit can also open below the keyboard's future viewport.
+        positionNameInEditorViewport(name)
         replaceText(in: name, with: "Saved before network release")
         assertHeldBoundary()
         app.buttons["Save"].tap()
@@ -88,6 +91,13 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                       "Only the current record's verified operation ACK may confirm the public Save")
         XCTAssertEqual(search.value as? String, "LOCAL-ROOT")
         XCTAssertTrue(app.tabBars.buttons["Database"].isSelected)
+        // Capture the existing readback before the controlled app process restarts.
+        if let readback = app.buttons["task144.controlled.release"].value as? String {
+            let trace = XCTAttachment(string: readback)
+            trace.name = "Task144 editor cutover bounded observations"
+            trace.lifetime = .keepAlways
+            add(trace)
+        }
         app.terminate(); app.launch()
         let reopened = app.staticTexts["task144.controlled.reopened"].waitForExistence(timeout: 20)
         if !reopened { captureControlledAutomaticReadback() }

@@ -38,6 +38,9 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     private static let observesScopeRevalidation = ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_FIXTURE"]
         .flatMap(UUID.init(uuidString:)) != nil
         && ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_OBSERVE_SCOPE"] == "1"
+    private static let observesEditorCutover = ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_FIXTURE"]
+        .flatMap(UUID.init(uuidString:)) != nil
+        && ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_OBSERVE_EDITOR_CUTOVER"] == "1"
     private static let shared = Task144RootObservation()
     private let lock = NSLock()
     private var sequence = 0
@@ -46,7 +49,17 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     private var dropped = 0
 
     static func record(_ kind: String, _ closedFacts: String, callsite: String = #function) {
-        guard enabled || (observesScopeRevalidation && kind == "scope-revalidate-denied") else { return }
+        guard enabled || (observesScopeRevalidation && kind == "scope-revalidate-denied")
+                || (observesEditorCutover && kind == "fixture-recovery-value") else { return }
+        append(kind, closedFacts, callsite: callsite)
+    }
+
+    static func recordEditorCutover(_ kind: String, _ closedFacts: @autoclosure () -> String, callsite: String) {
+        guard observesEditorCutover else { return }
+        append(kind, closedFacts(), callsite: callsite)
+    }
+
+    private static func append(_ kind: String, _ closedFacts: String, callsite: String) {
         let buffer = shared
         buffer.lock.lock()
         let key = kind + ":" + callsite
@@ -65,7 +78,7 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     }
 
     static func snapshotAtRealRender() -> String {
-        guard enabled || observesScopeRevalidation else { return "" }
+        guard enabled || observesScopeRevalidation || observesEditorCutover else { return "" }
         let buffer = shared
         buffer.lock.lock(); defer { buffer.lock.unlock() }
         return ";task144.observation.cached-at-real-render;dropped.\(buffer.dropped);"
@@ -545,6 +558,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     else if let returned = completedAutomaticRecoverySummary,
                             let published = awaitingAutomaticResumeManifest {
                         activated = automaticRecoveryCompletionIsCurrent(returned, manifest: published)
+                        Task144RootObservation.recordEditorCutover("cutover-terminal-check", "ready.\(activated)",
+                            callsite: "Task144.startIfNeeded")
                         if activated { facts.insert("task144.controlled.activated") }
                     } else { activated = false }
                     if activated {
@@ -654,6 +669,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     }
 
     private func observeAutomaticRecoverySummary(ownerUserID: UUID, summary: SyncRecoverySnapshotPullSummary) {
+        Task144RootObservation.recordEditorCutover("cutover-recovery-summary", "branch.received.completed.\(summary.completedRecoveryJournal)",
+            callsite: "Task144.observeAutomaticRecoverySummary")
         guard ownerUserID == owner, summary.completedRecoveryJournal,
               let manifest = awaitingAutomaticResumeManifest ?? controller.activeManifest,
               controller.activeManifest == manifest,
@@ -662,6 +679,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         // Retain only the real returned value here. The existing wait loop must
         // independently admit current scope/body/finalization before any fact.
         completedAutomaticRecoverySummary = summary
+        Task144RootObservation.recordEditorCutover("cutover-recovery-summary", "branch.accepted",
+            callsite: "Task144.observeAutomaticRecoverySummary")
     }
 
     private func recordSetupFailure(_ error: Error, stage: SetupStage) {
