@@ -7,6 +7,7 @@ on:
       - "contracts/**"
       - "iOSMerchandiseControl/**"
       - "iOSMerchandiseControlTests/**"
+      - "iOSMerchandiseControlUITests/**"
   push:
     branches: [main]
     paths:
@@ -14,6 +15,7 @@ on:
       - "contracts/**"
       - "iOSMerchandiseControl/**"
       - "iOSMerchandiseControlTests/**"
+      - "iOSMerchandiseControlUITests/**"
   workflow_dispatch:
     inputs:
       task144_a_campaign:
