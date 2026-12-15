@@ -3338,7 +3338,7 @@ extension Task103CrossPlatformAcceptanceTests {
             throw LocalBackendError.unexpectedBackend
         }
         guard let phase = environment["TASK146_LOCAL_BACKEND_PHASE"],
-              ["publish", "read-peer", "stale-scope"].contains(phase),
+              ["publish", "read-peer", "read-admin", "stale-scope"].contains(phase),
               let runID = environment["TASK146_LOCAL_BACKEND_RUN_ID"],
               runID.range(of: "^[a-z0-9-]{1,24}$", options: .regularExpression) != nil else {
             throw LocalBackendError.invalidPhase
@@ -3452,16 +3452,22 @@ extension Task103CrossPlatformAcceptanceTests {
             XCTAssertEqual(rows.first?.retailPrice, 12_345)
             XCTAssertEqual(rows.first?.stockQuantity, 12.375)
         } else {
-            let rows = try await localBackendProduct(provider: provider, barcode: "ECO1215-ANDROID-\(runID)", shopID: shop.shopID)
+            let readsAdminUpdate = phase == "read-admin"
+            let productPrefix = readsAdminUpdate ? "ECO1215-IOS" : "ECO1215-ANDROID"
+            let rows = try await localBackendProduct(
+                provider: provider, barcode: "\(productPrefix)-\(runID)", shopID: shop.shopID
+            )
             XCTAssertEqual(rows.count, 1)
             let peer = try XCTUnwrap(rows.first)
+            let supplierID = try XCTUnwrap(peer.supplierID)
+            let categoryID = try XCTUnwrap(peer.categoryID)
             let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner)
             let catalog = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
                 // A new shop-scoped product can still reference mapped legacy lookups.
                 // Use the canonical lookup methods, which keep owner and shop checks.
                 let products = try await adapter.fetchCatalogByIDs(supplierIDs: [], categoryIDs: [], productIDs: [peer.id])
-                let suppliers = try await adapter.fetchSuppliersByIDs(Set([peer.supplierID].compactMap { $0 }))
-                let categories = try await adapter.fetchCategoriesByIDs(Set([peer.categoryID].compactMap { $0 }))
+                let suppliers = try await adapter.fetchSuppliersByIDs([supplierID])
+                let categories = try await adapter.fetchCategoriesByIDs([categoryID])
                 return RemoteSnapshot(suppliers: suppliers, categories: categories, products: products.products, prices: [])
             }
             let product = try XCTUnwrap(catalog.products.first)
@@ -3477,11 +3483,11 @@ extension Task103CrossPlatformAcceptanceTests {
             let result = try service.apply(plan: plan, context: context)
             XCTAssertEqual(result.inserted, 1)
             let local = try XCTUnwrap(try ModelContext(container).fetch(FetchDescriptor<Product>()).first)
-            XCTAssertEqual(local.productName, "Android cross-platform")
-            XCTAssertEqual(local.retailPrice, 8_711)
-            XCTAssertEqual(local.stockQuantity, 4.125)
-            XCTAssertEqual(local.supplier?.remoteID, peer.supplierID)
-            XCTAssertEqual(local.category?.remoteID, peer.categoryID)
+            XCTAssertEqual(local.productName, readsAdminUpdate ? "cross iOS updated via Admin" : "Android cross-platform")
+            XCTAssertEqual(local.retailPrice, readsAdminUpdate ? 6_751 : 8_711)
+            XCTAssertEqual(local.stockQuantity, readsAdminUpdate ? 8.375 : 4.125)
+            XCTAssertEqual(local.supplier?.remoteID, supplierID)
+            XCTAssertEqual(local.category?.remoteID, categoryID)
         }
     }
 
