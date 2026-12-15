@@ -239,15 +239,16 @@ final class ProductImageSharedContractTests: XCTestCase {
         let scanHeader: [UInt8] = [
             0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00
         ]
-        return Data(
-            [0xff, 0xd8]
-                + scanHeader
-                + [0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33]
-                + [0xff, 0xfe, 0x00, 0x06] + Array("note".utf8)
-                + scanHeader
-                + [0x44, 0xff, 0x00, 0x55]
-                + [0xff, 0xed, 0x00, 0x06] + Array("8BIM".utf8)
-                + [0xff, 0xd9]
-        )
+        var image = Data([0xff, 0xd8])
+        image.append(contentsOf: scanHeader)
+        image.append(contentsOf: [0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33])
+        image.append(contentsOf: [0xff, 0xfe, 0x00, 0x06])
+        image.append(contentsOf: "note".utf8)
+        image.append(contentsOf: scanHeader)
+        image.append(contentsOf: [0x44, 0xff, 0x00, 0x55])
+        image.append(contentsOf: [0xff, 0xed, 0x00, 0x06])
+        image.append(contentsOf: "8BIM".utf8)
+        image.append(contentsOf: [0xff, 0xd9])
+        return image
     }
 }

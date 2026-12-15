@@ -15943,7 +15943,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         var lastScope: Task126VerifiedOwnerStoreScope?
         let group = kind == "save" ? (recovery ? 4 : 3) : (recovery ? 8 : 7)
         do {
-        try await recorder.measure(group: group, kind: kind, condition: recovery ? "recovery" : "idle", operation: {
+        let operation: () async throws -> Void = {
             // A pre-engine failure must never inherit observations from an earlier sample.
             lastRun = nil
             lastScope = nil
@@ -16005,7 +16005,8 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     }
                 }
             }
-        }, verify: {
+        }
+        let verify: () throws -> [String: Any] = {
             if recovery { try requireHeldRecovery() }
             if usesFacadeAdmission {
                 guard let heldTransport = facadeHeldTransport, let heldCounts = facadeHeldCounts,
@@ -16032,7 +16033,8 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     "reconciliation_calls": remote.reconciliationFetchCallCount,
                     "targeted_catalog_calls": remote.catalogFetchCallCount,
                     "recovery_page_held": recovery && recoveryProbe.entered && recoveryProbe.waiting && !recoveryProbe.finished]
-        }, diagnostics: {
+        }
+        let diagnostics: () -> [String: Any] = {
             // Keep G07/Save diagnostics; G08 identifies the separate facade admission series.
             // All inspection is after the recorded end and before failure cleanup releases the hold.
             var scopeCurrent = false
@@ -16096,7 +16098,9 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                 ]) { _, new in new }
             }
             return snapshot
-        })
+        }
+        try await recorder.measure(group: group, kind: kind, condition: recovery ? "recovery" : "idle",
+                                   operation: operation, verify: verify, diagnostics: diagnostics)
         if usesFacadeAdmission { try requireFacadeFlight(await observeSharedFlight()) }
         } catch {
             if usesFacadeAdmission { await stopFacadeRecovery() }
