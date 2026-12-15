@@ -385,9 +385,19 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
         if let controller, let generation = continuationGeneration,
            generation.checkpoint.maxEventID == watermarkBefore,
            let verifier = eventFetcher as? any ShopScopedIncrementalNoWorkVerifying {
-            let noEvents = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
-                try await verifier.hasNoEvents(ownerUserID: ownerUserID, scope: scope,
-                    watermark: watermarkBefore, baselineCheckpoint: generation.checkpoint)
+            let noEvents: Bool
+            do {
+                noEvents = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                    try await verifier.hasNoEvents(ownerUserID: ownerUserID, scope: scope,
+                        watermark: watermarkBefore, baselineCheckpoint: generation.checkpoint)
+                }
+            } catch ShopSyncRecoveryContractError.fullRecoveryRequired {
+                try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults)
+                var summary = SyncIncrementalPullSummary.noWork(watermark: watermarkBefore)
+                summary.requiresFullRecoveryReason = "sync_event_backend_requires_full_recovery"
+                summary.eventPageFetchMs = mcNowMillis() - eventFetchStarted
+                summary.totalElapsedMs = mcNowMillis() - totalStarted
+                return summary
             }
             try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults)
             if noEvents {
@@ -417,6 +427,7 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
                 }
             } catch {
                 guard let reason = boundedRecoveryReason(for: error) else { throw error }
+                try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults)
                 var summary = SyncIncrementalPullSummary(
                     syncType: .eventIncremental,
                     eventsFetched: scopedEvents.count,

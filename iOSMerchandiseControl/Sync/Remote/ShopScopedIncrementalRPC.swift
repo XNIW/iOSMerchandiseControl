@@ -739,6 +739,12 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ShopSyncRecoveryContractError {
+            guard try await remote.authenticatedUserID() == ownerUserID else {
+                throw ShopSyncRecoveryContractError.authenticationChanged
+            }
+            try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaultsBox.value)
+            throw error
         } catch let error as DecodingError {
             throw await remote.mapDecodingError(error)
         } catch let error as PostgrestError {

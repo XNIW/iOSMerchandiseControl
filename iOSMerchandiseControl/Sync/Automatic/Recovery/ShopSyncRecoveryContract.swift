@@ -767,6 +767,8 @@ struct SupabaseShopSyncRecoveryRPCTransport: ShopSyncRecoveryRPCTransporting {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ShopSyncRecoveryContractError {
+            throw error
         } catch let error as AutomaticSyncFailure {
             throw error
         } catch let error as DecodingError {
