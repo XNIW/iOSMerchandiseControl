@@ -150,7 +150,7 @@ struct ContentView: View {
     @State private var runtimePresentationID: String?
     @State private var rootIndicatorState: SyncRootPresentationState = .hidden
     @State private var fallbackSelectedTab = Self.initialSelectedTab()
-    @State private var openedTabs: Set<Int>
+    @State private var openedTabs: Set<Int> = []
     @State private var hasAdmittedBusinessNavigation = false
     private let selectedTabOverride: Binding<Int>?
     private var selectedTab: Int {
@@ -223,7 +223,6 @@ struct ContentView: View {
         _foregroundActivityCenter = StateObject(wrappedValue: foregroundActivityCenterOverride ?? ForegroundCloudWorkflowActivityCenter())
         _workbookPreparation = StateObject(wrappedValue: workbookPreparationOverride ?? LocalWorkbookPreparation())
         self.selectedTabOverride = selectedTabOverride
-        _openedTabs = State(initialValue: [selectedTabOverride?.wrappedValue ?? Self.initialSelectedTab()])
         _syncStateStore = StateObject(wrappedValue: syncStateOverride ?? SyncStateStore(storeGenerationController: storeGenerationController))
         _shopContextStore = StateObject(
             wrappedValue: shopContextOverride ?? ShopContextStore(
@@ -749,7 +748,7 @@ struct ContentView: View {
         }
         // Mount the visible section first. A visited section stays mounted so
         // switching tabs keeps its navigation, workbook and editor state.
-        .onChange(of: selectedTab) { _, tab in openedTabs.insert(tab) }
+        .onChange(of: selectedTab, initial: true) { _, tab in openedTabs.insert(tab) }
         #if DEBUG
         .background {
             if Task146T19TabObservation.enabled {

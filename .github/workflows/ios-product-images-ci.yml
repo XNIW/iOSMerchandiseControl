@@ -987,7 +987,8 @@ jobs:
           print("Sensitive-scan report and log verified")
           PY
 
-      - name: Record final native disk postflight
+      - &record_native_disk_postflight
+        name: Record final native disk postflight
         if: ${{ always() }}
         run: |
           python3 - <<'PY'
@@ -1013,11 +1014,12 @@ jobs:
           assert row['status']!='BLOCKED_DISK_SPACE','native postflight below reserve'
           PY
 
-      - name: Preserve final native disk receipt
+      - &preserve_native_disk_postflight
+        name: Preserve final native disk receipt
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: task146-native-postflight-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: task146-native-postflight-${{ matrix.shard || 'release' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/task146-native-postflight.json
           if-no-files-found: error
           retention-days: 1
@@ -1038,6 +1040,9 @@ jobs:
           -destination "generic/platform=iOS Simulator"
           ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
           CODE_SIGNING_ALLOWED=NO build
+
+      - *record_native_disk_postflight
+      - *preserve_native_disk_postflight
 
   complete-coverage:
     if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}

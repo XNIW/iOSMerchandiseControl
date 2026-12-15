@@ -171,8 +171,6 @@ struct EditProductView: View {
                 }
             }
 
-            productImageSection
-
             Section(L("product.section.main")) {
                 TextField(L("product.field.barcode"), text: $barcode, selection: selectionBinding(for: .barcode))
                     .focused($focusedField, equals: .barcode)
@@ -204,6 +202,8 @@ struct EditProductView: View {
                     .submitLabel(.next)
                     .accessibilityLabel(Text(L("product.field.second_name")))
             }
+
+            productImageSection
 
             Section(L("product.section.warehouse")) {
                 TextField(L("product.field.stock_quantity"), text: $stockQuantity, selection: selectionBinding(for: .stockQuantity))

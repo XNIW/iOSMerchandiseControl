@@ -300,10 +300,7 @@ struct OptionsView: View {
             cloudCheckRequestTask?.cancel()
             cloudCheckRequestTask = nil
         }
-        .task(id: supabaseAuthViewModel.sessionInfo?.userID) {
-            refreshOptionsSummaryProvider()
-        }
-        .onChange(of: supabaseAuthViewModel.isSignedIn) { _, _ in
+        .onChange(of: summaryAuthSnapshot) { _, _ in
             refreshOptionsSummaryProvider()
         }
         .onChange(of: shopContextStore.context) { _, _ in
@@ -770,10 +767,7 @@ struct OptionsView: View {
         guard modelGenerationIsCurrent(), syncSummaryProvider.isAccountDecisionCurrent(
             context: modelContext,
             localOwnerUserID: supabaseAuthViewModel.localMutationOwnerUserID,
-            authSnapshot: OptionsSyncAuthSnapshot(
-                isSignedIn: supabaseAuthViewModel.isSignedIn,
-                userID: supabaseAuthViewModel.sessionInfo?.userID
-            )
+            authSnapshot: summaryAuthSnapshot
         ) else { return nil }
         return syncSummaryProvider.accountSyncDecision
     }
@@ -1066,6 +1060,11 @@ struct OptionsView: View {
                 accountReplacementError = error.localizedDescription
             }
         }
+    }
+
+    private var summaryAuthSnapshot: OptionsSyncAuthSnapshot {
+        OptionsSyncAuthSnapshot(isSignedIn: supabaseAuthViewModel.isSignedIn,
+                                userID: supabaseAuthViewModel.sessionInfo?.userID)
     }
 
     private func refreshOptionsSummaryProvider() {

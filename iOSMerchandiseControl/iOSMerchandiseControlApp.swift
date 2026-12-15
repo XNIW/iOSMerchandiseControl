@@ -1,7 +1,17 @@
 import Auth
+import Observation
 import Supabase
 import SwiftUI
 import SwiftData
+
+@Observable
+private final class RootTabSelection {
+    var value: Int
+
+    init(initialTab: Int) {
+        value = initialTab
+    }
+}
 
 @main
 struct iOSMerchandiseControlApp: App {
@@ -14,7 +24,7 @@ struct iOSMerchandiseControlApp: App {
     @StateObject private var excelSession: ExcelSessionViewModel
     @StateObject private var workbookPreparation: LocalWorkbookPreparation
     @StateObject private var foregroundActivityCenter: ForegroundCloudWorkflowActivityCenter
-    @State private var selectedTab = 0
+    @State private var tabSelection: RootTabSelection
     @StateObject private var localAuthorizationRevisionState = LocalAuthorizationRevisionState()
     @StateObject private var localRootPresentationState: LocalRootPresentationState
     private let supabaseTransportClient: SupabaseTransportClient?
@@ -49,7 +59,7 @@ struct iOSMerchandiseControlApp: App {
         let isTask140UITest = false
         #endif
         let initialTab = ContentView.initialSelectedTab()
-        _selectedTab = State(initialValue: initialTab)
+        _tabSelection = State(initialValue: RootTabSelection(initialTab: initialTab))
         let dependencies: SupabaseAppDependencies
         let bootstrap: SyncStoreBootstrap
         let normalDependencies = { () -> (SupabaseAppDependencies, SyncStoreBootstrap) in
@@ -148,6 +158,13 @@ struct iOSMerchandiseControlApp: App {
         #endif
     }
 
+    // Reading the selection belongs to the tab views. Keep the shared
+    // reference here so opening the store can hand off the same selection.
+    private var tabBinding: Binding<Int> {
+        @Bindable var selection = tabSelection
+        return $selection.value
+    }
+
     var body: some Scene {
         #if DEBUG
         let cost = Task144RootObservation.beginCachedCatalogBodyObservation("app-scene-body-inclusive")
@@ -158,7 +175,7 @@ struct iOSMerchandiseControlApp: App {
                 openedRoot(controller)
             }, pending: {
                 SyncStoreOpeningShell(bootstrap: storeBootstrap, preparation: workbookPreparation,
-                    session: excelSession, selectedTab: $selectedTab)
+                    session: excelSession, selectedTab: tabBinding)
             })
             .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
             .modifier(LocalWorkbookImportHost(preparation: workbookPreparation, session: excelSession,
@@ -169,7 +186,8 @@ struct iOSMerchandiseControlApp: App {
             .task { storeBootstrap.startIfNeeded() }
             .onOpenURL { url in
                 if url.isFileURL {
-                    selectedTab = 0; workbookPreparation.load([url], session: excelSession)
+                    tabSelection.value = 0
+                    workbookPreparation.load([url], session: excelSession)
                 } else { _ = supabaseAuthViewModel.handleOpenURL(url) }
             }
             .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { userActivity in
@@ -258,7 +276,7 @@ struct iOSMerchandiseControlApp: App {
                 syncStateOverride: controlledSyncState,
                 catalogConflictResolutionServiceOverride: controlledConflictResolutionService,
                 excelSessionOverride: excelSession, foregroundActivityCenterOverride: foregroundActivityCenter,
-                selectedTabOverride: $selectedTab, storeGenerationController: controller,
+                selectedTabOverride: tabBinding, storeGenerationController: controller,
                 workbookPreparationOverride: workbookPreparation
             )
             .environment(\.localRootPresentationState, localRootPresentationState)
