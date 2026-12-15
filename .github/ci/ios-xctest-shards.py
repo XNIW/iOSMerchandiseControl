@@ -231,8 +231,10 @@ def test_cases(value):
                 found.append((selector, node['result']))
                 if node['result'] == 'Skipped':
                     prefix = 'Test skipped - '
+                    # Xcode 27 reports skip reasons as Skip Message; older
+                    # result bundles report the same text as Failure Message.
                     reasons = [child['name'][len(prefix):].strip() for child in node.get('children', [])
-                               if child.get('nodeType') == 'Failure Message'
+                               if child.get('nodeType') in {'Failure Message', 'Skip Message'}
                                and child.get('name', '').startswith(prefix)]
                     if len(reasons) == 1 and reasons[0]:
                         skip_reasons[selector] = reasons[0]

@@ -32,6 +32,31 @@ def job(shard, attempt=1, **overrides):
     }, **overrides)
 
 
+class XCTestResultExportTests(unittest.TestCase):
+    def test_skip_reasons_from_supported_xcode_exports(self):
+        test = {
+            'nodeType': 'Test Case', 'nodeIdentifier': 'ExampleTests/testCore()',
+            'result': 'Skipped',
+        }
+        bundle = {'nodeType': 'UI test bundle', 'name': 'iOSMerchandiseControlUITests', 'children': [test]}
+        reason = 'Requires explicit test environment admission.'
+        cases = (
+            ([{'nodeType': 'Failure Message', 'name': 'Test skipped - ' + reason}], True),
+            ([{'nodeType': 'Skip Message', 'name': 'Test skipped - ' + reason}], True),
+            ([{'nodeType': 'Skip Message', 'name': 'Test skipped - '}], False),
+            ([
+                {'nodeType': 'Failure Message', 'name': 'Test skipped - ' + reason},
+                {'nodeType': 'Skip Message', 'name': 'Test skipped - conflicting reason'},
+            ], False),
+        )
+        for children, valid in cases:
+            with self.subTest(children=children):
+                test['children'] = children
+                exported, reasons = CI['test_cases'](bundle)
+                self.assertEqual(exported, {SHARDS['ui-core']: 'Skipped'})
+                self.assertEqual(reasons, {SHARDS['ui-core']: reason} if valid else {})
+
+
 class CoverageReceiptTests(unittest.TestCase):
     def setUp(self):
         suite = tempfile.TemporaryDirectory()
