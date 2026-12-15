@@ -5428,8 +5428,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         options.tap()
         // SwiftUI propagates the card ID to status and count Text descendants.
         // Reveal the exact public Products row attested by this one-product fixture.
-        let summaryRows = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label == %@",
-            "options.local-database-summary", "Products, 1"))
+        let summaryPredicate = NSPredicate(format: "identifier == %@ AND label == %@",
+            "options.local-database-summary", "Products, 1")
+        let summaryRows = app.staticTexts.matching(summaryPredicate)
         let summary = summaryRows.firstMatch
         let sync = app.descendants(matching: .any).matching(identifier: "options.sync-business-summary").firstMatch
         let form = try c3OptionsForm(stage: "C3-A", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
@@ -5439,7 +5440,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable,
             stage: "C3-actual-qualified-A-cloud-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         let admittedSyncAX = sync.debugDescription
-        try c3OptionsReveal(summary, form: form, stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"], velocity: .slow, halfStepFraction: 0.45)
+        // Search the admitted Form during the drag. The app-wide query still qualifies the revealed row.
+        try c3OptionsReveal(form.staticTexts.matching(summaryPredicate).firstMatch, form: form,
+            stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"], velocity: .slow, halfStepFraction: 0.45)
         try scopeRequire(summary.waitForExistence(timeout: 10) && summaryRows.count == 1 && summary.isHittable,
             stage: "C3-actual-qualified-A-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         try c3RequireLocalSummaryValues(form,
@@ -5515,7 +5518,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try c3OptionsReveal(sync, form: returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"], velocity: .fast)
         try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable && !unavailable.exists,
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
-        try c3OptionsReveal(summary, form: returnedForm, stage: "C3-return-A-local", downstream: ["qualified-summary-return"], velocity: .slow, halfStepFraction: 0.45)
+        try c3OptionsReveal(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
+            stage: "C3-return-A-local", downstream: ["qualified-summary-return"], velocity: .slow, halfStepFraction: 0.45)
         try scopeRequire(summary.waitForExistence(timeout: 10) && summary.isHittable && !unavailable.exists,
             stage: "C3-current-A-summary-return", downstream: ["qualified-summary-return"])
         try c3RequireLocalSummaryValues(returnedForm,
