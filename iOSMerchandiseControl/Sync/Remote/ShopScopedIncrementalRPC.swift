@@ -550,7 +550,7 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             }
         }
         let checkpoint = try await ShopSyncRecoveryRemoteAdapter(
-            transport: SupabaseShopSyncRecoveryRPCTransport(remote: remote),
+            transport: SupabaseShopSyncRecoveryRPCTransport(remote: remote, recognizesCheckpointScopeFenceChange: true),
             defaults: defaultsBox.value
         ).checkpoint(
             ownerUserID: ownerUserID,
@@ -585,10 +585,17 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             data = try await remote.boundedRPC(
                 function,
                 parameters: parameters,
-                maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes
+                maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes,
+                recognizesScopeFenceChange: true
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ShopSyncRecoveryContractError {
+            guard try await remote.authenticatedUserID() == ownerUserID else {
+                throw ShopSyncRecoveryContractError.authenticationChanged
+            }
+            try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaultsBox.value)
+            throw error
         } catch let error as DecodingError {
             throw await remote.mapDecodingError(error)
         } catch let error as PostgrestError {

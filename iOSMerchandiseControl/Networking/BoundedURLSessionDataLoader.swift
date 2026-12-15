@@ -10,17 +10,20 @@ nonisolated enum BoundedHTTPBodyError: Error, Equatable, Sendable {
 /// chunked/unknown-length responses are bounded on every delegate callback.
 nonisolated enum BoundedURLSessionDataLoader {
     typealias ResponseValidator = @Sendable (HTTPURLResponse) throws -> Void
+    typealias ErrorBodyPolicy = @Sendable (HTTPURLResponse) -> (limit: Int, failure: any Error)?
 
     static func data(
         for request: URLRequest,
         configuration: URLSessionConfiguration,
         maximumBytes: Int,
+        errorBodyPolicy: ErrorBodyPolicy? = nil,
         validateResponse: @escaping ResponseValidator
     ) async throws -> (Data, HTTPURLResponse) {
         let loader = Loader(
             request: request,
             configuration: configuration,
             maximumBytes: maximumBytes,
+            errorBodyPolicy: errorBodyPolicy,
             validateResponse: validateResponse
         )
         return try await loader.load()
@@ -33,6 +36,7 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
         var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
         var data = Data()
         var response: HTTPURLResponse?
+        var errorBody: (limit: Int, failure: any Error)?
         var task: URLSessionDataTask?
         var pendingResult: Result<(Data, HTTPURLResponse), Error>?
         var finished = false
@@ -44,6 +48,7 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
     private let maximumBytes: Int
     private let request: URLRequest
     private var state = State()
+    private let errorBodyPolicy: BoundedURLSessionDataLoader.ErrorBodyPolicy?
     private let validateResponse: BoundedURLSessionDataLoader.ResponseValidator
     private lazy var session = URLSession(
         configuration: configuration,
@@ -55,11 +60,13 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
         request: URLRequest,
         configuration: URLSessionConfiguration,
         maximumBytes: Int,
+        errorBodyPolicy: BoundedURLSessionDataLoader.ErrorBodyPolicy?,
         validateResponse: @escaping BoundedURLSessionDataLoader.ResponseValidator
     ) {
         self.request = request
         self.configuration = configuration
         self.maximumBytes = max(0, maximumBytes)
+        self.errorBodyPolicy = errorBodyPolicy
         self.validateResponse = validateResponse
     }
 
@@ -114,12 +121,14 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
                 throw ProductImageError.invalidResponse
             }
             try validateResponse(http)
-            try validateContentLength(http)
+            let errorBody = errorBodyPolicy?(http)
+            lock.withLock { state.errorBody = errorBody }
+            try validateContentLength(http, limit: min(maximumBytes, errorBody?.limit ?? maximumBytes))
             lock.withLock { state.response = http }
             completionHandler(.allow)
         } catch {
             completionHandler(.cancel)
-            complete(.failure(error))
+            failRead(error)
         }
     }
 
@@ -128,15 +137,15 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        let overflow = lock.withLock { () -> Bool in
-            let remaining = maximumBytes - state.data.count
-            guard data.count <= remaining else { return true }
+        let overflow = lock.withLock { () -> BoundedHTTPBodyError? in
+            let limit = min(maximumBytes, state.errorBody?.limit ?? maximumBytes)
+            guard data.count <= limit - state.data.count else { return .responseTooLarge(limit: limit) }
             state.data.append(data)
-            return false
+            return nil
         }
-        if overflow {
+        if let overflow {
+            failRead(overflow)
             dataTask.cancel()
-            complete(.failure(BoundedHTTPBodyError.responseTooLarge(limit: maximumBytes)))
         }
     }
 
@@ -146,12 +155,7 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
         didCompleteWithError error: Error?
     ) {
         if let error {
-            if (error as? URLError)?.code == .cancelled,
-               lock.withLock({ state.cancelled }) {
-                complete(.failure(CancellationError()))
-            } else {
-                complete(.failure(error))
-            }
+            failRead(error)
             return
         }
         let result = lock.withLock { () -> Result<(Data, HTTPURLResponse), Error> in
@@ -163,15 +167,23 @@ private final class Loader: NSObject, URLSessionDataDelegate, URLSessionTaskDele
         complete(result)
     }
 
-    private func validateContentLength(_ response: HTTPURLResponse) throws {
+    private func failRead(_ error: any Error) {
+        let failure = lock.withLock { () -> any Error in
+            if state.cancelled { return CancellationError() }
+            return state.errorBody?.failure ?? error
+        }
+        complete(.failure(failure))
+    }
+
+    private func validateContentLength(_ response: HTTPURLResponse, limit: Int) throws {
         guard let raw = response.value(forHTTPHeaderField: "Content-Length") else { return }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty,
               value.allSatisfy(\.isNumber),
               let length = Int(value),
-              length <= maximumBytes else {
-            if let length = Int(value), length > maximumBytes {
-                throw BoundedHTTPBodyError.responseTooLarge(limit: maximumBytes)
+              length <= limit else {
+            if let length = Int(value), length > limit {
+                throw BoundedHTTPBodyError.responseTooLarge(limit: limit)
             }
             throw BoundedHTTPBodyError.invalidContentLength
         }

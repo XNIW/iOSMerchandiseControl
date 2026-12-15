@@ -44,6 +44,34 @@ final class RecoveryRemoteSupabaseAdapterScopeTests: XCTestCase {
         }
         let success = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
         XCTAssertNoThrow(try SupabaseTransportClient.validateRPCResponse(success, now: now))
+
+        let scopeFailure = try XCTUnwrap(HTTPURLResponse(
+            url: url, statusCode: 500, httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        ))
+        let scopeChanged = Data(
+            #"{"code":"55000","message":"shop_sync_recovery_scope_changed"}"#.utf8
+        )
+        for function in ["shop_sync_event_page_v1", "shop_sync_recovery_checkpoint_v1"] {
+            XCTAssertThrowsError(try SupabaseTransportClient.validateScopeFenceResponse(
+                scopeFailure, body: scopeChanged, function: function, requestURL: url
+            )) { error in
+                XCTAssertEqual(error as? ShopSyncRecoveryContractError, .fullRecoveryRequired)
+            }
+        }
+        let unchangedFailures: [(String, Data, URL)] = [
+            ("shop_sync_rows_by_ids_v1", scopeChanged, url),
+            ("shop_sync_event_page_v1", Data(#"{"code":"55000","message":"unrelated"}"#.utf8), url),
+            ("shop_sync_event_page_v1", Data(#"{"code":"57014","message":"shop_sync_recovery_scope_changed"}"#.utf8), url),
+            ("shop_sync_event_page_v1", scopeChanged, url.appendingPathComponent("unrelated")),
+        ]
+        for (function, body, requestURL) in unchangedFailures {
+            XCTAssertThrowsError(try SupabaseTransportClient.validateScopeFenceResponse(
+                scopeFailure, body: body, function: function, requestURL: requestURL
+            )) { error in
+                XCTAssertEqual(error as? AutomaticSyncFailure, .http(status: 500))
+            }
+        }
     }
 
     func testRecoveryPostgrestClassificationUsesCodesAndNeverInfersTimeoutFromMessage() {
