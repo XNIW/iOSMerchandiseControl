@@ -6,6 +6,7 @@ on:
       - ".github/workflows/ios-product-images-ci.yml"
       - "contracts/**"
       - "iOSMerchandiseControl/**"
+      - "iOSMerchandiseControl.xcodeproj/**"
       - "iOSMerchandiseControlTests/**"
       - "iOSMerchandiseControlUITests/**"
   push:
@@ -14,6 +15,7 @@ on:
       - ".github/workflows/ios-product-images-ci.yml"
       - "contracts/**"
       - "iOSMerchandiseControl/**"
+      - "iOSMerchandiseControl.xcodeproj/**"
       - "iOSMerchandiseControlTests/**"
       - "iOSMerchandiseControlUITests/**"
   workflow_dispatch:
