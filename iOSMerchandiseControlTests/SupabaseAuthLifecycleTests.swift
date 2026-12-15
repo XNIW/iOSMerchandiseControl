@@ -1,11 +1,168 @@
 import Combine
 import Foundation
+import Security
 import Supabase
 import XCTest
 @testable import iOSMerchandiseControl
 
 @MainActor
 final class SupabaseAuthLifecycleTests: XCTestCase {
+    func testNativeKeychainFailureStatusRemainsDistinguishableFromAbsence() throws {
+        XCTAssertTrue(try SupabaseAuthLocalStorage.keychainOperationFoundItem(errSecSuccess))
+        XCTAssertFalse(try SupabaseAuthLocalStorage.keychainOperationFoundItem(errSecItemNotFound))
+        for status in [errSecInteractionNotAllowed, errSecMissingEntitlement, errSecAuthFailed, errSecDecode] {
+            XCTAssertThrowsError(try SupabaseAuthLocalStorage.keychainOperationFoundItem(status)) { error in
+                let securityFailure = error as NSError
+                XCTAssertEqual(securityFailure.domain, NSOSStatusErrorDomain)
+                XCTAssertEqual(securityFailure.code, Int(status))
+            }
+        }
+    }
+
+    func testConcurrentExpiredSessionConsumersOfOneProjectShareARefresh() async throws {
+        continueAfterFailure = false
+        let fixture = try AuthLifecycleFixture(expiredOriginal: true)
+        let first = Task { try await fixture.provider.client.auth.session }
+        defer { first.cancel() }
+        await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        let secondEntered = expectation(description: "The second caller requests the same project's SDK session")
+        let second = Task {
+            secondEntered.fulfill()
+            return try await fixture.makeProvider().client.auth.session
+        }
+        defer { second.cancel() }
+        await fulfillment(of: [secondEntered], timeout: 3)
+        fixture.transport.releaseRefresh()
+        let firstSession = try await first.value
+        let secondSession = try await second.value
+        XCTAssertEqual(firstSession.accessToken, fixture.refreshed.accessToken)
+        XCTAssertEqual(secondSession.accessToken, fixture.refreshed.accessToken)
+        XCTAssertEqual(fixture.transport.refreshRequestCount, 1)
+    }
+
+    func testCanonicalRevocationFromRetiredClientCannotRemoveNewSameAccountLogin() async throws {
+        continueAfterFailure = false
+        let fixture = try AuthLifecycleFixture(sameUserForNewLogin: true)
+        let service = fixture.makeNativeSignInService()
+        let retired = fixture.provider.authSnapshot
+        let oldRefresh = Task { try await retired.client.auth.refreshSession() }
+        defer { oldRefresh.cancel() }
+        await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        let replacement = try await service.signInWithGoogle()
+        XCTAssertEqual(replacement.info.userID, fixture.original.user.id)
+        XCTAssertNotEqual(replacement.generation, retired.generation)
+        XCTAssertTrue(fixture.transport.rejectRefreshAsRevoked())
+        do {
+            _ = try await oldRefresh.value
+            XCTFail("The revoked refresh must be rejected")
+        } catch AuthError.sessionMissing {
+            // The SDK recognizes the denial using the request's original client.
+        }
+        XCTAssertEqual(service.currentSession?.userID, fixture.newLogin.user.id)
+        XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken,
+                       fixture.newLogin.accessToken)
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    func testNativeKeychainAbsenceAllowsReadAndRepeatRemovalWithoutFallback() throws {
+        let storage = SupabaseAuthLocalStorage(usesSimulatorFallback: false)
+        let key = "sb-auth-absence-\(UUID().uuidString.lowercased())-auth-token"
+        defer { try? storage.remove(key: key) }
+        XCTAssertNil(try storage.retrieve(key: key))
+        XCTAssertNoThrow(try storage.remove(key: key))
+        let value = Data("synthetic Keychain witness".utf8)
+        try storage.store(key: key, value: value)
+        XCTAssertEqual(try storage.retrieve(key: key), value)
+        try storage.remove(key: key)
+        XCTAssertNil(try storage.retrieve(key: key))
+        XCTAssertNoThrow(try storage.remove(key: key))
+    }
+
+    func testFreshNativeKeychainAllowsInteractiveLoginAndRepeatedLogoutAcrossRestart() async throws {
+        let fixture = try AuthLifecycleFixture()
+        let storage = SupabaseAuthLocalStorage(usesSimulatorFallback: false)
+        defer { try? storage.remove(key: fixture.storageKey) }
+        let provider = makeConcreteAuthProvider(fixture, storage: storage)
+        let service = SupabaseAuthService(provider: provider, googleSignIn: { client, _ in
+            try await client.auth.signInWithIdToken(credentials: .init(provider: .google, idToken: "synthetic-native-login"))
+        })
+
+        let login = try await service.signInWithGoogle()
+        XCTAssertEqual(login.info.userID, fixture.newLogin.user.id)
+        XCTAssertEqual(makeConcreteAuthProvider(fixture, storage: storage).client.auth.currentSession?.user.id,
+                       fixture.newLogin.user.id)
+        try await service.signOut()
+        try await service.signOut()
+        XCTAssertEqual(fixture.transport.logoutScopes, ["local"])
+        XCTAssertNil(try storage.retrieve(key: fixture.storageKey))
+        XCTAssertNil(makeConcreteAuthProvider(fixture, storage: storage).client.auth.currentSession)
+    }
+
+    func testOfflineRefreshKeepsStoredSessionUntilCanonicalRevocationClearsBothStoresAcrossRestart() async throws {
+        continueAfterFailure = false
+        let fixture = try AuthLifecycleFixture()
+        let storage = SupabaseAuthLocalStorage()
+        let mirrorKey = "debug.simulator.\(fixture.storageKey)"
+        defer { try? storage.remove(key: fixture.storageKey) }
+        let provider = makeConcreteAuthProvider(fixture, storage: storage)
+        let service = SupabaseAuthService(provider: provider)
+        let client = provider.client
+        _ = try await client.auth.signInWithIdToken(credentials: .init(provider: .google, idToken: "synthetic-native-login"))
+        let viewModel = SupabaseAuthViewModel(authService: service)
+        XCTAssertTrue(viewModel.isSignedIn)
+        XCTAssertEqual(nativeSessionKeychainStatus(fixture.storageKey), errSecSuccess)
+        XCTAssertTrue(UserDefaults.standard.object(forKey: mirrorKey) != nil)
+
+        fixture.transport.setRefreshOffline(true)
+        do {
+            _ = try await client.auth.refreshSession()
+            XCTFail("The offline refresh must report the transport failure")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet)
+        }
+        XCTAssertEqual(service.currentSession?.userID, fixture.newLogin.user.id)
+        XCTAssertTrue(viewModel.isSignedIn)
+        XCTAssertEqual(nativeSessionKeychainStatus(fixture.storageKey), errSecSuccess)
+        XCTAssertTrue(UserDefaults.standard.object(forKey: mirrorKey) != nil)
+
+        fixture.transport.setRefreshOffline(false)
+        let signedOut = expectation(description: "The SDK canonical denial publishes local sign-out")
+        let observation = viewModel.$state.filter { $0 == .signedOut }.prefix(1).sink { _ in signedOut.fulfill() }
+        defer { observation.cancel() }
+        let refresh = Task { try await client.auth.refreshSession() }
+        defer { refresh.cancel() }
+        await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        XCTAssertTrue(fixture.transport.rejectRefreshAsRevoked())
+        do {
+            _ = try await refresh.value
+            XCTFail("A canonical revocation cannot yield a renewed session")
+        } catch AuthError.sessionMissing {
+            // The SDK recognizes the ordinary versioned GoTrue denial.
+        }
+        await fulfillment(of: [signedOut], timeout: 3)
+        XCTAssertFalse(viewModel.isSignedIn)
+        XCTAssertNil(viewModel.localMutationOwnerUserID)
+        XCTAssertNil(service.currentSession)
+        XCTAssertEqual(nativeSessionKeychainStatus(fixture.storageKey), errSecItemNotFound)
+        XCTAssertFalse(UserDefaults.standard.object(forKey: mirrorKey) != nil)
+        XCTAssertNil(makeConcreteAuthProvider(fixture, storage: storage).client.auth.currentSession)
+    }
+
+    private func makeConcreteAuthProvider(_ fixture: AuthLifecycleFixture,
+                                          storage: SupabaseAuthLocalStorage) -> SupabaseClientProvider {
+        SupabaseClientProvider(config: fixture.config, authStorage: storage, session: fixture.session,
+                               autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry())
+    }
+
+    private func nativeSessionKeychainStatus(_ key: String) -> OSStatus {
+        SecItemCopyMatching([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "supabase.gotrue.swift",
+            kSecAttrAccount as String: key,
+        ] as CFDictionary, nil)
+    }
+#endif
+
     func testRealDeviceAuthorizationPublicationOccursOnMainActorBeforeObservedDefaultsWrite() async throws {
         let fixture = try AuthLifecycleFixture()
         _ = try await fixture.provider.client.auth.session
@@ -649,6 +806,7 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingRefresh: [Int: AuthLifecycleURLProtocol] = [:]
     private var refreshCount = 0
+    private var refreshOffline = false
     private var pendingLogin: AuthLifecycleURLProtocol?
     private var loginCount = 0
     private var observedLogoutScopes: [String] = []
@@ -676,6 +834,10 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
     func start(_ request: AuthLifecycleURLProtocol) {
         guard let url = request.request.url else { return }
         if url.lastPathComponent == "token" && url.query?.contains("refresh_token") == true {
+            if lock.withLock({ refreshOffline }) {
+                request.client?.urlProtocol(request, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
             let index = lock.withLock {
                 let index = refreshCount
                 refreshCount += 1
@@ -724,6 +886,18 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
         let request = lock.withLock { pendingRefresh.removeValue(forKey: index) }
         request?.respond(status: refreshStatus, data: responseData(status: refreshStatus, success: refreshed))
     }
+
+    func setRefreshOffline(_ value: Bool) { lock.withLock { refreshOffline = value } }
+
+    func rejectRefreshAsRevoked() -> Bool {
+        guard let request = lock.withLock({ pendingRefresh.removeValue(forKey: 0) }) else { return false }
+        let versionHeader = "X-Supabase-Api-Version"
+        let expectedVersion = "2024-01-01"
+        request.respond(status: 400,
+            data: Data(#"{"code":"refresh_token_not_found","message":"Refresh token not found"}"#.utf8),
+            headers: ["Content-Type": "application/json", versionHeader: expectedVersion])
+        return request.request.value(forHTTPHeaderField: versionHeader) == expectedVersion
+    }
     func releaseLogin() {
         let request = lock.withLock { let value = pendingLogin; pendingLogin = nil; return value }
         request?.respond(status: heldLoginStatus, data: responseData(status: heldLoginStatus, success: oldLogin))
@@ -762,9 +936,9 @@ nonisolated private final class AuthLifecycleURLProtocol: URLProtocol, @unchecke
         transport.start(self)
     }
     override func stopLoading() {}
-    func respond(status: Int, data: Data) {
+    func respond(status: Int, data: Data, headers: [String: String] = ["Content-Type": "application/json"]) {
         guard let url = request.url else { return }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
