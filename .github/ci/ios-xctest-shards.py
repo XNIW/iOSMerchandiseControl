@@ -324,30 +324,19 @@ def aggregate(directory):
             Path(os.environ['RUNNER_TEMP']) / 'ios-shard-jobs.json', expected_shards, run_id, max_attempt)
     except (AssertionError, KeyError, OSError, TypeError, ValueError) as error:
         errors.append('shard attempt provenance: ' + type(error).__name__ + ': ' + str(error))
-    seen = set()
-    for artifact in sorted(Path(directory).glob('task145-ci-shard-*')):
-        path = artifact / 'ios-xctest-shard' / 'coverage.json'
-        if not path.is_file():
-            errors.append('missing coverage receipt: ' + artifact.name)
+    for shard, attempt in required_attempts.items():
+        artifact = f'task145-ci-shard-{shard}-{run_id}-{attempt}'
+        path = Path(directory) / artifact / 'ios-xctest-shard' / 'coverage.json'
+        try:
+            report = json.loads(path.read_text())
+            assert (report.get('shard') == shard and report.get('runAttempt') == str(attempt)
+                    and report.get('runId') == run_id and report.get('head') == head
+                    and report.get('manifestSHA256') == manifest_sha), 'wrong receipt provenance'
+        except (AssertionError, OSError, TypeError, ValueError) as error:
+            errors.append(artifact + ': ' + str(error))
             continue
-        report = json.loads(path.read_text())
-        shard = report.get('shard')
-        raw_attempt = report.get('runAttempt')
-        if not (shard in expected_shards and isinstance(raw_attempt, str) and raw_attempt.isdecimal()
-                and 1 <= int(raw_attempt) <= max_attempt
-                and path.parents[1].name == f'task145-ci-shard-{shard}-{run_id}-{raw_attempt}'
-                and report.get('runId') == run_id and report.get('head') == head
-                and report.get('manifestSHA256') == manifest_sha):
-            errors.append('wrong shard provenance: ' + path.parents[1].name)
-            continue
-        attempt = int(raw_attempt)
-        if (shard, attempt) in seen:
-            errors.append(f'duplicate shard attempt: {shard} {attempt}')
-            continue
-        seen.add((shard, attempt))
-        if attempt > attempts.get(shard, 0):
-            attempts[shard] = attempt
-            reports[shard] = report
+        attempts[shard] = attempt
+        reports[shard] = report
     all_cases = {}
     for shard, expected in expected_shards.items():
         report = reports.get(shard, {})
