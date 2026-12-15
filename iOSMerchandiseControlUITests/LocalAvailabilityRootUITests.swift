@@ -1641,8 +1641,39 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             }
             defer { emitObservation() }
             if focusInVisibleEditor {
-                guard element.exists, element.isHittable,
-                      ProcessInfo.processInfo.systemUptime < deadline else {
+                // This is the first input after presenting the reopened
+                // editor. Its AX field can appear while the sheet still moves.
+                var previousGeometry: [CGRect]?
+                var focusReady = false
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    var geometry: [CGRect]?
+                    if let root = try? app.snapshot(),
+                       let nodes = try? c3OptionsSnapshotNodes(root, stage: "R4-Save-B-before-focus", downstream: []) {
+                        let fields = nodes.filter { $0.elementType == .textField && $0.label == Self.r23ItemCodeFieldLabel }
+                        let bars = nodes.filter { $0.elementType == .navigationBar && $0.identifier == "Edit product" }
+                        if fields.count == 1, bars.count == 1,
+                           let field = fields.first, let bar = bars.first,
+                           let form = nodes.last(where: { $0.elementType == .collectionView && field.path.starts(with: $0.path) }),
+                           let window = nodes.first(where: { $0.elementType == .window && form.path.starts(with: $0.path) }),
+                           form.path.starts(with: bar.path.dropLast()), window.frame.contains(field.frame),
+                           form.frame.contains(field.frame), !field.frame.isEmpty, field.frame.minY >= bar.frame.maxY {
+                            geometry = [window.frame, bar.frame, form.frame, field.frame]
+                        }
+                    }
+                    if observations.count < 24 {
+                        observations.append("before-focus=\(String(describing: geometry)); uptime=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline)")
+                    }
+                    if let geometry, geometry == previousGeometry, ProcessInfo.processInfo.systemUptime < deadline,
+                       element.isHittable, ProcessInfo.processInfo.systemUptime < deadline {
+                        focusReady = true
+                        break
+                    }
+                    previousGeometry = geometry
+                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                    if remaining > 0 { RunLoop.current.run(until: Date().addingTimeInterval(min(0.1, remaining))) }
+                }
+                guard focusReady else {
+                    emitObservation()
                     XCTFail("R4 field must admit the real focus tap within15s"); return
                 }
                 element.tap()
