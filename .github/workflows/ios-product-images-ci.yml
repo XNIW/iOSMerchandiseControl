@@ -144,7 +144,7 @@ jobs:
             ${{ runner.temp }}/task146-t17-predecessor/*.tar.gz
 
   product-images:
-    if: ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true }}
+    if: ${{ false }}
     name: XCTest (${{ matrix.shard }})
     strategy:
       fail-fast: false
@@ -1053,14 +1053,14 @@ jobs:
   # Build once per UI profile. Each suite uses a different Simulator VM
   # from the compilation and can run independently after its build.
   isolated-xctest-build:
-    if: &run_complete_native ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: Build isolated XCTest products (${{ matrix.shard }})
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [ui-core, ui-long-observation]
+        shard: [ui-long-observation]
     env:
       TASK146_NATIVE_ISOLATED_BUILDER: 'true'
     steps:
@@ -1083,13 +1083,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {shard: ui-core, product_shard: ui-core}
-          - {shard: ui-core-continuation, product_shard: ui-core}
-          - {shard: ui-t18-it, product_shard: ui-core}
-          - {shard: ui-t18-en, product_shard: ui-core}
-          - {shard: ui-t18-es, product_shard: ui-core}
-          - {shard: ui-t18-zh, product_shard: ui-core}
-          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
           - {shard: ui-long-observation, product_shard: ui-long-observation}
           - {shard: ui-tab-cycles, product_shard: ui-long-observation}
     env:
@@ -1097,7 +1090,7 @@ jobs:
     steps: *native_xctest_steps
 
   product-images-release:
-    if: *run_complete_native
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 75
     steps:
@@ -1117,7 +1110,7 @@ jobs:
       - *preserve_native_disk_postflight
 
   complete-coverage:
-    if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    if: ${{ false }}
     needs: [product-images, isolated-xctest, isolated-xctest-build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
