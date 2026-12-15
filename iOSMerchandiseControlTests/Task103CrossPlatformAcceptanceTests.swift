@@ -3430,18 +3430,26 @@ extension Task103CrossPlatformAcceptanceTests {
             let peer = try XCTUnwrap(rows.first)
             let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner)
             let catalog = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
-                try await adapter.fetchCatalogByIDs(
-                    supplierIDs: Set([peer.supplierID].compactMap { $0 }),
-                    categoryIDs: Set([peer.categoryID].compactMap { $0 }),
-                    productIDs: [peer.id]
-                )
+                // A new shop-scoped product can still reference mapped legacy lookups.
+                // Use the canonical lookup methods, which keep owner and shop checks.
+                let products = try await adapter.fetchCatalogByIDs(supplierIDs: [], categoryIDs: [], productIDs: [peer.id])
+                let suppliers = try await adapter.fetchSuppliersByIDs(Set([peer.supplierID].compactMap { $0 }))
+                let categories = try await adapter.fetchCategoriesByIDs(Set([peer.categoryID].compactMap { $0 }))
+                return RemoteSnapshot(suppliers: suppliers, categories: categories, products: products.products, prices: [])
             }
             let product = try XCTUnwrap(catalog.products.first)
-            let result = try applyProductCreate(product, snapshot: RemoteSnapshot(suppliers: catalog.suppliers,
-                categories: catalog.categories, products: catalog.products, prices: []),
-                context: context, ownerUserID: owner)
+            XCTAssertEqual(catalog.suppliers.first?.id, peer.supplierID)
+            XCTAssertEqual(catalog.categories.first?.id, peer.categoryID)
+            let service = SupabasePullApplyService()
+            let plan = try service.prepareApplyPlan(
+                preview: makePreview(for: product, snapshot: catalog), context: context,
+                options: SupabasePullApplyOptions(applyStockQuantity: true, isCompleteRemoteSnapshot: false),
+                isAuthenticated: true,
+                accountGuard: SupabasePullApplyAccountGuard(currentUserID: owner, lastLinkedUserID: owner)
+            )
+            let result = try service.apply(plan: plan, context: context)
             XCTAssertEqual(result.inserted, 1)
-            let local = try XCTUnwrap(try context.fetch(FetchDescriptor<Product>()).first)
+            let local = try XCTUnwrap(try ModelContext(container).fetch(FetchDescriptor<Product>()).first)
             XCTAssertEqual(local.productName, "Android cross-platform")
             XCTAssertEqual(local.retailPrice, 8_711)
             XCTAssertEqual(local.stockQuantity, 4.125)
