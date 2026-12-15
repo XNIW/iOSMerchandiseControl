@@ -151,6 +151,7 @@ struct ContentView: View {
     @State private var rootIndicatorState: SyncRootPresentationState = .hidden
     @State private var fallbackSelectedTab = Self.initialSelectedTab()
     @State private var openedTabs: Set<Int> = []
+    @State private var admittedBusinessNavigation: Set<Int> = []
     private let selectedTabOverride: Binding<Int>?
     private var selectedTab: Int {
         get { selectedTabOverride?.wrappedValue ?? fallbackSelectedTab }
@@ -662,8 +663,8 @@ struct ContentView: View {
         let presentationID = syncStoreGenerationController.presentationID
         let catalogAvailable = !hidesBusinessData || canReadLocalDomain(.catalog)
         let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
-        // The selected shell has a stable navigation stack while the read
-        // proof is pending. Business views mount only after their own gate.
+        // A newly opened domain uses its lightweight privacy screen until
+        // the first read proof. Keep its stack stable after it has appeared.
         TabView(selection: selectedTabBinding) {
             Group {
                 if selectedTab == 0 || openedTabs.contains(0) {
@@ -684,21 +685,30 @@ struct ContentView: View {
 
             Group {
                 if selectedTab == 1 || openedTabs.contains(1) {
-                    NavigationStack {
-                        Group {
-                            #if DEBUG
-                            let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
-                            #endif
-                            if catalogAvailable {
-                                DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
-                                    ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID))
-                            } else {
-                                businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                    .navigationTitle(L("tab.database"))
+                    if catalogAvailable || admittedBusinessNavigation.contains(1) {
+                        NavigationStack {
+                            Group {
+                                #if DEBUG
+                                let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
+                                #endif
+                                if catalogAvailable {
+                                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                                        ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID))
+                                } else {
+                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                                        .navigationTitle(L("tab.database"))
+                                }
+                            }
+                            .id(presentationID)
+                            .toolbar { syncToolbar }
+                        }
+                        .onAppear {
+                            if catalogAvailable && !admittedBusinessNavigation.contains(1) {
+                                admittedBusinessNavigation.insert(1)
                             }
                         }
-                        .id(presentationID)
-                        .toolbar { syncToolbar }
+                    } else {
+                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
                     }
                 } else { Color.clear }
             }
@@ -707,17 +717,26 @@ struct ContentView: View {
 
             Group {
                 if selectedTab == 2 || openedTabs.contains(2) {
-                    NavigationStack {
-                        Group {
-                            if sessionsAvailable {
-                                HistoryView(historySessionSyncService: historySessionSyncService)
-                            } else {
-                                businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                    .navigationTitle(L("tab.history"))
+                    if sessionsAvailable || admittedBusinessNavigation.contains(2) {
+                        NavigationStack {
+                            Group {
+                                if sessionsAvailable {
+                                    HistoryView(historySessionSyncService: historySessionSyncService)
+                                } else {
+                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                                        .navigationTitle(L("tab.history"))
+                                }
+                            }
+                            .id(presentationID)
+                            .toolbar { syncToolbar }
+                        }
+                        .onAppear {
+                            if sessionsAvailable && !admittedBusinessNavigation.contains(2) {
+                                admittedBusinessNavigation.insert(2)
                             }
                         }
-                        .id(presentationID)
-                        .toolbar { syncToolbar }
+                    } else {
+                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
                     }
                 } else { Color.clear }
             }
@@ -741,7 +760,9 @@ struct ContentView: View {
         }
         // Mount the visible section first. A visited section stays mounted so
         // switching tabs keeps its navigation, workbook and editor state.
-        .onChange(of: selectedTab, initial: true) { _, tab in openedTabs.insert(tab) }
+        .onChange(of: selectedTab, initial: true) { _, tab in
+            if !openedTabs.contains(tab) { openedTabs.insert(tab) }
+        }
         #if DEBUG
         .background {
             if Task146T19TabObservation.enabled {
