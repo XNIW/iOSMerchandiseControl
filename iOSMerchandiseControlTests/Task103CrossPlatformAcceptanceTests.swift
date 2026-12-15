@@ -2454,16 +2454,14 @@ final class Task103CrossPlatformAcceptanceTests: XCTestCase {
 
     private func makeFixture() throws -> Fixture {
         let environment = ProcessInfo.processInfo.environment
-        guard let prefix = environment["TASK072C_RUN_PREFIX"]
-            ?? environment["TEST_RUNNER_TASK072C_RUN_PREFIX"]
-            ?? environment["TASK104_PASS2_RUN_PREFIX"]
-            ?? environment["TEST_RUNNER_TASK104_PASS2_RUN_PREFIX"]
-            ?? environment["TASK103_RUN_PREFIX"]
-            ?? environment["TEST_RUNNER_TASK103_RUN_PREFIX"]
-            ?? environment["TASK112_RUN_PREFIX"]
-            ?? environment["TEST_RUNNER_TASK112_RUN_PREFIX"]
-            ?? environment["TASK114_RUN_PREFIX"]
-            ?? environment["TEST_RUNNER_TASK114_RUN_PREFIX"] else {
+        let prefixKeys = [
+            "TASK072C_RUN_PREFIX", "TEST_RUNNER_TASK072C_RUN_PREFIX",
+            "TASK104_PASS2_RUN_PREFIX", "TEST_RUNNER_TASK104_PASS2_RUN_PREFIX",
+            "TASK103_RUN_PREFIX", "TEST_RUNNER_TASK103_RUN_PREFIX",
+            "TASK112_RUN_PREFIX", "TEST_RUNNER_TASK112_RUN_PREFIX",
+            "TASK114_RUN_PREFIX", "TEST_RUNNER_TASK114_RUN_PREFIX"
+        ]
+        guard let prefix = prefixKeys.lazy.compactMap({ environment[$0] }).first else {
             throw XCTSkip("TASK104_PASS2_RUN_PREFIX, TASK103_RUN_PREFIX, TASK112_RUN_PREFIX, TASK114_RUN_PREFIX or TASK072C_RUN_PREFIX must be explicitly set for live acceptance.")
         }
         guard (
