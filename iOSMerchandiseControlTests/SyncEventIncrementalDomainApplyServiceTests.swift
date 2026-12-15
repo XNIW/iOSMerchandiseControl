@@ -3677,6 +3677,42 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testBackendScopeChangePreservesCommittedWatermarkAndCatalog() async throws {
+        let owner = UUID(uuidString: "33333333-3333-4333-8333-333333333395")!
+        let suiteName = "SyncEventBackendScopeChange-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        try configureAutomaticScope(ownerUserID: owner, defaults: defaults)
+        let watermarkStore = WatermarkStore(defaults: defaults)
+        let scope = WatermarkStore.Scope(
+            ownerUserID: owner,
+            storeIdentity: LocalStoreIdentity(rawValue: Self.automaticShopID.uuidString.lowercased())
+        )
+        watermarkStore.save(41, for: scope)
+        let remote = SyncEventIncrementalDomainApplyRemoteFake(
+            events: [],
+            eventFetchError: .fullRecoveryRequired,
+            eventFetchErrorAfterID: 41
+        )
+
+        let summary = try await SyncEventIncrementalDomainApplyService(
+            eventFetcher: remote,
+            remote: remote,
+            defaults: defaults
+        ).applyNextEvents(
+            ownerUserID: owner,
+            modelContainer: try makeContainer(),
+            isAuthenticated: true
+        )
+
+        XCTAssertEqual(summary.requiresFullRecoveryReason, "sync_event_backend_requires_full_recovery")
+        XCTAssertEqual(summary.eventsFetched, 0)
+        XCTAssertEqual(summary.watermarkAfter, 41)
+        XCTAssertEqual(watermarkStore.watermark(for: scope), 41)
+        XCTAssertEqual(remote.catalogFetchCallCount, 0)
+    }
+
+    @MainActor
     func testInitialEventPageResourceBudgetRequestsRecovery() async throws {
         let owner = UUID(uuidString: "33333333-3333-4333-8333-333333333377")!
         let suiteName = "SyncEventInitialBudget-\(UUID().uuidString)"

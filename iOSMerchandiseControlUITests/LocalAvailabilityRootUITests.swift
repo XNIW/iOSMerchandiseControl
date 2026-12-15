@@ -2423,8 +2423,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let name = app.textFields["task144.product.name"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
         // Use the existing single real Form pan before this first focus too.
-        // The Photo row can otherwise leave Name below the visible keyboard.
-        positionNameInEditorViewport(name, nativeSelectionReadinessFollows: true)
+        positionNameInEditorViewport(name, nativeSelectionReadinessFollows: true, requiresInitialViewport: true)
         replaceText(in: name, with: "Saved before network release")
         assertHeldBoundary()
         app.buttons["Save"].tap()
@@ -2436,7 +2435,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                       "The fixture must read the real file-backed store with a fresh context while RPC is still held")
         app.staticTexts["Saved before network release"].tap()
         XCTAssertTrue(name.waitForExistence(timeout: 5))
-        positionNameInEditorViewport(name)
+        positionNameInEditorViewport(name, requiresInitialViewport: true)
         replaceText(in: name, with: "Unsaved second draft")
         XCTAssertEqual(name.value as? String, "Unsaved second draft",
                        "The intended draft must be present before the cloud state update")
@@ -4422,7 +4421,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         return false
     }
 
-    private func positionNameInEditorViewport(_ field: XCUIElement, nativeSelectionReadinessFollows: Bool = false) {
+    private func positionNameInEditorViewport(
+        _ field: XCUIElement,
+        nativeSelectionReadinessFollows: Bool = false,
+        requiresInitialViewport: Bool = false
+    ) {
         let form = app.collectionViews.containing(.textField, identifier: "task144.product.name").firstMatch
         let padding: CGFloat = 16
         func observeNameViewport() -> (viewport: CGRect, formFrame: CGRect, visibleForm: CGRect,
@@ -4518,6 +4521,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             geometry.name = "Task144 actual Name viewport before the sole focus tap"
             geometry.lifetime = .keepAlways
             add(geometry)
+        }
+        if requiresInitialViewport && !inside {
+            captureGeometry()
+            XCTFail("Name must start fully visible above the expected keyboard without scrolling")
+            return
         }
         if !inside {
             // Center the complete field to leave equal geometric margin for

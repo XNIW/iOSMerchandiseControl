@@ -1482,6 +1482,7 @@
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testFileBackedLocalWriterWaitsForIncrementalCommitAndPersistsPending",
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testFileBackedMultiDomainCommitHoldsLeaseAcrossCatalogPriceHistory",
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testFileBackedRollbackRestoresCatalogUpdatePriceInsertAndHistoryTombstone",
+        "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testBackendScopeChangePreservesCommittedWatermarkAndCatalog",
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testFirstBlockedEventPreventsLaterSameDependentAndIndependentDomainApply",
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testForcedLightReconcileBypassesRecentReconcileThrottle",
         "iOSMerchandiseControlTests/SyncEventIncrementalDomainApplyServiceTests/testForeignShopHistoryFingerprintDoesNotBlockSelectedShopApply",
