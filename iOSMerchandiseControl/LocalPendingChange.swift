@@ -269,7 +269,10 @@ nonisolated struct LocalPendingChangeCASToken: Codable, Equatable, Sendable {
     }
 
     var eventFingerprint: String {
-        LocalPendingChangeLogicalKey.privacyHash([
+        let remoteTimestamp = baseRemoteUpdatedAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) }
+        let remoteVersion = baseVersion.map { String($0) }
+        let attemptTimestamp = lastAttemptAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) }
+        let fields: [String] = [
             changeID,
             String(recordSchemaVersion),
             ownerHash ?? "",
@@ -286,15 +289,16 @@ nonisolated struct LocalPendingChangeCASToken: Codable, Equatable, Sendable {
             changedFieldsRaw,
             baselineFingerprintHash ?? "",
             intendedFingerprintHash ?? "",
-            baseRemoteUpdatedAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) } ?? "",
-            baseVersion.map(String.init) ?? "",
+            remoteTimestamp ?? "",
+            remoteVersion ?? "",
             baseEventId ?? "",
             idempotencyKey,
             entityRemoteIDRaw ?? "",
             String(updatedAt.timeIntervalSinceReferenceDate.bitPattern),
-            lastAttemptAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) } ?? "",
+            attemptTimestamp ?? "",
             supersededByChangeID ?? ""
-        ].joined(separator: "|"))
+        ]
+        return LocalPendingChangeLogicalKey.privacyHash(fields.joined(separator: "|"))
     }
 }
 
