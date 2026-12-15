@@ -952,7 +952,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             + t14Number(scroll["insetBottom"], stage + "-scroll-inset-bottom"))
         let direction: CGFloat = offset < maximum ? -1 : 1
         let available = direction < 0 ? y - upper : lower - y
-        let travel = direction * min(text.height / 2, available / 2)
+        // Half a line sent an 11-point drag that could leave the native Form
+        // at its top inset. Use up to two line heights within the same safe band.
+        let travel = direction * min(text.height * 2, available / 2)
         try t14Require(maximum > minimum && (direction < 0 || offset > minimum)
             && travel != 0 && y > upper && y + travel > upper && y + travel < lower,
             stage + "-measured-native-scroll-room")
@@ -964,7 +966,15 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         movedPoint.press(forDuration: 0, thenDragTo: point, withVelocity: .slow, thenHoldForDuration: 0.2)
         let restored = try t14Observe(stage + "-after-real-reverse-scroll")
         try t14Editor(restored, expected: expected, stage: stage)
+        // A change in the adjusted inset also moves the scroll view's top
+        // offset. Require vertical content movement relative to that edge.
+        let movedScroll = try XCTUnwrap(moved["scroll"] as? [String: Any])
+        let movedOffset = try t14Number(movedScroll["offsetY"], stage + "-moved-scroll-offset")
+        let movedInsetTop = try t14Number(movedScroll["insetTop"], stage + "-moved-scroll-inset-top")
+        let beforeRelative = try t14NativePixels([offset - minimum], in: before)
+        let movedRelative = try t14NativePixels([movedOffset + movedInsetTop], in: moved)
         return try t14ScrollPosition(before) != t14ScrollPosition(moved)
+            && beforeRelative.first == movedRelative.first && beforeRelative.last != movedRelative.last
     }
 
     private func t14Capture(_ stage: String, screenshot: Bool) {
