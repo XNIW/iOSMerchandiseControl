@@ -172,6 +172,14 @@ struct EditProductView: View {
             }
 
             Section(L("product.section.main")) {
+                TextField(L("product.field.name"), text: $name, selection: selectionBinding(for: .name))
+                    .focused($focusedField, equals: .name)
+                    .textInputAutocapitalization(.words)
+                    .submitLabel(.next)
+                    .accessibilityLabel(Text(L("product.field.name")))
+                    .accessibilityIdentifier("task144.product.name")
+                    .task145PerformanceRender("editorRender", qualifies: task145PerformanceEditorMatches(name, barcode: barcode), facts: name)
+
                 TextField(L("product.field.barcode"), text: $barcode, selection: selectionBinding(for: .barcode))
                     .focused($focusedField, equals: .barcode)
                     .textInputAutocapitalization(.never)
@@ -187,14 +195,6 @@ struct EditProductView: View {
                     .autocorrectionDisabled()
                     .submitLabel(.next)
                     .accessibilityLabel(Text(L("product.field.item_number")))
-
-                TextField(L("product.field.name"), text: $name, selection: selectionBinding(for: .name))
-                    .focused($focusedField, equals: .name)
-                    .textInputAutocapitalization(.words)
-                    .submitLabel(.next)
-                    .accessibilityLabel(Text(L("product.field.name")))
-                    .accessibilityIdentifier("task144.product.name")
-                    .task145PerformanceRender("editorRender", qualifies: task145PerformanceEditorMatches(name, barcode: barcode), facts: name)
 
                 TextField(L("product.field.second_name"), text: $secondName, selection: selectionBinding(for: .secondName))
                     .focused($focusedField, equals: .secondName)
