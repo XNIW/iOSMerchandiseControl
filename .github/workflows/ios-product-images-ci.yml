@@ -247,7 +247,7 @@ jobs:
           runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-26-2'
           model = 'com.apple.CoreSimulator.SimDeviceType.iPhone-16e'
           devices = json.loads(subprocess.check_output(
-              ['xcrun', 'simctl', 'list', 'devices', 'available', '--json'], text=True, timeout=30
+              ['xcrun', 'simctl', 'list', 'devices', 'available', '--json'], text=True, timeout=120
           ))
           candidates = [device for device in devices['devices'].get(runtime, [])
                         if device['deviceTypeIdentifier'] == model]
