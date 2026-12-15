@@ -3303,10 +3303,15 @@ extension Task103CrossPlatformAcceptanceTests {
         }
 
         struct Fixture: Decodable {
+            struct Devices: Decodable {
+                let android: String
+            }
+
             let ownerId: UUID
             let shopId: UUID
             let outsideShopId: UUID
             let outsideProductId: UUID
+            let deviceIdentifiers: Devices
         }
 
         let apiUrl: URL
@@ -3324,13 +3329,7 @@ extension Task103CrossPlatformAcceptanceTests {
         guard let path = environment["TASK146_LOCAL_BACKEND_FIXTURE"] else {
             throw XCTSkip("Configure the isolated local Supabase fixture to run the authenticated exchange.")
         }
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard attrs[.type] as? FileAttributeType == .typeRegular,
-              (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600 else {
-            throw LocalBackendError.fixtureUnavailable
-        }
-        let config = try JSONDecoder().decode(LocalBackendConfig.self, from: Data(contentsOf: url))
+        let config = try JSONDecoder().decode(LocalBackendConfig.self, from: privateLocalFixtureData(path))
         guard config.apiUrl.host == "127.0.0.1",
               config.apiUrl.scheme == "http" || config.apiUrl.scheme == "https",
               config.apiUrl.port != nil,
@@ -3339,7 +3338,7 @@ extension Task103CrossPlatformAcceptanceTests {
             throw LocalBackendError.unexpectedBackend
         }
         guard let phase = environment["TASK146_LOCAL_BACKEND_PHASE"],
-              phase == "publish" || phase == "read-peer",
+              ["publish", "read-peer", "stale-scope"].contains(phase),
               let runID = environment["TASK146_LOCAL_BACKEND_RUN_ID"],
               runID.range(of: "^[a-z0-9-]{1,24}$", options: .regularExpression) != nil else {
             throw LocalBackendError.invalidPhase
@@ -3371,6 +3370,33 @@ extension Task103CrossPlatformAcceptanceTests {
             .from("inventory_products").select(CatalogRemoteSupabaseAdapter.productColumns)
             .eq("id", value: config.fixture.outsideProductId.uuidString).execute().value
         XCTAssertTrue(outside.isEmpty, "A foreign fixture product must be invisible to this authenticated owner.")
+
+        if phase == "stale-scope" {
+            struct StaleScope: Decodable {
+                let scopeKey: String
+                let eventMaxId: String
+            }
+            let stalePath = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_STALE_SCOPE"])
+            let stale = try JSONDecoder().decode(StaleScope.self, from: privateLocalFixtureData(stalePath))
+            guard ShopSyncRecoveryCanonical.isRedactedKey(stale.scopeKey),
+                  try ShopSyncRecoveryCanonical.eventID(stale.eventMaxId) > 0 else {
+                throw LocalBackendError.fixtureUnavailable
+            }
+            do {
+                _ = try await transport.boundedRPC(
+                    "shop_sync_event_page_v1",
+                    parameters: ShopSyncEventPageParameters(
+                        shopID: shop.shopID, deviceIdentifier: config.fixture.deviceIdentifiers.android, afterID: "0",
+                        limit: 1, expectedScopeKey: stale.scopeKey, expectedEventMaxID: stale.eventMaxId
+                    ),
+                    maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes
+                )
+                XCTFail("The backend must reject the obsolete scope before any event page is returned.")
+            } catch {
+                XCTAssertEqual(error as? ShopSyncRecoveryContractError, .fullRecoveryRequired)
+            }
+            return
+        }
 
         let shopsStore = SelectedShopStore()
         let binding = AccountBindingStore()
@@ -3456,6 +3482,16 @@ extension Task103CrossPlatformAcceptanceTests {
             XCTAssertEqual(local.supplier?.remoteID, peer.supplierID)
             XCTAssertEqual(local.category?.remoteID, peer.categoryID)
         }
+    }
+
+    private func privateLocalFixtureData(_ path: String) throws -> Data {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600 else {
+            throw LocalBackendError.fixtureUnavailable
+        }
+        return try Data(contentsOf: url)
     }
 
     private func localBackendProduct(provider: SupabaseClientProvider,
