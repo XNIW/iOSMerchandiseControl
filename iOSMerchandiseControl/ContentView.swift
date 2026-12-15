@@ -151,7 +151,6 @@ struct ContentView: View {
     @State private var rootIndicatorState: SyncRootPresentationState = .hidden
     @State private var fallbackSelectedTab = Self.initialSelectedTab()
     @State private var openedTabs: Set<Int> = []
-    @State private var hasAdmittedBusinessNavigation = false
     private let selectedTabOverride: Binding<Int>?
     private var selectedTab: Int {
         get { selectedTabOverride?.wrappedValue ?? fallbackSelectedTab }
@@ -663,6 +662,8 @@ struct ContentView: View {
         let presentationID = syncStoreGenerationController.presentationID
         let catalogAvailable = !hidesBusinessData || canReadLocalDomain(.catalog)
         let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
+        // The selected shell has a stable navigation stack while the read
+        // proof is pending. Business views mount only after their own gate.
         TabView(selection: selectedTabBinding) {
             Group {
                 if selectedTab == 0 || openedTabs.contains(0) {
@@ -683,25 +684,21 @@ struct ContentView: View {
 
             Group {
                 if selectedTab == 1 || openedTabs.contains(1) {
-                    if catalogAvailable || hasAdmittedBusinessNavigation {
-                        NavigationStack {
-                            Group {
-                                #if DEBUG
-                                let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
-                                #endif
-                                if !catalogAvailable {
-                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                        .navigationTitle(L("tab.database"))
-                                } else {
-                                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
-                                        ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID))
-                                }
+                    NavigationStack {
+                        Group {
+                            #if DEBUG
+                            let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
+                            #endif
+                            if catalogAvailable {
+                                DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                                    ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID))
+                            } else {
+                                businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                                    .navigationTitle(L("tab.database"))
                             }
-                            .id(presentationID)
-                            .toolbar { syncToolbar }
                         }
-                    } else {
-                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .id(presentationID)
+                        .toolbar { syncToolbar }
                     }
                 } else { Color.clear }
             }
@@ -710,21 +707,17 @@ struct ContentView: View {
 
             Group {
                 if selectedTab == 2 || openedTabs.contains(2) {
-                    if sessionsAvailable || hasAdmittedBusinessNavigation {
-                        NavigationStack {
-                            Group {
-                                if !sessionsAvailable {
-                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                        .navigationTitle(L("tab.history"))
-                                } else {
-                                    HistoryView(historySessionSyncService: historySessionSyncService)
-                                }
+                    NavigationStack {
+                        Group {
+                            if sessionsAvailable {
+                                HistoryView(historySessionSyncService: historySessionSyncService)
+                            } else {
+                                businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                                    .navigationTitle(L("tab.history"))
                             }
-                            .id(presentationID)
-                            .toolbar { syncToolbar }
                         }
-                    } else {
-                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .id(presentationID)
+                        .toolbar { syncToolbar }
                     }
                 } else { Color.clear }
             }
@@ -775,22 +768,6 @@ struct ContentView: View {
             }
         }
         #endif
-        .task {
-            #if DEBUG
-            Task144RootObservation.recordCachedCatalogPhase("navigation-task-entry")
-            #endif
-            guard !hasAdmittedBusinessNavigation else { return }
-            // The task may start after readability has already published.
-            // Latch navigation immediately; never suspend this admission on a
-            // captured earlier capability, another domain or the network.
-            guard !Task.isCancelled, isCurrentModelGeneration else { return }
-            // Once admitted, retain navigation even if a capability is later
-            // withdrawn; the existing inner privacy gates remain authoritative.
-            #if DEBUG
-            Task144RootObservation.recordCachedCatalogPhase("navigation-admission")
-            #endif
-            hasAdmittedBusinessNavigation = true
-        }
         .task145PerformanceRender("tabsRender")
     }
 }
