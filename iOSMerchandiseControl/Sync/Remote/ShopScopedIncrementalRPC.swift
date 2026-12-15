@@ -699,7 +699,7 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             }
         }
         let checkpoint = try await ShopSyncRecoveryRemoteAdapter(
-            transport: SupabaseShopSyncRecoveryRPCTransport(remote: remote),
+            transport: SupabaseShopSyncRecoveryRPCTransport(remote: remote, recognizesCheckpointScopeFenceChange: true),
             defaults: defaultsBox.value
         ).checkpoint(
             ownerUserID: ownerUserID,
@@ -735,7 +735,8 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             data = try await remote.boundedRPC(
                 function,
                 parameters: parameters,
-                maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes
+                maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes,
+                recognizesScopeFenceChange: true
             )
         } catch is CancellationError {
             throw CancellationError()

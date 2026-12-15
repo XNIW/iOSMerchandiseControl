@@ -3389,7 +3389,8 @@ extension Task103CrossPlatformAcceptanceTests {
                         shopID: shop.shopID, deviceIdentifier: config.fixture.deviceIdentifiers.android, afterID: "0",
                         limit: 1, expectedScopeKey: stale.scopeKey, expectedEventMaxID: stale.eventMaxId
                     ),
-                    maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes
+                    maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes,
+                    recognizesScopeFenceChange: true
                 )
                 XCTFail("The backend must reject the obsolete scope before any event page is returned.")
             } catch {

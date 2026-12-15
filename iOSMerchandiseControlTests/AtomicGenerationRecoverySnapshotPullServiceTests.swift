@@ -9673,12 +9673,16 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     func testOrdinaryStrongNoWorkFailuresNeverPublishOrMutateTheGeneration() async throws {
-        for behavior in [RI08StrongNoWorkBehavior.materialDrift, .race, .refusal, .foreignScope, .countDrift, .headTransient, .markerTransient, .cancelled] {
+        for behavior in [RI08StrongNoWorkBehavior.materialDrift, .race, .refusal, .foreignScope, .countDrift, .headTransient, .markerTransient, .scopeChanged, .cancelled] {
             let proof = try await makeRealContinuationProof(expectReceipt: false, strongNoWork: behavior)
             let fetcher = try XCTUnwrap(proof.strongNoWorkFetcher)
             XCTAssertNil(proof.result.continuationReceipt, behavior.rawValue)
             XCTAssertFalse(proof.result.verifiedConvergence, behavior.rawValue)
             if behavior == .cancelled { XCTAssertEqual(proof.result.status, .cancelled) }
+            if behavior == .scopeChanged {
+                XCTAssertEqual(proof.result.status, .recoveryRequired)
+                XCTAssertEqual(fetcher.markerCalls, 0)
+            }
             if behavior == .headTransient || behavior == .markerTransient {
                 XCTAssertEqual(proof.result.status, .failed, behavior.rawValue)
                 XCTAssertEqual(proof.result.failure?.disposition, .transient, behavior.rawValue)
@@ -14692,6 +14696,7 @@ private final class RI08StrongNoWorkFetcher: SupabaseSyncEventIncrementalFetchin
                      baselineCheckpoint: ShopSyncRecoveryCheckpoint) async throws -> Bool {
         await MainActor.run { self.headCalls += 1 }
         if behavior == .headTransient { throw AutomaticSyncFailure(disposition: .transient, category: .timeout) }
+        if behavior == .scopeChanged { throw ShopSyncRecoveryContractError.fullRecoveryRequired }
         let rows = try await base.fetchSyncEventsAfter(ownerUserID: ownerUserID, afterID: watermark, limit: 1)
         // This is the controlled remote's observed H, not an acknowledgement or a checkpoint.
         let freshH = rows.last?.id ?? watermark
@@ -14724,7 +14729,7 @@ private final class RI08StrongNoWorkFetcher: SupabaseSyncEventIncrementalFetchin
 }
 
 private enum RI08StrongNoWorkBehavior: String, Sendable {
-    case stable, materialDrift, race, refusal, foreignScope, countDrift, headTransient, markerTransient, cancelled
+    case stable, materialDrift, race, refusal, foreignScope, countDrift, headTransient, markerTransient, scopeChanged, cancelled
 }
 
 private nonisolated func ordinaryStrongNoWorkHead(

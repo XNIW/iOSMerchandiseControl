@@ -159,7 +159,8 @@ actor SupabaseTransportClient {
     func boundedRPC<Parameters: Encodable & Sendable>(
         _ function: String,
         parameters: Parameters,
-        maximumResponseBytes: Int
+        maximumResponseBytes: Int,
+        recognizesScopeFenceChange: Bool = false
     ) async throws -> Data {
         guard !function.isEmpty,
               function.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }),
@@ -216,7 +217,15 @@ actor SupabaseTransportClient {
             let bounded = try await BoundedURLSessionDataLoader.data(
                 for: request,
                 configuration: rpcSessionConfiguration,
-                maximumBytes: maximumResponseBytes
+                maximumBytes: maximumResponseBytes,
+                errorBodyPolicy: { response in
+                    guard recognizesScopeFenceChange,
+                          Self.canInspectScopeFenceResponse(response, function: function, requestURL: url) else {
+                        return nil
+                    }
+                    return (4_096, AutomaticSyncFailure.http(status: response.statusCode,
+                        retryAfterUntil: Self.retryAfterUntil(response.value(forHTTPHeaderField: "Retry-After"), now: Date())))
+                }
             ) { response in
                 #if DEBUG
                 if observesTestResponse, response.url == url, let observedRPC {
@@ -238,11 +247,13 @@ actor SupabaseTransportClient {
                     NSLog("%@", "ordinary-shop-sync-http-response rpc.\(observedRPC) status.\(response.statusCode) request-id-state.\(requestIDState) request-id.\(requestIDValue)")
                 }
                 #endif
-                if !Self.canInspectScopeFenceResponse(response, function: function, requestURL: url) {
+                if !recognizesScopeFenceChange
+                    || !Self.canInspectScopeFenceResponse(response, function: function, requestURL: url) {
                     try Self.validateRPCResponse(response)
                 }
             }
-            if Self.canInspectScopeFenceResponse(bounded.1, function: function, requestURL: url) {
+            if recognizesScopeFenceChange,
+               Self.canInspectScopeFenceResponse(bounded.1, function: function, requestURL: url) {
                 try Self.validateScopeFenceResponse(bounded.1, body: bounded.0, function: function, requestURL: url)
             }
             return bounded.0
