@@ -1407,7 +1407,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try r4Await("peer-ready", timeout: 5)
         replaceText(in: name, with: "R23 saved catalog A")
         let purchase = app.textFields["task141.product.purchase-price"]
-        r4Reveal(purchase)
+        r4Reveal(purchase, editorFieldIdentifier: "task141.product.purchase-price")
         replaceText(in: purchase, with: "37", readinessTarget: .identifier("task141.product.purchase-price"))
         app.buttons["Save"].tap()
         try r4Await("saved-rejected", timeout: 15)
@@ -1559,7 +1559,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
 
     private func r4Reveal(_ element: XCUIElement, optionsIdentifier: String? = nil,
                           optionsTitle: String? = nil, resolution: Bool = false,
-                          focusInVisibleEditor: Bool = false) {
+                          focusInVisibleEditor: Bool = false, editorFieldIdentifier: String? = nil) {
         let deadline = ProcessInfo.processInfo.systemUptime + 15
         if resolution {
             // Capture only the real resolution sheet. Its editor and Database
@@ -1626,10 +1626,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             XCTFail("R4 resolution control not reachable within 15 seconds and 5 drags")
             return
         }
-        if focusInVisibleEditor {
-            // SaveB alone owns focus/reveal within the original15s/five-drag
-            // budget. One complete native tree replaces many separate geometry
-            // RPCs; the actual field still supplies the final native hit query.
+        if focusInVisibleEditor || editorFieldIdentifier != nil {
+            // Read editor geometry from one native tree. The purchase row may
+            // be outside the materialized Form until the first real scroll.
             var drags = 0
             var observations: [String] = []
             defer {
@@ -1637,33 +1636,49 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 evidence.name = "R4 focused field coherent native reveal"
                 evidence.lifetime = .keepAlways; add(evidence)
             }
-            guard element.exists, element.isHittable,
-                  ProcessInfo.processInfo.systemUptime < deadline else {
-                XCTFail("R4 field must admit the real focus tap within15s"); return
-            }
-            element.tap()
-            guard directNativeExists(app.keyboards.element(boundBy: 0),
-                timeout: min(5, deadline - ProcessInfo.processInfo.systemUptime)) else {
-                XCTFail("R4 keyboard must appear within the original focus budget"); return
+            if focusInVisibleEditor {
+                guard element.exists, element.isHittable,
+                      ProcessInfo.processInfo.systemUptime < deadline else {
+                    XCTFail("R4 field must admit the real focus tap within15s"); return
+                }
+                element.tap()
+                guard directNativeExists(app.keyboards.element(boundBy: 0),
+                    timeout: min(5, deadline - ProcessInfo.processInfo.systemUptime)) else {
+                    XCTFail("R4 keyboard must appear within the original focus budget"); return
+                }
             }
             while ProcessInfo.processInfo.systemUptime < deadline {
                 let captureStarted = ProcessInfo.processInfo.systemUptime
                 guard let root = try? app.snapshot(),
                       let nodes = try? c3OptionsSnapshotNodes(root, stage: "R4-focused-\(drags)", downstream: []) else { break }
-                let fields = nodes.filter { $0.elementType == .textField && $0.label == Self.r23ItemCodeFieldLabel }
+                let fields = nodes.filter { node in
+                    guard node.elementType == .textField else { return false }
+                    if let editorFieldIdentifier { return node.identifier == editorFieldIdentifier }
+                    return node.label == Self.r23ItemCodeFieldLabel
+                }
                 let bars = nodes.filter { $0.elementType == .navigationBar && $0.identifier == "Edit product" }
                 let bands = nodes.filter { $0.elementType == .other && $0.identifier == "task144.controlled.editor.band" }
                 let keyboards = nodes.filter { $0.elementType == .keyboard }
                 let assistants = nodes.filter { $0.elementType == .other && $0.identifier == "SystemInputAssistantView" }
-                guard fields.count == 1, bars.count == 1, bands.count <= 1,
+                guard fields.count <= 1, (!focusInVisibleEditor || fields.count == 1),
+                      bars.count == 1, bands.count <= 1,
                       keyboards.count == 1, assistants.count <= 1 else { break }
-                let windows = nodes.filter { $0.elementType == .window && fields[0].path.starts(with: $0.path) }
-                let forms = nodes.filter { $0.elementType == .collectionView && fields[0].path.starts(with: $0.path) }
+                let editorPath = bars[0].path.dropLast()
+                let ownerPath = fields.first?.path ?? bars[0].path
+                let windows = nodes.filter { $0.elementType == .window && ownerPath.starts(with: $0.path) }
+                let forms = nodes.filter { node in
+                    guard node.elementType == .collectionView else { return false }
+                    if let field = fields.first { return field.path.starts(with: node.path) }
+                    return node.path.starts(with: editorPath)
+                }
                 guard windows.count == 1, forms.count == 1,
-                      (bars + bands + forms).allSatisfy({ $0.path.starts(with: windows[0].path) }) else { break }
+                      (bars + bands + forms).allSatisfy({ $0.path.starts(with: windows[0].path) }),
+                      editorFieldIdentifier == nil || (forms + bands).allSatisfy({
+                          $0.path.starts(with: editorPath)
+                      }) else { break }
                 let window = windows[0].frame
                 let viewport = root.frame.intersection(window).intersection(forms[0].frame)
-                let frame = fields[0].frame
+                let frame = fields.first?.frame
                 let upper = max(viewport.minY, max(bars[0].frame.maxY, bands.first?.frame.maxY ?? viewport.minY)) + 12
                 var lower = min(viewport.maxY, keyboards[0].frame.minY) - 12
                 if let assistant = assistants.first {
@@ -1675,20 +1690,22 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     return [f.minX, f.minY, f.maxX, f.maxY].allSatisfy({ $0.isFinite })
                         && !f.isNull && !f.isInfinite && f.width > 0 && f.height > 0
                 }), lower > upper + 16 else { break }
-                let inside = viewport.contains(frame) && frame.minY >= upper && frame.maxY <= lower
+                let inside = frame.map { viewport.contains($0) && $0.minY >= upper && $0.maxY <= lower } ?? false
                 let captureFinished = ProcessInfo.processInfo.systemUptime
                 let hit = inside && captureFinished < deadline ? element.isHittable : false
-                observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(frame); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags)")
+                observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(String(describing: frame)); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags)")
                 if inside, hit, ProcessInfo.processInfo.systemUptime < deadline { return }
                 guard drags < 5, ProcessInfo.processInfo.systemUptime < deadline else { break }
-                let upward = frame.midY > (upper + lower) / 2
+                let upward = frame.map { $0.midY > (upper + lower) / 2 } ?? true
                 let startY = upward ? lower : upper
                 let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
                     dx: viewport.minX + 24 - root.frame.minX, dy: startY - root.frame.minY))
+                let distance = min(focusInVisibleEditor ? 200 : 290, lower - upper)
+                let velocity: XCUIGestureVelocity = focusInVisibleEditor ? .slow : XCUIGestureVelocity(rawValue: 2_000)
                 drags += 1
                 start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(
-                    dx: 0, dy: (upward ? -1 : 1) * min(200, lower - upper))),
-                    withVelocity: .slow, thenHoldForDuration: 0.2)
+                    dx: 0, dy: upward ? -distance : distance)),
+                    withVelocity: velocity, thenHoldForDuration: 0.2)
             }
             XCTFail("R4 focused field not visible above keyboard within 15 seconds and 5 drags")
             return
