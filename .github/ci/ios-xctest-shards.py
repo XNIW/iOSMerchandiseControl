@@ -292,8 +292,7 @@ def qualify(shard_id):
 def latest_shard_jobs(path, expected_shards, run_id, max_attempt):
     pages = json.loads(path.read_text())
     job_names = {f'XCTest ({shard})': shard for shard in expected_shards}
-    latest = {}
-    seen = set()
+    attempts = collections.defaultdict(dict)
     for page in pages:
         for job in page['jobs']:
             shard = job_names.get(job.get('name'))
@@ -301,12 +300,25 @@ def latest_shard_jobs(path, expected_shards, run_id, max_attempt):
                 continue
             attempt = job['run_attempt']
             assert str(job['run_id']) == run_id and isinstance(attempt, int) and 1 <= attempt <= max_attempt
-            assert (shard, attempt) not in seen, 'duplicate GitHub job for one shard attempt'
-            seen.add((shard, attempt))
-            if shard not in latest or attempt > latest[shard]['run_attempt']:
-                latest[shard] = job
-    assert set(latest) == set(expected_shards), 'missing GitHub shard jobs'
-    assert all(job['status'] == 'completed' for job in latest.values()), 'latest GitHub shard job still active'
+            assert attempt not in attempts[shard], 'duplicate GitHub job for one shard attempt'
+            attempts[shard][attempt] = job
+    assert set(attempts) == set(expected_shards), 'missing GitHub shard jobs'
+
+    latest = {}
+    execution_fields = ('head_sha', 'runner_id', 'status', 'conclusion', 'started_at', 'completed_at', 'steps')
+    for shard, jobs in attempts.items():
+        job = jobs[max(jobs)]
+        assert job['status'] == 'completed', 'latest GitHub shard job still active'
+        if job['completed_at'] < job['created_at']:
+            # A partial rerun creates new records for retained executions.
+            # Recover the attempt only when its original execution is exact.
+            originals = [previous for previous in jobs.values()
+                         if previous['run_attempt'] < job['run_attempt']
+                         and previous['created_at'] <= previous['completed_at']
+                         and all(previous[key] == job[key] for key in execution_fields)]
+            assert len(originals) == 1, 'cannot bind copied GitHub job to its original execution'
+            job = originals[0]
+        latest[shard] = job
     return latest
 
 
