@@ -582,20 +582,21 @@ struct OptionsView: View {
     }
 
     private var localDatabaseStatusPublicCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let status = localDatabaseStatus
+        return VStack(alignment: .leading, spacing: 12) {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(localDatabaseTitle)
+                    Text(L(status.titleKey))
                         .font(.subheadline)
                         .fontWeight(.semibold)
-                    Text(localDatabaseDetail)
+                    Text(L(status.detailKey))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } icon: {
-                Image(systemName: localDatabaseSystemImage)
-                    .foregroundStyle(localDatabaseColor)
+                Image(systemName: localDatabaseSystemImage(for: status))
+                    .foregroundStyle(localDatabaseColor(for: status))
             }
             .accessibilityElement(children: .combine)
 
@@ -836,16 +837,8 @@ struct OptionsView: View {
             && productImageStore.canBeginAccountStoreReplacement
     }
 
-    private var localDatabaseTitle: String {
-        L(localDatabaseStatus.titleKey)
-    }
-
-    private var localDatabaseDetail: String {
-        L(localDatabaseStatus.detailKey)
-    }
-
-    private var localDatabaseSystemImage: String {
-        switch localDatabaseStatus {
+    private func localDatabaseSystemImage(for status: LocalDatabaseCloudStatus) -> String {
+        switch status {
         case .empty:
             return "tray"
         case .loading, .firstDownloadWaiting, .checkingCloud:
@@ -865,8 +858,8 @@ struct OptionsView: View {
         }
     }
 
-    private var localDatabaseColor: Color {
-        switch localDatabaseStatus {
+    private func localDatabaseColor(for status: LocalDatabaseCloudStatus) -> Color {
+        switch status {
         case .empty, .needsDownload:
             return .secondary
         case .loading, .firstDownloadWaiting:
