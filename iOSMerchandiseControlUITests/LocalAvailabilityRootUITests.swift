@@ -524,10 +524,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         row.tap()
         let name = app.textFields["task144.product.name"]
         try t14Require(name.waitForExistence(timeout: 5), "real-name-field")
+        t14EditorOpen = true
         positionNameInEditorViewport(name)
         replaceText(in: name, with: savedName)
         try t14Require(app.staticTexts["task144.controlled.held"].exists, "held-before-single-Save-A")
         app.buttons["Save"].tap()
+        t14EditorOpen = false
         try t14Require(app.staticTexts[savedName].waitForExistence(timeout: 5), "Save-A-dismissed")
         try t14Require(app.staticTexts["task144.controlled.local-save-durable"].waitForExistence(timeout: 5)
             && app.staticTexts["task144.controlled.held"].exists, "fresh-file-backed-Save-A-readback-while-held")
@@ -949,11 +951,28 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     private func t14SelectAll(_ field: XCUIElement, expected: String) throws {
         try t14Require(field.exists && field.isHittable && field.value as? String == expected, "native-select-all-target")
         field.press(forDuration: 1.1)
-        let action = app.descendants(matching: .any).matching(NSPredicate(format:
-            "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
-            XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
-        try t14Require(action.waitForExistence(timeout: 5) && action.isHittable, "native-select-all-menu-action")
-        action.tap()
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        let items = [app.menuItems["Select All"].firstMatch, app.buttons["Select All"].firstMatch]
+        var action: XCUIElement?
+        while action == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            // A broad XCTest wait can spend its remaining time rebuilding a
+            // failing hierarchy. Query the actual menu roles without that export.
+            action = items.first { ProcessInfo.processInfo.systemUptime < deadline && $0.exists && $0.isHittable }
+        }
+        try t14Require(action != nil && ProcessInfo.processInfo.systemUptime <= deadline, "native-select-all-menu-action")
+        try XCTUnwrap(action).tap()
+        let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
+        for sample in 0..<4 {
+            guard ProcessInfo.processInfo.systemUptime < selectionDeadline else { break }
+            let native = try t14Observe("after-native-select-all-\(sample)")
+            try t14Editor(native, expected: expected, stage: "after-native-select-all")
+            if try t14Number(native["selectionStart"], "native-select-all-start") == 0,
+               try t14Number(native["selectionEnd"], "native-select-all-end") == Double(expected.utf16.count),
+               ProcessInfo.processInfo.systemUptime <= selectionDeadline {
+                return
+            }
+        }
+        try t14Require(false, "native-select-all-full-range")
     }
 
     private func t14ScrollRoundTrip(_ field: XCUIElement, expected: String, stage: String) throws -> Bool {
@@ -4951,20 +4970,25 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             geometry.name = "Task144 focused field geometry before the single native selection press"
             geometry.lifetime = .keepAlways
             add(geometry)
-            // Use the native edit menu rather than typing keyboard glyphs or
-            // relying on the caret position chosen by a tap in the field.
-            field.press(forDuration: 1.1)
-            let selectAll = app.descendants(matching: .any).matching(NSPredicate(
-                format: "label == %@ AND (elementType == %d OR elementType == %d)",
-                "Select All", XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue
-            )).firstMatch
-            XCTAssertTrue(selectAll.waitForExistence(timeout: 5), "The native edit menu must select the full existing value")
-            selectAll.tap()
-            if case .identifier("task144.product.name") = readinessTarget,
-               app.launchEnvironment["TASK145_DRAFT_REVIEW_UI"] != nil,
-               app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_NATIVE_NAME"] == "1" {
-                do { try r3WaitNativeSelection(text: current, start: 0, end: current.utf16.count) }
-                catch { XCTFail("Native Select All did not select the complete Name before typing"); return }
+            if app.launchEnvironment["TASK145_T14_OBSERVATION"] == "1" {
+                do { try t14SelectAll(field, expected: current) }
+                catch { XCTFail("T14 native Select All could not verify the full input range: \(error)"); return }
+            } else {
+                // Use the native edit menu rather than typing keyboard glyphs or
+                // relying on the caret position chosen by a tap in the field.
+                field.press(forDuration: 1.1)
+                let selectAll = app.descendants(matching: .any).matching(NSPredicate(
+                    format: "label == %@ AND (elementType == %d OR elementType == %d)",
+                    "Select All", XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue
+                )).firstMatch
+                XCTAssertTrue(selectAll.waitForExistence(timeout: 5), "The native edit menu must select the full existing value")
+                selectAll.tap()
+                if case .identifier("task144.product.name") = readinessTarget,
+                   app.launchEnvironment["TASK145_DRAFT_REVIEW_UI"] != nil,
+                   app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_NATIVE_NAME"] == "1" {
+                    do { try r3WaitNativeSelection(text: current, start: 0, end: current.utf16.count) }
+                    catch { XCTFail("Native Select All did not select the complete Name before typing"); return }
+                }
             }
         }
         field.typeText(value)
