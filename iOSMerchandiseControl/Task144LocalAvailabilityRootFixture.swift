@@ -9029,11 +9029,13 @@ private final class Task145SaveBControl {
         // existing writer's key. No test-generated idempotency key is introduced.
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         guard let ids = try? encoder.encode(request.entityIDs), let metadata = try? encoder.encode(request.metadata) else { return "invalid" }
-        return ShopSyncRecoveryCanonical.sha256([
+        let fields: [String] = [
             request.domain, request.eventType, String(request.changedCount), String(decoding: ids, as: UTF8.self),
             String(decoding: metadata, as: UTF8.self), request.shopID?.uuidString ?? "", request.source ?? "",
             request.sourceDeviceID ?? "", request.batchID?.uuidString ?? "", request.clientEventID
-        ].map { "\($0.utf8.count):\($0)" }.joined(separator: "|"))
+        ]
+        let canonical = fields.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+        return ShopSyncRecoveryCanonical.sha256(canonical)
     }
 
     var readback: String {

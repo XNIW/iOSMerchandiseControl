@@ -241,40 +241,27 @@ jobs:
       - &select_native_simulator
         name: Select an available iPhone Simulator
         run: |
-          # Initialize CoreSimulator before asking Xcode for concrete destinations.
-          xcrun simctl list devices available
-          select_device_id() {
-            printf '%s\n' "$1" | ruby -e '
-              device_id = nil
-              STDIN.each_line do |line|
-                next if line.include?("error:")
-                match = line.match(/\{ platform:iOS Simulator,.*id:([^,}]+),.*name:iPhone/)
-                next unless match
+          python3 - <<'PY'
+          import json, os, re, subprocess
 
-                device_id = match[1].strip
-                break
-              end
-              abort "No scheme-compatible iPhone Simulator" unless device_id
-              puts device_id
-            '
-          }
-          DESTINATIONS="$(xcodebuild \
-            -project iOSMerchandiseControl.xcodeproj \
-            -scheme iOSMerchandiseControl \
-            -showdestinations 2>&1)"
-          if ! DEVICE_ID="$(select_device_id "$DESTINATIONS")"; then
-            printf '%s\n' "$DESTINATIONS"
-            # The runner can have an installed runtime but no concrete iPhone.
-            # Re-query the scheme so an incompatible runtime still fails the job.
-            xcrun simctl create "MerchandiseControl CI" "iPhone 17"
-            DESTINATIONS="$(xcodebuild \
-              -project iOSMerchandiseControl.xcodeproj \
-              -scheme iOSMerchandiseControl \
-              -showdestinations 2>&1)"
-            DEVICE_ID="$(select_device_id "$DESTINATIONS")"
-          fi
-          echo "Selected compatible simulator: $DEVICE_ID"
-          echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
+          runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-26-2'
+          model = 'com.apple.CoreSimulator.SimDeviceType.iPhone-16e'
+          devices = json.loads(subprocess.check_output(
+              ['xcrun', 'simctl', 'list', 'devices', 'available', '--json'], text=True, timeout=30
+          ))
+          candidates = [device for device in devices['devices'].get(runtime, [])
+                        if device['deviceTypeIdentifier'] == model]
+          destinations = subprocess.check_output(
+              ['xcodebuild', '-project', 'iOSMerchandiseControl.xcodeproj', '-scheme',
+               'iOSMerchandiseControl', '-showdestinations'], text=True, timeout=150
+          )
+          compatible = set(re.findall(r'platform:iOS Simulator,.*?id:([0-9A-Fa-f-]{36})', destinations))
+          match = next((device for device in candidates if device['udid'] in compatible), None)
+          assert match is not None, 'Require the control destination iPhone 16e on iOS 26.2'
+          with open(os.environ['GITHUB_ENV'], 'a') as environment:
+              environment.write(f'DEVICE_ID={match["udid"]}\n')
+          print(f'Selected {model} {runtime} {match["udid"]}')
+          PY
 
       - name: Verify owned sampler admission before SDK compilation
         if: ${{ inputs.task146_b2_cpu_sampling == true }}
