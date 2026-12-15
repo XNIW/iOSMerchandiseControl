@@ -2075,6 +2075,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 setupStage = .heldRecovery
                 let recovery = Task {
                     do {
+                        if self.provesEmptyFenceRequalification && self.emptyBootstrap {
+                            return try await self.recoverEmptyFenceFixture()
+                        }
                         return try await self.recoveryService().recoverFromRemoteSnapshot(ownerUserID: self.owner)
                     } catch {
                         if !self.rememberPublishedShopUnavailability(error) {
@@ -3706,6 +3709,71 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         case .retryAfterBusy: return "retry-busy"
         case .blocked: return "blocked"
         case .sequence(let actions): return actions.map(actionKind).joined(separator: "-")
+        }
+    }
+
+    private func recoverEmptyFenceFixture() async throws -> SyncRecoverySnapshotPullSummary {
+        let bindingStore = AccountBindingStore()
+        guard let originalScope = heldRecoveryScope,
+              let originalJournal = bindingStore.pendingRecoveryJournal,
+              originalJournal.mode == .sameScopeRecovery, originalJournal.phase == .prepared,
+              originalJournal.generationID == nil, originalScope.pendingReplacement == originalJournal.replacement,
+              controller.activeManifest == nil,
+              let originalStoreLease = controller.captureLease(for: controller.modelContainer) else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+
+        // A scope notification from the ordinary root can retire the first
+        // lease while the fixture starts recovery. Track entry before either
+        // the first checkpoint or any ordinary catalog/event operation.
+        var requestStarted = false
+        let previousCheckpoint = transport.beforeCheckpoint
+        let previousBusinessIngress = catalogRemote.scopeSwitchIngress
+        transport.beforeCheckpoint = {
+            requestStarted = true
+            try previousCheckpoint?()
+        }
+        catalogRemote.scopeSwitchIngress = { kind in
+            requestStarted = true
+            try previousBusinessIngress?(kind)
+        }
+        defer {
+            transport.beforeCheckpoint = previousCheckpoint
+            catalogRemote.scopeSwitchIngress = previousBusinessIngress
+        }
+
+        do {
+            return try await Task126OwnerStoreGate.withAutomaticScope(originalScope) {
+                try await recoveryService().recoverFromRemoteSnapshot(ownerUserID: owner)
+            }
+        } catch Task126OwnerStoreGateError.scopeChanged {
+            // The old authority remains invalid. A single fresh invocation
+            // may adopt the same untouched prepared journal before any RPC.
+            guard !Task.isCancelled, !requestStarted, transport.holdsProducts, !transport.isReleased,
+                  authViewModel.isSignedIn, authViewModel.localMutationOwnerUserID == owner,
+                  shopContextStore.context.syncAllowed, controller.activeManifest == nil,
+                  (try? controller.validateLease(originalStoreLease)) != nil,
+                  bindingStore.pendingRecoveryJournal == originalJournal,
+                  let current = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner,
+                    allowsPendingSameScopeRecovery: true),
+                  current.ownerUserID == originalScope.ownerUserID,
+                  current.accountHash == originalScope.accountHash,
+                  current.shopID == originalScope.shopID,
+                  current.storeIdentity == originalScope.storeIdentity,
+                  current.deviceInstallID == originalScope.deviceInstallID,
+                  current.deviceIdentityHash == originalScope.deviceIdentityHash,
+                  current.pendingReplacement == originalScope.pendingReplacement,
+                  current.leaseGeneration != originalScope.leaseGeneration,
+                  (try? Task126OwnerStoreGate.revalidateAutomaticScope(current)) != nil else {
+                throw Task126OwnerStoreGateError.scopeChanged
+            }
+            Task144RootObservation.record("fixture-recovery-retry",
+                "first-error.scope-changed;before-checkpoint.true;before-business.true;same-prepared-journal.true",
+                callsite: "Task144.recoverEmptyFenceFixture")
+            heldRecoveryScope = current
+            return try await Task126OwnerStoreGate.withAutomaticScope(current) {
+                try await recoveryService().recoverFromRemoteSnapshot(ownerUserID: owner)
+            }
         }
     }
 
