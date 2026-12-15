@@ -469,6 +469,11 @@ final class SyncOrchestrator: ObservableObject {
         recordRuntimeDiagnostic("foreground.requestedAt", Date().timeIntervalSince1970)
         recordRuntimeDiagnostic("foreground.source", source.diagnosticsName)
         recordRuntimeDiagnostic("foreground.forceIncremental", forceIncremental)
+        #if DEBUG
+        Task144RootObservation.recordEditorCutover("cutover-foreground",
+            "branch.request.source.\(source.diagnosticsName).busy.\(activityCenter.isBusy).presentation-match.\(storeGenerationLease.map { lease in storeGenerationController?.presentationID == lease.presentationID } ?? false)",
+            callsite: "SyncOrchestrator.requestForegroundTrigger")
+        #endif
         let canRunForCurrentScene = currentScenePhase == .active || (forceIncremental && currentScenePhase != .background)
         guard canRunForCurrentScene else {
             recordRuntimeDiagnostic("foreground.outcome", "blocked_scene")
@@ -511,6 +516,11 @@ final class SyncOrchestrator: ObservableObject {
         guard !activityCenter.blocksAutomaticSync else {
             deferForegroundCheck(source: source, forceIncremental: forceIncremental, startsNewRetryWindow: startsNewRetryWindow)
             recordRuntimeDiagnostic("foreground.outcome", "deferred_busy")
+            #if DEBUG
+            Task144RootObservation.recordEditorCutover("cutover-foreground",
+                "branch.deferred-busy.source.\(source.diagnosticsName).presentation-match.\(storeGenerationLease.map { lease in storeGenerationController?.presentationID == lease.presentationID } ?? false)",
+                callsite: "SyncOrchestrator.requestForegroundTrigger")
+            #endif
             return
         }
 

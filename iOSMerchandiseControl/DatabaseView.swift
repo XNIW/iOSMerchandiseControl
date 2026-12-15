@@ -4550,8 +4550,16 @@ struct DatabaseView: View {
                 })
                 request.fetchLimit = 2
                 let matching = try context.fetch(request)
-                if matching.count == 1 { productToEdit = matching[0] }
-                else { unresolvedProductDraft = editor; showsUnresolvedProductDraft = true }
+                if matching.count == 1 {
+                    productToEdit = matching[0]
+                    #if DEBUG
+                    Task144RootObservation.recordEditorCutover("cutover-editor-restored", "current.\(mountedPresentationID == generationController.presentationID)",
+                        callsite: "DatabaseView.restoreLocalPresentation")
+                    #endif
+                } else {
+                    unresolvedProductDraft = editor
+                    showsUnresolvedProductDraft = true
+                }
             } catch {
                 // Preserve values only; no old-generation model and no implicit create.
                 unresolvedProductDraft = editor

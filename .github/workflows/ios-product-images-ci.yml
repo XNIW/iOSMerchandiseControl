@@ -179,7 +179,8 @@ jobs:
           print(json.dumps({'host':{key:int(subprocess.check_output(['sysctl','-n',key],text=True)) for key in ['hw.memsize','hw.logicalcpu']},'scope':'ONE_EXACT_PRODUCT_B2_NO_COLLECTION_NO_COMPILATION_ORIGINAL_T0_5S'}))
           PY
 
-      - uses: actions/checkout@v4
+      - &checkout_test_head
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -200,7 +201,8 @@ jobs:
       - name: Verify shared contract hashes
         run: shasum -a 256 -c contracts/product-image-v1.sha256
 
-      - name: Admit SDK disk growth before native consumers
+      - &admit_native_disk
+        name: Admit SDK disk growth before native consumers
         run: |
           python3 - <<'PY'
           import datetime,json,os,shutil,subprocess
@@ -952,17 +954,6 @@ jobs:
           compression-level: 0
           include-hidden-files: false
 
-      - name: Build Release
-        if: ${{ matrix.shard == 'unit-target' }}
-        timeout-minutes: 20
-        run: >-
-          xcodebuild -project iOSMerchandiseControl.xcodeproj
-          -scheme iOSMerchandiseControl
-          -configuration Release
-          -destination "generic/platform=iOS Simulator"
-          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
-          CODE_SIGNING_ALLOWED=NO build
-
       - name: Analyze
         if: ${{ matrix.shard == 'unit-target' || matrix.shard == 'campaign-a' }}
         run: >-
@@ -1030,6 +1021,23 @@ jobs:
           path: ${{ runner.temp }}/task146-native-postflight.json
           if-no-files-found: error
           retention-days: 1
+
+  product-images-release:
+    if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - *checkout_test_head
+      - *admit_native_disk
+
+      - name: Build Release
+        run: >-
+          xcodebuild -project iOSMerchandiseControl.xcodeproj
+          -scheme iOSMerchandiseControl
+          -configuration Release
+          -destination "generic/platform=iOS Simulator"
+          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+          CODE_SIGNING_ALLOWED=NO build
 
   complete-coverage:
     if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
