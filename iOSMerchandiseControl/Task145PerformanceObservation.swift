@@ -321,6 +321,8 @@ enum Task146T19TabObservation {
     private static var requestedTab: Int?
     private static var requestedPresentation: String?
     private static var marks: [[String: Any]] = []
+    private static var encodedMarkCount = 0
+    private static var encodedMarks = "[]"
     private static var dropped = 0
     private static var committed: Set<Int> = []
     private static var noChangeAssignments = 0
@@ -803,11 +805,21 @@ enum Task146T19TabObservation {
         return NativeInspection(values: values, settledSelection: settled, transitions: transitions)
     }
     static func readback() -> String {
+        // AX can read this value repeatedly while resolving another element.
+        // The ledger is append-only. Re-encode it only after it changes, and
+        // still read the live counters and native observation on every call.
+        if encodedMarkCount != marks.count {
+            guard let data = try? JSONSerialization.data(withJSONObject: marks, options: [.sortedKeys]) else {
+                return "SERIALIZATION_FAILED_NOT_OBSERVED"
+            }
+            encodedMarks = String(decoding: data, as: UTF8.self)
+            encodedMarkCount = marks.count
+        }
         let value: [String: Any] = ["protocol": "task146-t19-tab-observation-v4", "pid": pid,
             "namespace": namespace, "clock": "same-Simulator-boot-systemUptime",
             "capacity": capacity, "dropped": dropped, "requestOrdinal": requestOrdinal,
             "noChangeAssignments": noChangeAssignments, "noChangeAssignmentsCapped": noChangeAssignmentsCapped,
-            "marks": marks, "lastProbe": lastProbeSnapshot,
+            "lastProbe": lastProbeSnapshot,
             "transitionRegistrationCount": transitionRegistrations.count,
             "transitionRegistrationsDropped": transitionRegistrationsDropped,
             "repeatedEvents": repeatedEvents, "repeatedEventCountsCapped": repeatedEventCountsCapped,
@@ -821,10 +833,11 @@ enum Task146T19TabObservation {
                 "topologyCaptureMisses": topologyCaptureMisses, "countersCapped": recentCountersCapped,
                 "requests": recentRequests.map { $0.json }],
             "acceptance": "DIAGNOSTIC_ONLY_ORIGINAL_XCTEST_5S_GATE_UNCHANGED"]
-        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              data.last == UInt8(ascii: "}") else {
             return "SERIALIZATION_FAILED_NOT_OBSERVED"
         }
-        return String(decoding: data, as: UTF8.self)
+        return String(decoding: data.dropLast(), as: UTF8.self) + ",\"marks\":" + encodedMarks + "}"
     }
 }
 
