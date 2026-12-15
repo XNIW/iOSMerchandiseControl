@@ -654,16 +654,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let quietStarted = ProcessInfo.processInfo.systemUptime
         t14EditorOpen = false
         let quietDeadline = quietStarted + 20
-        // Cancel may return before the native sheet hierarchy has retired. Admit
-        // the actual root observer before taking the fresh clock/unique snapshot,
-        // sharing the original quiet deadline with the successor drain below.
-        let rootObserver = app.otherElements.matching(NSPredicate(
-            format: "identifier == %@", "task145.t14.native-observation.root")).element
-        try t14Require(rootObserver.exists || rootObserver.waitForExistence(
-            timeout: max(0, quietDeadline - ProcessInfo.processInfo.systemUptime)),
-            "post-Cancel-root-observer-admitted-within-original-quiet-deadline")
         // No input, availability control or manual sync after this real Cancel.
-        let quietBoundary = try t14Observe("first-post-Cancel-app-clock-quiet-boundary")
+        let quietBoundary = try t14Observe("first-post-Cancel-app-clock-quiet-boundary", postCancelDeadline: quietDeadline)
         let quietAppUptime = try t14Number(quietBoundary["uptime"], "actual-post-Cancel-app-clock")
         let drained = app.staticTexts["task144.controlled.activated-and-drained"]
         try t14Require(drained.waitForExistence(
@@ -731,17 +723,53 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         return number.doubleValue
     }
 
-    private func t14Observe(_ stage: String) throws -> [String: Any] {
-        try t14Require(t14ReadCount < 96, stage + "-explicit-observation-cap96")
-        t14ReadCount += 1
+    private func t14Observe(_ stage: String, postCancelDeadline: TimeInterval? = nil) throws -> [String: Any] {
         let context = t14EditorOpen ? "editor" : "root"
         let observerIdentifier = "task145.t14.native-observation." + context
-        let captureStarted = ProcessInfo.processInfo.systemUptime
-        let snapshot = try app.snapshot()
-        let captureFinished = ProcessInfo.processInfo.systemUptime
-        let nodes = try c3OptionsSnapshotNodes(snapshot, stage: "T14-" + stage, downstream: [])
-        let matches = nodes.filter { $0.elementType == .other
-            && $0.identifier == observerIdentifier }
+        func capture() throws -> (started: TimeInterval, finished: TimeInterval,
+                                   nodes: [C3OptionsSnapshotNode], matches: [C3OptionsSnapshotNode]) {
+            try t14Require(t14ReadCount < 96, stage + "-explicit-observation-cap96")
+            t14ReadCount += 1
+            let started = ProcessInfo.processInfo.systemUptime
+            let snapshot = try app.snapshot()
+            let finished = ProcessInfo.processInfo.systemUptime
+            let nodes = try c3OptionsSnapshotNodes(snapshot, stage: "T14-" + stage, downstream: [])
+            let matches = nodes.filter { $0.elementType == .other && $0.identifier == observerIdentifier }
+            return (started, finished, nodes, matches)
+        }
+        var captured = try capture()
+        if let deadline = postCancelDeadline {
+            let admission = "post-Cancel-root-observer-admitted-within-original-quiet-deadline"
+            // Cancel can expose the root query while the dismissed sheet
+            // remains in the full snapshot. Admit and read one coherent tree.
+            while true {
+                let editorPresent = captured.nodes.contains {
+                    ($0.elementType == .other && $0.identifier == "task145.t14.native-observation.editor")
+                        || ($0.elementType == .textField && $0.identifier == "task144.product.name")
+                        || ($0.elementType == .navigationBar && $0.identifier == "Edit product")
+                }
+                let rootCount = captured.matches.count
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining > 0 && !editorPresent && rootCount == 1 { break }
+
+                let reason: String
+                if remaining <= 0 { reason = "quiet deadline expired" }
+                else if editorPresent { reason = "editor hierarchy still present" }
+                else if rootCount == 0 { reason = "root observer unavailable" }
+                else { reason = "duplicate root observer after editor retirement" }
+                let rejected = XCTAttachment(string: "reason=\(reason)\nroot-count=\(rootCount)\neditor-present=\(editorPresent)\ncapture-end=\(captured.finished)\nquiet-deadline=\(deadline)")
+                rejected.name = "T14 post-Cancel snapshot rejected \(t14ReadCount)"
+                rejected.lifetime = .keepAlways
+                add(rejected)
+
+                try t14Require(editorPresent || rootCount <= 1, stage + "-unique-passive-root-observer")
+                try t14Require(remaining > 0, admission)
+                RunLoop.current.run(until: Date().addingTimeInterval(min(0.5, remaining)))
+                try t14Require(ProcessInfo.processInfo.systemUptime < deadline, admission)
+                captured = try capture()
+            }
+        }
+        let (captureStarted, captureFinished, nodes, matches) = captured
         try t14Require(matches.count == 1, stage + "-unique-passive-" + context + "-observer")
         // A complete SDK snapshot evaluates the actual native AX getter. Reuse
         // its value only when the producer clock proves it was made DURING this
