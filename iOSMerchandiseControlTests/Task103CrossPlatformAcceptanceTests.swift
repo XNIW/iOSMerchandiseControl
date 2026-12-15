@@ -3311,7 +3311,14 @@ extension Task103CrossPlatformAcceptanceTests {
             let shopId: UUID
             let outsideShopId: UUID
             let outsideProductId: UUID
+            struct ConflictProduct: Decodable {
+                let productId: UUID
+                let barcode: String
+                let updatedAt: String
+            }
+
             let deviceIdentifiers: Devices
+            let conflictProduct: ConflictProduct?
         }
 
         let apiUrl: URL
@@ -3338,29 +3345,25 @@ extension Task103CrossPlatformAcceptanceTests {
             throw LocalBackendError.unexpectedBackend
         }
         guard let phase = environment["TASK146_LOCAL_BACKEND_PHASE"],
-              ["publish", "read-peer", "read-admin", "stale-scope"].contains(phase),
+              ["publish", "publish-interrupted", "native-conflict", "read-peer", "read-admin", "stale-scope"].contains(phase),
               let runID = environment["TASK146_LOCAL_BACKEND_RUN_ID"],
               runID.range(of: "^[a-z0-9-]{1,24}$", options: .regularExpression) != nil else {
             throw LocalBackendError.invalidPhase
         }
 
-        let provider = SupabaseClientProvider(
-            config: SupabaseConfig(projectURL: config.apiUrl, publishableKey: config.publishableKey,
-                                  productImageAPIBaseURL: nil),
-            authStorage: LocalBackendAuthStorage(), session: URLSession(configuration: .ephemeral),
-            autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry()
-        )
-        let session: Session
-        do {
-            session = try await provider.client.auth.signIn(email: config.credentials.email,
-                                                            password: config.credentials.password)
-        } catch {
-            throw LocalBackendError.authenticationFailed
+        let interrupted = phase == "publish-interrupted"
+        let proxyPort = environment["TASK146_LOCAL_BACKEND_PROXY_PORT"].flatMap(UInt16.init)
+        var endpoint = config.apiUrl
+        if interrupted {
+            guard let proxyPort, proxyPort >= 1024, Int(proxyPort) != config.apiUrl.port,
+                  var components = URLComponents(url: config.apiUrl, resolvingAgainstBaseURL: false),
+                  components.scheme == "http" else {
+                throw LocalBackendError.unexpectedBackend
+            }
+            components.port = Int(proxyPort)
+            endpoint = try XCTUnwrap(components.url)
         }
-        let owner = session.user.id
-        guard owner == config.fixture.ownerId, !session.isExpired else {
-            throw LocalBackendError.authenticationFailed
-        }
+        let (provider, owner) = try await localBackendProvider(config: config, endpoint: endpoint)
         let transport = SupabaseTransportClient(clientProvider: provider)
         let shops = try await MobileLinkedShopService(remote: transport).fetchLinkedShops()
         XCTAssertFalse(shops.contains { $0.shopID == config.fixture.outsideShopId })
@@ -3422,12 +3425,28 @@ extension Task103CrossPlatformAcceptanceTests {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Task146-LocalCatalog-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        let container = try SyncStoreSchema.makeFileBackedContainer(
-            at: directory.appendingPathComponent("catalog.store")
-        )
+        let storeURL = directory.appendingPathComponent("catalog.store")
+        let container = try SyncStoreSchema.makeFileBackedContainer(at: storeURL)
         let context = ModelContext(container)
         let adapter = CatalogRemoteSupabaseAdapter(remote: transport)
-        if phase == "publish" {
+        if phase == "native-conflict" {
+            let path = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_CONFLICT_MARKERS"])
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            try await verifyNativeConflict(provider: provider, adapter: adapter, config: config,
+                owner: owner, context: context, storeIdentity: selection.localStoreIdentity, directory: directory)
+            return
+        }
+        if phase == "publish" || interrupted {
+            var faultControl: URL?
+            if interrupted {
+                let path = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_PROXY_MODE"])
+                guard try privateLocalFixtureData(path) == Data("forward".utf8) else {
+                    throw LocalBackendError.fixtureUnavailable
+                }
+                let control = URL(fileURLWithPath: path, isDirectory: false)
+                try setProxyMode("offline", at: control)
+                faultControl = control
+            }
             let product = Product(barcode: "ECO1215-IOS-\(runID)", productName: "iOS cross-platform",
                                   retailPrice: 12_345, stockQuantity: 12.375)
             context.insert(product)
@@ -3440,6 +3459,13 @@ extension Task103CrossPlatformAcceptanceTests {
             XCTAssertEqual(persisted.changeID, change.changeID)
             XCTAssertEqual(persisted.status, .pending)
             let push = CatalogPushService(modelContainer: container, remote: adapter)
+            if let faultControl {
+                try await verifyInterruptedCatalogPublish(
+                    push: push, adapter: adapter, storeURL: storeURL, barcode: product.barcode,
+                    changeID: change.changeID, control: faultControl, config: config
+                )
+                return
+            }
             let result = try await push.pushPendingCatalog(ownerUserID: owner)
             XCTAssertEqual(result.productCreates, 1)
             let readbackContext = ModelContext(context.container)
@@ -3488,6 +3514,185 @@ extension Task103CrossPlatformAcceptanceTests {
             XCTAssertEqual(local.stockQuantity, readsAdminUpdate ? 8.375 : 4.125)
             XCTAssertEqual(local.supplier?.remoteID, supplierID)
             XCTAssertEqual(local.category?.remoteID, categoryID)
+        }
+    }
+
+    private struct NativeConflictMarker: Codable {
+        let productId: UUID
+        let updatedAt: String
+        let productName: String
+    }
+
+    private func verifyNativeConflict(provider: SupabaseClientProvider,
+        adapter: CatalogRemoteSupabaseAdapter, config: LocalBackendConfig,
+        owner: UUID, context: ModelContext, storeIdentity: LocalStoreIdentity, directory: URL) async throws {
+        let target = try XCTUnwrap(config.fixture.conflictProduct)
+        let shopID = config.fixture.shopId
+        let rows = try await localBackendProduct(provider: provider, barcode: target.barcode, shopID: shopID)
+        XCTAssertEqual(rows.count, 1)
+        let baseline = try XCTUnwrap(rows.first)
+        XCTAssertEqual(baseline.id, target.productId)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(baseline.updatedAt),
+                       SupabaseRemoteDateParser.parse(target.updatedAt))
+
+        let android = try await nativeConflictMarker("android-ready.json", in: directory)
+        XCTAssertEqual(android.productId, baseline.id)
+        XCTAssertEqual(android.productName, baseline.productName)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(android.updatedAt),
+                       SupabaseRemoteDateParser.parse(baseline.updatedAt))
+
+        let product = Product(barcode: baseline.barcode, remoteID: baseline.id,
+            remoteUpdatedAt: SupabaseRemoteDateParser.parse(baseline.updatedAt),
+            productName: baseline.productName, retailPrice: baseline.retailPrice, stockQuantity: baseline.stockQuantity)
+        context.insert(product)
+        let baselineFingerprint = LocalPendingChangeLogicalKey.productFingerprintHash(product)
+        let proposedName = "iOS conditional stale draft"
+        product.productName = proposedName
+        let pending = try XCTUnwrap(LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+            storeIdentity: storeIdentity).recordProductChange(product: product, operation: .update,
+                origin: .manualCatalogSave, changedFields: ["productName"], baselineFingerprintHash: baselineFingerprint))
+        try context.save()
+        let marker = NativeConflictMarker(productId: baseline.id, updatedAt: baseline.updatedAt,
+                                          productName: try XCTUnwrap(baseline.productName))
+        try JSONEncoder().encode(marker).write(to: directory.appendingPathComponent("ios-ready.json"), options: .atomic)
+
+        let winning = try await nativeConflictMarker("android-committed.json", in: directory)
+        XCTAssertEqual(winning.productId, baseline.id)
+        XCTAssertEqual(winning.productName, "Android conditional winner")
+        XCTAssertNotEqual(SupabaseRemoteDateParser.parse(winning.updatedAt),
+                          SupabaseRemoteDateParser.parse(baseline.updatedAt))
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner)
+        let stale = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+            try await adapter.updateProductConditionally(id: baseline.id, payload: .init(
+                barcode: nil, itemNumber: nil, productName: proposedName, secondProductName: nil,
+                purchasePrice: nil, retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil, deletedAt: nil
+            ), expectedVersion: .init(expectedUpdatedAt: baseline.updatedAt, expectedDeletedAt: nil),
+               changedFields: ["productName"])
+        }
+        XCTAssertTrue(stale.isEmpty)
+        let after = try await localBackendProduct(provider: provider, barcode: target.barcode, shopID: shopID)
+        XCTAssertEqual(after.count, 1)
+        let current = try XCTUnwrap(after.first)
+        XCTAssertEqual(current.id, winning.productId)
+        XCTAssertEqual(current.productName, winning.productName)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(current.updatedAt),
+                       SupabaseRemoteDateParser.parse(winning.updatedAt))
+        XCTAssertEqual(current.retailPrice, baseline.retailPrice)
+        XCTAssertEqual(current.stockQuantity, baseline.stockQuantity)
+        let readBack = ModelContext(context.container)
+        let local = try XCTUnwrap(try readBack.fetch(FetchDescriptor<Product>()).first)
+        let stored = try XCTUnwrap(try readBack.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(local.productName, proposedName)
+        XCTAssertEqual(stored.changeID, pending.changeID)
+        XCTAssertEqual(stored.status, .pending)
+        XCTAssertEqual(Task126ConflictResolver.resolve(localChangedFields: ["productName"],
+            remoteChangedFields: ["productName"]), .review(reason: .sameField))
+        let data = try JSONSerialization.data(withJSONObject: [
+            "productId": current.id.uuidString.lowercased(), "attemptedUpdatedAt": baseline.updatedAt,
+            "updatedAt": current.updatedAt, "productName": current.productName, "affectedRows": stale.count])
+        try data.write(to: directory.appendingPathComponent("ios-rejected.json"), options: .atomic)
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "TASK146 native conflict iOS readback"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func nativeConflictMarker(_ filename: String, in directory: URL) async throws -> NativeConflictMarker {
+        let path = directory.appendingPathComponent(filename)
+        // The window synchronizes the two test runners, independent of the app performance gates.
+        for _ in 0..<480 {
+            if let data = try? Data(contentsOf: path) {
+                return try JSONDecoder().decode(NativeConflictMarker.self, from: data)
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw LocalBackendError.fixtureUnavailable
+    }
+
+    private func localBackendProvider(config: LocalBackendConfig, endpoint: URL) async throws
+        -> (SupabaseClientProvider, UUID) {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 8
+        sessionConfig.timeoutIntervalForResource = 20
+        let provider = SupabaseClientProvider(
+            config: SupabaseConfig(projectURL: endpoint, publishableKey: config.publishableKey,
+                                  productImageAPIBaseURL: nil),
+            authStorage: LocalBackendAuthStorage(), session: URLSession(configuration: sessionConfig),
+            autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry()
+        )
+        let session: Session
+        do {
+            session = try await provider.client.auth.signIn(email: config.credentials.email,
+                                                            password: config.credentials.password)
+        } catch {
+            throw LocalBackendError.authenticationFailed
+        }
+        guard session.user.id == config.fixture.ownerId, !session.isExpired else {
+            throw LocalBackendError.authenticationFailed
+        }
+        return (provider, session.user.id)
+    }
+
+    private func setProxyMode(_ mode: String, at path: URL) throws {
+        try Data(mode.utf8).write(to: path, options: .atomic)
+    }
+
+    private func verifyInterruptedCatalogPublish(
+        push: CatalogPushService, adapter: CatalogRemoteSupabaseAdapter, storeURL: URL,
+        barcode: String, changeID: String, control: URL, config: LocalBackendConfig
+    ) async throws {
+        let (observer, owner) = try await localBackendProvider(config: config, endpoint: config.apiUrl)
+        let shopID = config.fixture.shopId
+
+        try await requireCatalogNetworkFailure(push, owner: owner)
+        let missingBeforeCommit = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertTrue(missingBeforeCommit.isEmpty)
+
+        try setProxyMode("drop-ack", at: control)
+        try await requireCatalogNetworkFailure(push, owner: owner)
+        let afterLostACK = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertEqual(afterLostACK.count, 1)
+        let committed = try XCTUnwrap(afterLostACK.first)
+        XCTAssertEqual(committed.retailPrice, 12_345)
+        XCTAssertEqual(committed.stockQuantity, 12.375)
+
+        // Recreate the persistence container and push service from the same
+        // file before recovery. The first and second outages keep it pending.
+        let reopened = try SyncStoreSchema.makeFileBackedContainer(at: storeURL)
+        let resumed = CatalogPushService(modelContainer: reopened, remote: adapter)
+        try setProxyMode("offline", at: control)
+        try await requireCatalogNetworkFailure(resumed, owner: owner)
+        let pending = try XCTUnwrap(try ModelContext(reopened).fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(pending.changeID, changeID)
+        XCTAssertEqual(pending.status, .pending)
+
+        try setProxyMode("forward", at: control)
+        let recovery = try await resumed.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(recovery.productCreates, 1)
+        let persisted = ModelContext(reopened)
+        let acknowledged = try XCTUnwrap(try persisted.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(acknowledged.changeID, changeID)
+        XCTAssertEqual(acknowledged.status, .acknowledged)
+        let record = try XCTUnwrap(try persisted.fetch(FetchDescriptor<Product>()).first)
+        XCTAssertEqual(record.remoteID, committed.id)
+        let replay = try await resumed.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(replay.totalChanged, 0)
+        let final = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertEqual(final.map(\.id), [committed.id])
+        XCTAssertEqual(final.first?.retailPrice, committed.retailPrice)
+        XCTAssertEqual(final.first?.stockQuantity, committed.stockQuantity)
+        let detail = XCTAttachment(string: "barcode=\(barcode) productID=\(committed.id.uuidString.lowercased()) pendingBeforeRecovery=true replayChanges=\(replay.totalChanged)")
+        detail.name = "TASK146 real backend catalog interruption readback"
+        detail.lifetime = .keepAlways
+        add(detail)
+    }
+
+    private func requireCatalogNetworkFailure(_ push: CatalogPushService, owner: UUID) async throws {
+        do {
+            _ = try await push.pushPendingCatalog(ownerUserID: owner)
+            XCTFail("The interrupted connection must not acknowledge the pending catalog write.")
+        } catch SupabaseTransportClientError.networkError {
+            // Expected from the local TCP proxy. The original SDK and adapter remain in use.
         }
     }
 
