@@ -5268,7 +5268,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
 
     // Adjacent privacy witness uses the same bounded explicit Review reveal.
     func testOptionsWithdrawsQualifiedASummaryWhileBSelectedAndRestoresItOnlyAfterExplicitReturn() throws {
-        try task146ConfigureAnimationIdleDriver()
+        // Keep XCTest's default idle synchronization while the scroll view recycles its rows.
         app.launchEnvironment["TASK146_C3_COMPACT_FACT_BAND"] = "1"
         app.launchEnvironment["TASK145_SCOPE_SWITCH_UI"] = "cancel-explicit-return"
         app.launch()
