@@ -290,7 +290,9 @@ struct OptionsView: View {
             }
         }
         .navigationTitle(L("options.title"))
-        .onAppear {
+        .task {
+            // Keep this scoped refresh off the synchronous appearance callback.
+            guard !Task.isCancelled else { return }
             refreshOptionsSummaryProvider()
         }
         .onChange(of: ObjectIdentifier(modelContext.container)) { _, _ in

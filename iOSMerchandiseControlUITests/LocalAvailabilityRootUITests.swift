@@ -6812,16 +6812,22 @@ extension LocalAvailabilityRootUITests {
                     var diagnostic: [String: Any] = ["cycle": number, "tab": tab,
                         "appPID": diagnosticAppPID as Any? ?? NSNull(),
                         "startedUptime": tabStart, "deadlineUptime": tabDeadline]
-                    let existenceStarted = ProcessInfo.processInfo.systemUptime
-                    var present = button.exists
-                    diagnostic["existsQueryStarted"] = existenceStarted
-                    diagnostic["existsQueryReturned"] = ProcessInfo.processInfo.systemUptime
-                    diagnostic["existsResult"] = present
-                    if !present {
+                    // Use the same live Button for presence and selection.
+                    // A second AX lookup here can cross a root recreation
+                    // before we have even dispatched the tap.
+                    diagnostic["preTapSnapshotStarted"] = ProcessInfo.processInfo.systemUptime
+                    var preTap = try? button.snapshot()
+                    diagnostic["preTapFirstSnapshotReturned"] = ProcessInfo.processInfo.systemUptime
+                    if preTap == nil && ProcessInfo.processInfo.systemUptime < tabDeadline {
                         diagnostic["existenceWaitStarted"] = ProcessInfo.processInfo.systemUptime
-                        present = button.waitForExistence(timeout: max(0, tabDeadline - ProcessInfo.processInfo.systemUptime))
+                        let appeared = button.waitForExistence(
+                            timeout: max(0, tabDeadline - ProcessInfo.processInfo.systemUptime))
                         diagnostic["existenceWaitReturned"] = ProcessInfo.processInfo.systemUptime
+                        if appeared && ProcessInfo.processInfo.systemUptime < tabDeadline {
+                            preTap = try? button.snapshot()
+                        }
                     }
+                    let present = preTap?.elementType == .button && preTap?.label == tab
                     let presenceEvaluation = ProcessInfo.processInfo.systemUptime
                     let presentWithinDeadline = present && presenceEvaluation <= tabDeadline
                     diagnostic["present"] = present; diagnostic["presenceEvaluation"] = presenceEvaluation
@@ -6831,9 +6837,7 @@ extension LocalAvailabilityRootUITests {
                     }
                     XCTAssertTrue(presentWithinDeadline,
                         "T19 tab presence: present=\(present), evaluated=\(presenceEvaluation), deadline=\(tabDeadline)")
-                    diagnostic["preTapSelectedQueryStarted"] = ProcessInfo.processInfo.systemUptime
-                    let preTapSelected = button.isSelected
-                    diagnostic["preTapSelectedQueryReturned"] = ProcessInfo.processInfo.systemUptime
+                    let preTapSelected = try XCTUnwrap(preTap).isSelected
                     diagnostic["preTapSelected"] = preTapSelected
                     if !preTapSelected {
                         diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
