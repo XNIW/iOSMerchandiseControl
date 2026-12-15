@@ -1080,17 +1080,19 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
+      # Leave a macOS slot for the unit or Release job that can overlap this matrix.
+      max-parallel: 4
       matrix:
         include:
+          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
+          - {shard: ui-tab-cycles, product_shard: ui-long-observation}
+          - {shard: ui-long-observation, product_shard: ui-long-observation}
           - {shard: ui-core, product_shard: ui-core}
           - {shard: ui-core-continuation, product_shard: ui-core}
           - {shard: ui-t18-it, product_shard: ui-core}
           - {shard: ui-t18-en, product_shard: ui-core}
           - {shard: ui-t18-es, product_shard: ui-core}
           - {shard: ui-t18-zh, product_shard: ui-core}
-          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
-          - {shard: ui-long-observation, product_shard: ui-long-observation}
-          - {shard: ui-tab-cycles, product_shard: ui-long-observation}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
