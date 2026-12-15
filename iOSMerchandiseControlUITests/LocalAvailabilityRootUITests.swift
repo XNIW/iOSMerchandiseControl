@@ -6644,7 +6644,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
          "es": ["Inventario", "Historial", "Base de datos", "Opciones"],
          "zh": ["库存", "历史", "数据库", "选项"]][language]!
     }
-    private func t18Seek(_ element: XCUIElement, stage: String, requiresFullVisibility: Bool = false) throws {
+    private func t18Seek(_ element: XCUIElement, stage: String, requiresFullVisibility: Bool = false,
+                         allowsVisibleStaticText: Bool = false) throws {
         var observations: [String] = []
         defer {
             let evidence = XCTAttachment(string: observations.joined(separator: "\n"))
@@ -6663,11 +6664,15 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let top = max(window.minY, self.app.navigationBars.firstMatch.frame.maxY)
             let bottom = min(window.maxY, self.app.tabBars.firstMatch.frame.minY)
             let geometry = window.contains(frame) && frame.minY >= top && frame.maxY <= bottom
-            let hit = geometry ? element.isHittable : false
+            // A fully visible, read-only account summary need not expose an
+            // activation point. Actions still need a native hit point.
+            let hitRequired = !allowsVisibleStaticText || element.elementType != .staticText
+            let hitQueried = geometry && hitRequired
+            let hit = hitQueried ? element.isHittable : false
             if observations.count < 24 {
-                observations.append("capture-start=\(captureStarted); capture-end=\(ProcessInfo.processInfo.systemUptime); target=\(frame); window=\(window); top=\(top); bottom=\(bottom); geometry=\(geometry); hit-queried=\(geometry); hittable=\(hit)")
+                observations.append("capture-start=\(captureStarted); capture-end=\(ProcessInfo.processInfo.systemUptime); target=\(frame); window=\(window); top=\(top); bottom=\(bottom); geometry=\(geometry); hit-required=\(hitRequired); hit-queried=\(hitQueried); hittable=\(hit)")
             }
-            return geometry && hit
+            return geometry && (!hitRequired || hit)
         }
         for gesture in 0..<8 {
             if fullyVisible() { return }
@@ -6729,7 +6734,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             "es": "Cuenta cloud conectada", "zh": "云账号已连接"][language]!
         let element = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@",
             heading, "l***@long-account-domain.example.invalid")).firstMatch
-        try t18Seek(element, stage: "actual-account-card-not-reachable", requiresFullVisibility: true)
+        try t18Seek(element, stage: "actual-account-card-not-reachable", requiresFullVisibility: true,
+                    allowsVisibleStaticText: true)
         let bounds = app.windows.firstMatch.frame
         try t18Require(element.frame.minX >= bounds.minX && element.frame.maxX <= bounds.maxX,
             "actual-account-card-outside-width")
