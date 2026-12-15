@@ -1631,11 +1631,15 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             // be outside the materialized Form until the first real scroll.
             var drags = 0
             var observations: [String] = []
-            defer {
+            var emitted = false
+            func emitObservation() {
+                guard !emitted else { return }
+                emitted = true
                 let evidence = XCTAttachment(string: observations.joined(separator: "\n"))
                 evidence.name = "R4 focused field coherent native reveal"
                 evidence.lifetime = .keepAlways; add(evidence)
             }
+            defer { emitObservation() }
             if focusInVisibleEditor {
                 guard element.exists, element.isHittable,
                       ProcessInfo.processInfo.systemUptime < deadline else {
@@ -1693,20 +1697,36 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let inside = frame.map { viewport.contains($0) && $0.minY >= upper && $0.maxY <= lower } ?? false
                 let captureFinished = ProcessInfo.processInfo.systemUptime
                 let hit = inside && captureFinished < deadline ? element.isHittable : false
-                observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(String(describing: frame)); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags)")
+                let midpoint = (upper + lower) / 2
+                var targetIsAbove = frame.map { $0.midY <= midpoint } ?? false
+                var dragDistance = min(focusInVisibleEditor ? 200 : 290, lower - upper)
+                if editorFieldIdentifier != nil, frame == nil {
+                    // This field precedes Price history. A fast pan can pass
+                    // the price rows and evict them from the native Form tree.
+                    let formPath = forms[0].path
+                    let following = nodes.filter { $0.elementType == .button && $0.label == "Price history"
+                        && $0.path.starts(with: formPath) }
+                    let scrollBars = nodes.filter { $0.elementType == .other && $0.label.hasPrefix("Vertical scroll bar")
+                        && $0.path.starts(with: formPath) }
+                    targetIsAbove = (following.count == 1 && following[0].frame.midY < midpoint)
+                        || (!scrollBars.isEmpty && scrollBars.allSatisfy({ $0.value == "100%" }))
+                }
+                if editorFieldIdentifier != nil, let frame {
+                    dragDistance = min(dragDistance, max(48, abs(frame.midY - midpoint)))
+                }
+                observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(String(describing: frame)); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags); target-above=\(targetIsAbove); distance=\(dragDistance)")
                 if inside, hit, ProcessInfo.processInfo.systemUptime < deadline { return }
                 guard drags < 5, ProcessInfo.processInfo.systemUptime < deadline else { break }
-                let upward = frame.map { $0.midY > (upper + lower) / 2 } ?? true
-                let startY = upward ? lower : upper
+                let startY = targetIsAbove ? upper : lower
                 let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
                     dx: viewport.minX + 24 - root.frame.minX, dy: startY - root.frame.minY))
-                let distance = min(focusInVisibleEditor ? 200 : 290, lower - upper)
-                let velocity: XCUIGestureVelocity = focusInVisibleEditor ? .slow : XCUIGestureVelocity(rawValue: 2_000)
+                let velocity: XCUIGestureVelocity = focusInVisibleEditor ? .slow : XCUIGestureVelocity(rawValue: 900)
                 drags += 1
                 start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(
-                    dx: 0, dy: upward ? -distance : distance)),
+                    dx: 0, dy: targetIsAbove ? dragDistance : -dragDistance)),
                     withVelocity: velocity, thenHoldForDuration: 0.2)
             }
+            emitObservation()
             XCTFail("R4 focused field not visible above keyboard within 15 seconds and 5 drags")
             return
         }
