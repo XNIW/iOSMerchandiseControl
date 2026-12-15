@@ -149,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target","ui-core","ui-core-continuation","ui-long-observation","ui-t18-it","ui-t18-en","ui-t18-es","ui-t18-zh"]') }}
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target","ui-core","ui-core-continuation","ui-t18-it","ui-t18-en","ui-t18-es","ui-t18-zh"]') }}
     runs-on: ${{ inputs.task146_b2_arm_memory == true && 'macos-26-xlarge' || 'macos-26' }}
     timeout-minutes: ${{ inputs.task146_b2_arm_memory == true && 20 || 75 }}
     env:
@@ -157,7 +157,7 @@ jobs:
       TASK144_A_CAMPAIGN: ${{ inputs.task144_a_campaign || false }}
       TASK146_B2_CPU_SAMPLING: ${{ inputs.task146_b2_cpu_sampling || false }}
       TASK146_REUSE_NATIVE_RUN: ${{ inputs.task146_reuse_native_run || '' }}
-    steps:
+    steps: &native_xctest_steps
       - name: Admit one bounded exact-product ARM comparison
         if: ${{ inputs.task146_b2_arm_memory == true }}
         env:
@@ -198,7 +198,8 @@ jobs:
       - name: Record diagnostic export reservation
         run: python3 -c 'from pathlib import Path; import os,time; (Path(os.environ["RUNNER_TEMP"])/"ios-ci-start.monotonic").write_text(str(time.monotonic()))'
 
-      - name: Verify shared contract hashes
+      - &verify_native_contracts
+        name: Verify shared contract hashes
         run: shasum -a 256 -c contracts/product-image-v1.sha256
 
       - &admit_native_disk
@@ -234,7 +235,8 @@ jobs:
           assert all(v['afterForecastBytes']>=reserve for v in volumes.values()),'BLOCKED_DISK_SPACE'
           PY
 
-      - name: Select an available iPhone Simulator
+      - &select_native_simulator
+        name: Select an available iPhone Simulator
         run: |
           # Initialize CoreSimulator before asking Xcode for concrete destinations.
           xcrun simctl list devices available
@@ -332,12 +334,20 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/task146-native-reuse-input
 
+      - name: Acquire long-observation products from this workflow
+        if: ${{ env.TASK146_NATIVE_LONG_RUNNER == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: task146-native-long-${{ github.run_id }}
+          path: ${{ runner.temp }}/task146-native-reuse-input
+
       - name: Verify identical native products before reuse
-        if: ${{ inputs.task146_reuse_native_run != '' }}
+        if: ${{ inputs.task146_reuse_native_run != '' || env.TASK146_NATIVE_LONG_RUNNER == 'true' }}
         run: python3 .github/ci/ios-native-product-reuse.py
 
-      - name: Build Debug
-        if: ${{ inputs.task146_reuse_native_run == '' }}
+      - &build_native_debug
+        name: Build Debug
+        if: ${{ inputs.task146_reuse_native_run == '' && env.TASK146_NATIVE_LONG_RUNNER != 'true' }}
         timeout-minutes: 15
         env:
           TASK146_BUILD_SHARD: ${{ matrix.shard }}
@@ -418,14 +428,17 @@ jobs:
           raise SystemExit(code)
           PYBUILD
 
-      - name: Package exact ordinary ARM app
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task146_export_ordinary_app == true && matrix.shard == 'focused' && inputs.task146_reuse_native_run == '' }}
+      - &package_native_xctest
+        name: Package exact ARM products
+        if: ${{ env.TASK146_NATIVE_LONG_BUILDER == 'true' || (github.event_name == 'workflow_dispatch' && inputs.task146_export_ordinary_app == true && matrix.shard == 'focused' && inputs.task146_reuse_native_run == '') }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           python3 - <<'PY'
           import hashlib,json,os,stat,subprocess,tarfile
           from pathlib import Path
           head=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
-          assert head==os.environ['GITHUB_SHA']
+          assert head==os.environ['EXPECTED_HEAD']
           roots=list((Path.home()/'Library/Developer/Xcode/DerivedData').glob('iOSMerchandiseControl-*/Build/Products/Debug-iphonesimulator/iOSMerchandiseControl.app'))
           assert len(roots)==1, 'require the single product compiled by this fresh job'
           app=roots[0];assert app.is_dir() and not app.is_symlink()
@@ -487,14 +500,16 @@ jobs:
           print(json.dumps({key:manifest[key]for key in ['scope','head','architecture','appBytes','packageBytes','fileCount']}))
           PY
 
-      - name: Preserve exact ordinary ARM app
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task146_export_ordinary_app == true && matrix.shard == 'focused' && inputs.task146_reuse_native_run == '' }}
+      - &preserve_native_xctest
+        name: Preserve exact ARM products
+        if: ${{ env.TASK146_NATIVE_LONG_BUILDER == 'true' || (github.event_name == 'workflow_dispatch' && inputs.task146_export_ordinary_app == true && matrix.shard == 'focused' && inputs.task146_reuse_native_run == '') }}
         uses: actions/upload-artifact@v4
         with:
-          name: task146-ordinary-app-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.TASK146_NATIVE_LONG_BUILDER == 'true' && format('task146-native-long-{0}', github.run_id) || format('task146-ordinary-app-{0}-{1}', github.run_id, github.run_attempt) }}
           path: ${{ runner.temp }}/task146-ordinary-app/
           if-no-files-found: error
-          retention-days: 1
+          overwrite: ${{ env.TASK146_NATIVE_LONG_BUILDER == 'true' }}
+          retention-days: 7
           compression-level: 0
 
       - name: Release SDK memory before Simulator boot
@@ -1024,8 +1039,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  long-observation-build:
+    if: &run_complete_native ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    name: Build isolated long-observation products
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        shard: [ui-long-observation]
+    env:
+      TASK146_NATIVE_LONG_BUILDER: 'true'
+    steps:
+      - *checkout_test_head
+      - *verify_native_contracts
+      - *admit_native_disk
+      - *select_native_simulator
+      - *build_native_debug
+      - *package_native_xctest
+      - *preserve_native_xctest
+
+  long-observation:
+    if: *run_complete_native
+    name: XCTest (ui-long-observation)
+    needs: long-observation-build
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      matrix:
+        shard: [ui-long-observation]
+    env:
+      TASK146_NATIVE_LONG_RUNNER: 'true'
+    steps: *native_xctest_steps
+
   product-images-release:
-    if: ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    if: *run_complete_native
     runs-on: macos-26
     timeout-minutes: 75
     steps:
@@ -1046,7 +1093,7 @@ jobs:
 
   complete-coverage:
     if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
-    needs: product-images
+    needs: [product-images, long-observation]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1063,7 +1110,7 @@ jobs:
         if: ${{ always() }}
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          MATRIX_RESULT: ${{ needs.product-images.result }}
+          MATRIX_RESULT: ${{ needs.product-images.result == 'success' && needs.long-observation.result || needs.product-images.result }}
         run: python3 .github/ci/ios-xctest-shards.py aggregate "$RUNNER_TEMP/ios-all-shards"
       - name: Preserve aggregate accounting
         if: ${{ always() }}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Admit the retained f33f B2 SDK product for a CI-only driver correction."""
+"""Verify signed native test products before reuse on an independent runner."""
 import hashlib
 import json
 import os
@@ -62,7 +62,7 @@ def extract(package, destination, pins):
         assert sha(path) == row["sha256"]
 
 
-def validate_plan_paths(plan):
+def validate_plan_paths(plan, same_workflow=False):
     # This immutable SDK plan has one coverage-only source prefix. It is not
     # an executable lookup and is retained byte-for-byte, including its gap.
     source_prefix = "/Users/runner/Library/Developer/Xcode/DerivedData/iOSMerchandiseControl-bbhhhqdbwqiitfbjjwnjszuswnjd/SourcePackages/checkouts/supabase-swift/Sources/Supabase/"
@@ -78,12 +78,27 @@ def validate_plan_paths(plan):
             old_paths.append((path, value))
     assert isinstance(plan, dict)
     walk(plan, [])
-    assert old_paths == [(["CodeCoverageBuildableInfos", 0, "SourceFilesCommonPathPrefix"], source_prefix)]
+    if same_workflow:
+        assert all(len(path) == 3 and path[0] == "CodeCoverageBuildableInfos"
+                   and isinstance(path[1], int) and path[2] == "SourceFilesCommonPathPrefix"
+                   and "/SourcePackages/checkouts/" in prefix
+                   for path, prefix in old_paths), old_paths
+    else:
+        assert old_paths == [(["CodeCoverageBuildableInfos", 0, "SourceFilesCommonPathPrefix"], source_prefix)]
     configurations = plan["TestConfigurations"]
     assert len(configurations) == 1
     targets = configurations[0]["TestTargets"]
     assert {target["BlueprintName"] for target in targets} == {"iOSMerchandiseControlTests", "iOSMerchandiseControlUITests"}
+    root = "__TESTROOT__/Debug-iphonesimulator/"
+    product_paths = {
+        root + "iOSMerchandiseControl.app",
+        root + "iOSMerchandiseControl.app/PlugIns/iOSMerchandiseControlTests.xctest",
+        root + "iOSMerchandiseControlUITests-Runner.app",
+        root + "iOSMerchandiseControlUITests-Runner.app/PlugIns/iOSMerchandiseControlUITests.xctest",
+    }
     for target in targets:
+        if same_workflow:
+            assert set(target["DependentProductPaths"]) == product_paths
         name = target["BlueprintName"]
         assert target["TestBundlePath"] == "__TESTHOST__/PlugIns/"+name+".xctest"
         host = "iOSMerchandiseControlUITests-Runner.app" if name.endswith("UITests") else "iOSMerchandiseControl.app"
@@ -91,27 +106,44 @@ def validate_plan_paths(plan):
         if name.endswith("UITests"):
             assert target["UITargetAppPath"] == "__TESTROOT__/Debug-iphonesimulator/iOSMerchandiseControl.app"
     return {"executablePaths": "RELATIVE_TESTROOT_AND_TESTHOST_VERIFIED",
-            "unchangedCoverageSourcePrefix": source_prefix,
+            "unchangedDerivedDataCoveragePrefixes": [prefix for _, prefix in old_paths],
             "coverageSourceAvailability": "NOT_EXPORTED_GAP_NOT_NATIVE_EXECUTABLE_INPUT"}
 
 
 def main():
-    assert os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-    assert os.environ["TASK146_REUSE_NATIVE_RUN"] == SOURCE_RUN
-    selectors = json.loads(os.environ["TASK146_FOCUSED_TESTS"])
-    assert selectors == ["iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld"]
+    same_workflow = os.environ.get("TASK146_NATIVE_LONG_RUNNER") == "true"
+    consumer_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if same_workflow:
+        assert not os.environ.get("TASK146_REUSE_NATIVE_RUN")
+        assert not os.environ.get("TASK146_FOCUSED_TESTS")
+        source_run = os.environ["GITHUB_RUN_ID"]
+        source_head = consumer_head
+    else:
+        assert os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+        assert os.environ["TASK146_REUSE_NATIVE_RUN"] == SOURCE_RUN
+        selectors = json.loads(os.environ["TASK146_FOCUSED_TESTS"])
+        assert selectors == ["iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld"]
+        source_run, source_head = SOURCE_RUN, SOURCE_HEAD
     temporary = Path(os.environ["RUNNER_TEMP"])
     incoming = temporary/"task146-native-reuse-input"
     assert {p.name for p in incoming.iterdir()} == set(MANIFEST_HASHES) | {"ordinary-app.tar.gz", "native-test-support.tar.gz"}
-    for name, digest in MANIFEST_HASHES.items():
-        assert not (incoming/name).is_symlink() and sha(incoming/name) == digest
+    assert all(p.is_file() and not p.is_symlink() for p in incoming.iterdir())
+    manifest_hashes = {name: sha(incoming/name) for name in MANIFEST_HASHES}
+    if not same_workflow:
+        assert manifest_hashes == MANIFEST_HASHES
     app = json.loads((incoming/"ordinary-app.manifest.json").read_text())
     native = json.loads((incoming/"native-test-support.manifest.json").read_text())
-    assert native["appManifestSHA256"] == MANIFEST_HASHES["ordinary-app.manifest.json"]
+    assert native["appManifestSHA256"] == manifest_hashes["ordinary-app.manifest.json"]
+    assert app["runAttempt"] == native["runAttempt"]
+    if same_workflow:
+        assert 1 <= int(app["runAttempt"]) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
+        assert app["workflowSHA256"] == sha(Path(".github/workflows/ios-product-images-ci.yml"))
+    else:
+        assert app["runAttempt"] == "1"
     xcode = subprocess.check_output(["xcodebuild", "-version"], text=True).strip()
     arch = subprocess.check_output(["uname", "-m"], text=True).strip()
     for descriptor, name in [(app, "ordinary-app.tar.gz"), (native, "native-test-support.tar.gz")]:
-        assert descriptor["head"] == SOURCE_HEAD and descriptor["runID"] == SOURCE_RUN and descriptor["runAttempt"] == "1"
+        assert descriptor["head"] == source_head and descriptor["runID"] == source_run
         assert descriptor["xcode"] == xcode and descriptor["architecture"] == arch == "arm64"
         package = incoming/name
         assert package.stat().st_size == descriptor["packageBytes"] and sha(package) == descriptor["packageSHA256"]
@@ -138,13 +170,14 @@ def main():
     extract(incoming/"native-test-support.tar.gz", products, native["files"])
     plan = products/native["xctestrun"]
     parsed = plistlib.loads(plan.read_bytes())
-    plan_paths = validate_plan_paths(parsed)
+    plan_paths = validate_plan_paths(parsed, same_workflow=same_workflow)
     for bundle in [products/"Debug-iphonesimulator/iOSMerchandiseControl.app", products/"Debug-iphonesimulator/iOSMerchandiseControlUITests-Runner.app"]:
         subprocess.run(["codesign", "--verify", "--strict", str(bundle)], check=True)
     (temporary/"task146-debug-build-profile.json").write_text(json.dumps(profile, indent=2)+"\n")
-    receipt = {"status": "PASS_IDENTICAL_NATIVE_PRODUCTS", "sourceHead": SOURCE_HEAD, "sourceRun": SOURCE_RUN,
-               "consumerHead": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-               "sourceTrees": native["sourceTrees"], "manifestSHA256": MANIFEST_HASHES, "plan": str(plan),
+    receipt = {"status": "PASS_IDENTICAL_NATIVE_PRODUCTS", "sourceHead": source_head,
+               "sourceRun": source_run, "sourceAttempt": app["runAttempt"], "consumerHead": consumer_head,
+               "sameWorkflow": same_workflow, "sourceTrees": native["sourceTrees"],
+               "manifestSHA256": manifest_hashes, "plan": str(plan),
                "nativeFilesVerified": len(app["files"])+len(native["files"]), "architecture": arch,
                "xcode": xcode, "runtime": selected[0][0], "SDKCompilationInConsumer": "NOT_RUN_REUSED_EXACT_SOURCE_PRODUCTS",
                "nativeAcceptance": "NOT_RUN_YET", "planPaths": plan_paths}
