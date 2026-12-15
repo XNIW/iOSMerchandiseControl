@@ -1025,7 +1025,7 @@ jobs:
           retention-days: 1
 
   product-images-release:
-    if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+    if: ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     runs-on: macos-26
     timeout-minutes: 75
     steps:
