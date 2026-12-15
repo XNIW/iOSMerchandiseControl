@@ -305,7 +305,16 @@ def latest_shard_jobs(path, expected_shards, run_id, max_attempt):
     assert set(attempts) == set(expected_shards), 'missing GitHub shard jobs'
 
     latest = {}
-    execution_fields = ('head_sha', 'runner_id', 'status', 'conclusion', 'started_at', 'completed_at', 'steps')
+    execution_fields = ('head_sha', 'status', 'conclusion', 'completed_at', 'steps')
+
+    def recorded_execution(job):
+        unassigned = (job['conclusion'] == 'cancelled' and job['runner_id'] in (None, 0)
+                      and not job['steps'] and job['started_at'] == job['created_at'])
+        # A cancelled queue record has no runner or execution start. GitHub can
+        # replace those placeholders when it represents the record in a retry.
+        runner_and_start = (None, None) if unassigned else (job['runner_id'], job['started_at'])
+        return tuple(job[key] for key in execution_fields) + runner_and_start
+
     for shard, jobs in attempts.items():
         job = jobs[max(jobs)]
         assert job['status'] == 'completed', 'latest GitHub shard job still active'
@@ -315,7 +324,7 @@ def latest_shard_jobs(path, expected_shards, run_id, max_attempt):
             originals = [previous for previous in jobs.values()
                          if previous['run_attempt'] < job['run_attempt']
                          and previous['created_at'] <= previous['completed_at']
-                         and all(previous[key] == job[key] for key in execution_fields)]
+                         and recorded_execution(previous) == recorded_execution(job)]
             assert len(originals) == 1, 'cannot bind copied GitHub job to its original execution'
             job = originals[0]
         latest[shard] = job
