@@ -290,22 +290,37 @@ def aggregate(directory):
     expected_shards = {row['id']: set(row['expected']) for row in manifest['shards']}
     selections = {row['id']: shard_selection(manifest, row) for row in manifest['shards']}
     reports = {}
+    attempts = {}
     errors = []
-    for path in Path(directory).glob('*/ios-xctest-shard/coverage.json'):
+    run_id = os.environ['GITHUB_RUN_ID']
+    max_attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
+    head = os.environ['EXPECTED_HEAD']
+    manifest_sha = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+    seen = set()
+    for path in sorted(Path(directory).glob('*/ios-xctest-shard/coverage.json')):
         report = json.loads(path.read_text())
-        shard = report['shard']
-        if shard in reports or shard not in expected_shards:
-            errors.append('duplicate/unknown shard: ' + shard)
-        reports[shard] = report
+        shard = report.get('shard')
+        raw_attempt = report.get('runAttempt')
+        if not (shard in expected_shards and isinstance(raw_attempt, str) and raw_attempt.isdecimal()
+                and 1 <= int(raw_attempt) <= max_attempt
+                and path.parents[1].name == f'task145-ci-shard-{shard}-{run_id}-{raw_attempt}'
+                and report.get('runId') == run_id and report.get('head') == head
+                and report.get('manifestSHA256') == manifest_sha):
+            errors.append('wrong shard provenance: ' + path.parents[1].name)
+            continue
+        attempt = int(raw_attempt)
+        if (shard, attempt) in seen:
+            errors.append(f'duplicate shard attempt: {shard} {attempt}')
+            continue
+        seen.add((shard, attempt))
+        if attempt > attempts.get(shard, 0):
+            attempts[shard] = attempt
+            reports[shard] = report
     all_cases = {}
     for shard, expected in expected_shards.items():
         report = reports.get(shard, {})
-        if report.get('head') != os.environ['EXPECTED_HEAD']:
-            errors.append(shard + ': missing/wrong-head report')
-        if report.get('runId') != os.environ['GITHUB_RUN_ID'] or report.get('runAttempt') != os.environ['GITHUB_RUN_ATTEMPT']:
-            errors.append(shard + ': wrong run/attempt')
-        if report.get('manifestSHA256') != hashlib.sha256(MANIFEST.read_bytes()).hexdigest():
-            errors.append(shard + ': wrong manifest')
+        if not report:
+            errors.append(shard + ': missing exact report')
         cases = report.get('cases', {})
         selection = selections[shard]
         if set(cases) != expected or report.get('status') not in QUALIFIED_STATUSES:
@@ -336,8 +351,8 @@ def aggregate(directory):
     if set(counts) - {'Passed', 'Skipped', 'DEFERRED_USER'}:
         errors.append('FAIL/NOT_RUN/unknown case result')
     status = 'FAIL' if errors else qualified_status(counts)
-    result = {'status': status, 'head': os.environ['EXPECTED_HEAD'], 'counts': counts,
-              'errors': errors, 'cases': all_cases,
+    result = {'status': status, 'head': head, 'counts': counts,
+              'errors': errors, 'cases': all_cases, 'shardAttempts': attempts,
               'expectedTotal': len(all_cases),
               'observedTotal': sum(value != 'DEFERRED_USER' and value != 'NOT_RUN' for value in all_cases.values()),
               'deferredTotal': counts.get('DEFERRED_USER', 0),

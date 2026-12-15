@@ -489,9 +489,14 @@ jobs:
           for dependency in ['Vendor 2','Package.swift','Package.resolved','.gitmodules']:
               pin=subprocess.run(['git','rev-parse','--verify','HEAD:'+dependency],text=True,capture_output=True)
               if pin.returncode==0:source_trees[dependency]=pin.stdout.strip()
+          listed=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','--json'],text=True,timeout=20))
+          devices=[{'runtime':runtime,'type':device['deviceTypeIdentifier']}
+                   for runtime,entries in listed['devices'].items() for device in entries
+                   if device['udid']==os.environ['DEVICE_ID']]
+          assert len(devices)==1
           support_manifest={'scope':'NATIVE_TEST_SUPPORT_ONLY_NO_SECOND_APP_COPY_NOT_RUNTIME_ACCEPTANCE',
               'head':head,'runID':os.environ['GITHUB_RUN_ID'],'runAttempt':os.environ['GITHUB_RUN_ATTEMPT'],
-              'architecture':manifest['architecture'],'xcode':manifest['xcode'],
+              'architecture':manifest['architecture'],'xcode':manifest['xcode'],'destination':devices[0],
               'appManifestSHA256':hashlib.sha256((out/'ordinary-app.manifest.json').read_bytes()).hexdigest(),
               'sourceTrees':source_trees,'debugBuildProfile':manifest['debugBuildProfile'],
               'packageBytes':support.stat().st_size,'packageSHA256':hashlib.sha256(support.read_bytes()).hexdigest(),
@@ -1034,7 +1039,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: task146-native-postflight-${{ matrix.shard || 'release' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: task146-native-postflight-${{ env.TASK146_NATIVE_LONG_BUILDER == 'true' && 'ui-long-observation-build' || matrix.shard || 'release' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/task146-native-postflight.json
           if-no-files-found: error
           retention-days: 1
@@ -1057,6 +1062,8 @@ jobs:
       - *build_native_debug
       - *package_native_xctest
       - *preserve_native_xctest
+      - *record_native_disk_postflight
+      - *preserve_native_disk_postflight
 
   long-observation:
     if: *run_complete_native
@@ -1104,7 +1111,7 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          pattern: task145-ci-shard-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: task145-ci-shard-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ios-all-shards
       - name: Require complete original coverage
         if: ${{ always() }}

@@ -160,7 +160,12 @@ def main():
     assert profile["assertionProbe"]["status"] == "PASS_REAL_DEBUG_ASSERTION_RETAINED"
     devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True, timeout=20))
     selected = [(runtime, device) for runtime, rows in devices["devices"].items() for device in rows if device["udid"] == os.environ["DEVICE_ID"]]
-    assert len(selected) == 1 and selected[0][0] == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" and selected[0][1]["name"] == "iPhone 16e"
+    assert len(selected) == 1
+    runtime, device = selected[0]
+    if same_workflow:
+        assert native["destination"] == {"runtime": runtime, "type": device["deviceTypeIdentifier"]}
+    else:
+        assert runtime == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" and device["name"] == "iPhone 16e"
     bytes_to_extract = sum(x["bytes"] for x in app["files"]+native["files"])
     assert shutil.disk_usage(temporary).free-bytes_to_extract-500_000_000 >= 30_300_000_000
     products = temporary/"task146-native-reused-products"
