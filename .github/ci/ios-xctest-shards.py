@@ -27,6 +27,7 @@ USER_DEFERRAL = {
     'scope': 'CI_ONLY_REAL_IOS_OS_OFFLINE_T18',
 }
 QUALIFIED_STATUSES = {'PASS', 'COMPLETE_WITH_OPT_IN_SKIPS', 'COMPLETE_WITH_USER_DEFERRALS'}
+XCTEST_STEP = 'XCTest exact coverage shard'
 
 
 def write(path, value):
@@ -36,6 +37,8 @@ def write(path, value):
 
 def load_manifest():
     manifest = json.loads(MANIFEST.read_text())
+    shard_ids = [shard['id'] for shard in manifest['shards']]
+    assert len(shard_ids) == len(set(shard_ids)), 'duplicate coverage shard'
     ids = [case for shard in manifest['shards'] for case in shard['expected']]
     assert ids and len(ids) == len(set(ids))
     assert all(ID.fullmatch(case) for case in ids)
@@ -215,6 +218,7 @@ def run(shard_id):
 
 def test_cases(value):
     found = []
+    skip_reasons = {}
     def visit(node, module=None):
         if isinstance(node, dict):
             if node.get('nodeType') in {'Unit test bundle', 'UI test bundle'}:
@@ -225,6 +229,13 @@ def test_cases(value):
                     selector = str(module) + '/' + selector
                 assert ID.fullmatch(selector), 'unknown exported test selector'
                 found.append((selector, node['result']))
+                if node['result'] == 'Skipped':
+                    prefix = 'Test skipped - '
+                    reasons = [child['name'][len(prefix):].strip() for child in node.get('children', [])
+                               if child.get('nodeType') == 'Failure Message'
+                               and child.get('name', '').startswith(prefix)]
+                    if len(reasons) == 1 and reasons[0]:
+                        skip_reasons[selector] = reasons[0]
             for child in node.values():
                 visit(child, module)
         elif isinstance(node, list):
@@ -232,7 +243,7 @@ def test_cases(value):
                 visit(child, module)
     visit(value)
     assert len(found) == len(dict(found)), 'duplicate exported test selector'
-    return dict(found)
+    return dict(found), skip_reasons
 
 
 def qualify(shard_id):
@@ -246,7 +257,7 @@ def qualify(shard_id):
                   coverageScope='FOCUSED_NOT_FINAL' if shard_id == 'focused' else 'FULL_SHARD',
                   expectedTotal=len(expected), observedTotal=0, deferredTotal=len(selection['deferredIds']),
                   cases={case: 'DEFERRED_USER' if case in selection['deferredIds'] else 'NOT_RUN'
-                         for case in expected}, errors=[])
+                         for case in expected}, errors=[], skipReasons={})
     try:
         run_record = json.loads((output / 'run.json').read_text())
         assert {key: run_record[key] for key in current_provenance()} == current_provenance()
@@ -263,7 +274,7 @@ def qualify(shard_id):
             entry = next(item for item in provenance['exports'] if item['stdout'] == name)
             assert entry['complete'] is True, 'incomplete bounded result export'
         summary = json.loads((exported / 'summary.json').read_text())
-        observed = test_cases(json.loads((exported / 'tests.json').read_text()))
+        observed, report['skipReasons'] = test_cases(json.loads((exported / 'tests.json').read_text()))
         report['unexpected'] = sorted(set(observed) - set(active))
         report['missing'] = sorted(set(active) - set(observed))
         report['observedTotal'] = len(observed)
@@ -281,54 +292,78 @@ def qualify(shard_id):
         assert summary['skippedTests'] == counts['Skipped']
         assert set(counts).issubset({'Passed', 'Failed', 'Skipped'}), 'unterminated result case'
         assert not report['unexpectedSkips'], 'unapproved skip'
+        assert set(report['skipReasons']) == {case for case in observed if observed[case] == 'Skipped'}, 'missing skip reason'
         assert run_record.get('xcodeExit') == 0 and counts['Failed'] == 0
         report['status'] = qualified_status(report['counts'])
-    except (AssertionError, KeyError, ValueError, OSError, StopIteration) as error:
+    except (AssertionError, KeyError, ValueError, OSError, StopIteration, TypeError, AttributeError) as error:
         report['errors'].append(type(error).__name__ + ': ' + str(error))
     write(output / 'coverage.json', report)
     return 0 if report['status'] in QUALIFIED_STATUSES else 1
 
 
-def latest_shard_jobs(path, expected_shards, run_id, max_attempt):
+def latest_shard_jobs(path, expected_shards, run_id, max_attempt, head):
     pages = json.loads(path.read_text())
+    assert isinstance(pages, list) and pages, 'invalid GitHub job pages'
     job_names = {f'XCTest ({shard})': shard for shard in expected_shards}
-    attempts = collections.defaultdict(dict)
+    recorded = collections.defaultdict(list)
     for page in pages:
+        assert isinstance(page, dict) and isinstance(page.get('jobs'), list), 'invalid GitHub job page'
         for job in page['jobs']:
+            assert isinstance(job, dict), 'invalid GitHub job record'
             shard = job_names.get(job.get('name'))
-            if shard is None:
-                continue
-            attempt = job['run_attempt']
-            assert str(job['run_id']) == run_id and isinstance(attempt, int) and 1 <= attempt <= max_attempt
-            assert attempt not in attempts[shard], 'duplicate GitHub job for one shard attempt'
-            attempts[shard][attempt] = job
-    assert set(attempts) == set(expected_shards), 'missing GitHub shard jobs'
+            if shard is not None:
+                recorded[shard].append(job)
 
-    latest = {}
-    execution_fields = ('head_sha', 'status', 'conclusion', 'completed_at', 'steps')
+    latest, errors = {}, []
+    for shard in expected_shards:
+        try:
+            latest[shard] = latest_shard_job(recorded[shard], run_id, max_attempt, head)
+        except (AssertionError, KeyError, TypeError, ValueError) as error:
+            errors.append(f'{shard}: shard attempt provenance: {type(error).__name__}: {error}')
+    return latest, errors
 
-    def recorded_execution(job):
-        unassigned = (job['conclusion'] == 'cancelled' and job['runner_id'] in (None, 0)
-                      and not job['steps'] and job['started_at'] == job['created_at'])
-        # A cancelled queue record has no runner or execution start. GitHub can
-        # replace those placeholders when it represents the record in a retry.
-        runner_and_start = (None, None) if unassigned else (job['runner_id'], job['started_at'])
-        return tuple(job[key] for key in execution_fields) + runner_and_start
 
-    for shard, jobs in attempts.items():
-        job = jobs[max(jobs)]
-        assert job['status'] == 'completed', 'latest GitHub shard job still active'
-        if job['completed_at'] < job['created_at']:
-            # A partial rerun creates new records for retained executions.
-            # Recover the attempt only when its original execution is exact.
-            originals = [previous for previous in jobs.values()
-                         if previous['run_attempt'] < job['run_attempt']
-                         and previous['created_at'] <= previous['completed_at']
-                         and recorded_execution(previous) == recorded_execution(job)]
-            assert len(originals) == 1, 'cannot bind copied GitHub job to its original execution'
-            job = originals[0]
-        latest[shard] = job
-    return latest
+def recorded_execution(job):
+    unassigned = (job['conclusion'] == 'cancelled' and job['runner_id'] in (None, 0)
+                  and not job['steps'] and job['started_at'] == job['created_at'])
+    # GitHub can replace the execution placeholders of an unassigned queue
+    # cancellation when presenting the record again in a partial rerun.
+    runner_and_start = (None, None) if unassigned else (job['runner_id'], job['started_at'])
+    fields = ('head_sha', 'status', 'conclusion', 'completed_at', 'steps')
+    return tuple(job[key] for key in fields) + runner_and_start
+
+
+def latest_shard_job(records, run_id, max_attempt, head):
+    assert records, 'missing GitHub shard jobs'
+    jobs = {}
+    for job in records:
+        attempt = job['run_attempt']
+        assert str(job['run_id']) == run_id and job['head_sha'] == head, 'foreign GitHub run or head'
+        assert type(attempt) is int and 1 <= attempt <= max_attempt, 'invalid job attempt'
+        assert attempt not in jobs, 'duplicate GitHub job for one shard attempt'
+        assert all(isinstance(job[key], str) for key in ('created_at', 'started_at', 'completed_at')), 'invalid job timestamps'
+        assert isinstance(job['steps'], list) and all(isinstance(step, dict) for step in job['steps']), 'invalid job steps'
+        assert job['runner_id'] is None or type(job['runner_id']) is int, 'invalid job runner'
+        jobs[attempt] = job
+    assert max_attempt in jobs, 'missing GitHub shard job for current attempt'
+    job = jobs[max_attempt]
+    assert job['status'] == 'completed', 'latest GitHub shard job still active'
+    if job['completed_at'] < job['created_at']:
+        # A copied record can use an older receipt only when it binds to one
+        # exact execution. A fresh failed job always owns its attempt.
+        originals = [previous for attempt, previous in jobs.items()
+                     if attempt < job['run_attempt']
+                     and previous['created_at'] <= previous['completed_at']
+                     and recorded_execution(previous) == recorded_execution(job)]
+        assert len(originals) == 1, 'cannot bind copied GitHub job to its original execution'
+        job = originals[0]
+    if job['conclusion'] == 'success':
+        assert job['runner_id'] > 0, 'successful job has no runner'
+        for name in (XCTEST_STEP, 'Account for every selected test'):
+            steps = [step for step in job['steps'] if step.get('name') == name]
+            assert (len(steps) == 1 and steps[0].get('status') == 'completed'
+                    and steps[0].get('conclusion') == 'success'), f'missing successful {name} step'
+    return job
 
 
 def aggregate(directory):
@@ -344,10 +379,12 @@ def aggregate(directory):
     manifest_sha = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
     required_attempts = {}
     job_conclusions = {}
+    if os.environ.get('SHARD_DOWNLOAD_OUTCOME') != 'success':
+        errors.append('shard artifact download did not succeed')
     try:
-        assert os.environ.get('SHARD_DOWNLOAD_OUTCOME') == 'success', 'shard artifact download did not succeed'
-        latest_jobs = latest_shard_jobs(
-            Path(os.environ['RUNNER_TEMP']) / 'ios-shard-jobs.json', expected_shards, run_id, max_attempt)
+        latest_jobs, job_errors = latest_shard_jobs(
+            Path(os.environ['RUNNER_TEMP']) / 'ios-shard-jobs.json', expected_shards, run_id, max_attempt, head)
+        errors.extend(job_errors)
         required_attempts = {shard: job['run_attempt'] for shard, job in latest_jobs.items()}
         job_conclusions = {shard: job['conclusion'] for shard, job in latest_jobs.items()}
     except (AssertionError, KeyError, OSError, TypeError, ValueError) as error:
@@ -356,47 +393,72 @@ def aggregate(directory):
         if conclusion != 'success':
             errors.append(f'{shard}: latest GitHub job concluded {conclusion!r}')
     for shard, attempt in required_attempts.items():
-        artifact = f'task145-ci-shard-{shard}-{run_id}-{attempt}'
-        path = Path(directory) / artifact / 'ios-xctest-shard' / 'coverage.json'
+        job = latest_jobs[shard]
+        executions = [step for step in job['steps'] if step.get('name') == XCTEST_STEP]
+        if (not job['runner_id'] or len(executions) != 1 or executions[0].get('status') != 'completed'
+                or executions[0].get('conclusion') not in {'success', 'failure', 'cancelled'}):
+            continue
+        artifact = f'task146-ci-coverage-{shard}-{run_id}-{attempt}'
+        path = Path(directory) / artifact / 'coverage.json'
         try:
             report = json.loads(path.read_text())
+            assert isinstance(report, dict), 'invalid coverage receipt'
             assert (report.get('shard') == shard and report.get('runAttempt') == str(attempt)
                     and report.get('runId') == run_id and report.get('head') == head
                     and report.get('manifestSHA256') == manifest_sha), 'wrong receipt provenance'
+            assert report.get('coverageScope') == 'FULL_SHARD', 'receipt is not full shard coverage'
+            cases = report.get('cases')
+            assert isinstance(cases, dict) and all(isinstance(value, str) for value in cases.values()), 'invalid case map'
+            if job['conclusion'] == 'success':
+                assert type(report.get('xcodeExit')) is int and report['xcodeExit'] == 0, 'XCTest exit is unverified'
         except (AssertionError, OSError, TypeError, ValueError) as error:
             errors.append(artifact + ': ' + str(error))
             continue
         attempts[shard] = attempt
         reports[shard] = report
-    all_cases = {}
+    all_cases, skip_reasons = {}, {}
     for shard, expected in expected_shards.items():
-        report = reports.get(shard, {})
-        if not report or attempts.get(shard) != required_attempts.get(shard):
-            errors.append(shard + ': missing exact latest job report')
-        cases = report.get('cases', {})
         selection = selections[shard]
-        if set(cases) != expected or report.get('status') not in QUALIFIED_STATUSES:
-            errors.append(shard + ': FAIL/NOT_RUN/incomplete')
+        deferred = set(selection['deferredIds'])
+        all_cases.update({case: 'DEFERRED_USER' if case in deferred else 'NOT_RUN' for case in expected})
+        report = reports.get(shard)
+        if not report:
+            errors.append(shard + ': missing exact latest job report')
+            continue
+        cases = report['cases']
+        errors_before = len(errors)
+        allowed_statuses = {'Passed', 'Skipped', 'Failed', 'NOT_RUN', 'DEFERRED_USER'}
+        if set(cases) != expected or set(cases.values()) - allowed_statuses:
+            errors.append(shard + ': invalid coverage case identities or statuses')
         if any(report.get(key) != value for key, value in selection.items()):
             errors.append(shard + ': wrong user deferral scope/reason/selection')
-        deferred = set(selection['deferredIds'])
         if {case for case, result in cases.items() if result == 'DEFERRED_USER'} != deferred:
             errors.append(shard + ': wrong deferred case identities')
         if any(result == 'Skipped' and case not in manifest['allowedOptInSkips'] for case, result in cases.items()):
             errors.append(shard + ': unapproved skip')
+        local_reasons = report.get('skipReasons')
+        skipped = {case for case, result in cases.items() if result == 'Skipped'}
+        if (not isinstance(local_reasons, dict) or set(local_reasons) != skipped
+                or not all(isinstance(reason, str) and reason.strip() for reason in local_reasons.values())):
+            errors.append(shard + ': missing or invalid skip reasons')
         case_counts = collections.Counter(cases.values())
-        observed_counts = collections.Counter(cases.get(case, 'NOT_RUN') for case in selection['activeExpected'])
+        observed_counts = collections.Counter(cases[case] for case in selection['activeExpected']
+                                             if case in cases and cases[case] != 'NOT_RUN')
         if report.get('counts') != dict(case_counts) or report.get('observedCounts') != dict(observed_counts):
             errors.append(shard + ': inconsistent result counts')
         if (report.get('expectedTotal') != len(expected)
-                or report.get('observedTotal') != len(selection['activeExpected'])
+                or report.get('observedTotal') != sum(observed_counts.values())
                 or report.get('deferredTotal') != len(deferred)):
             errors.append(shard + ': inconsistent observed/deferred totals')
-        if report.get('status') != qualified_status(case_counts):
+        if len(errors) == errors_before:
+            all_cases.update(cases)
+            skip_reasons.update(local_reasons)
+        if report.get('status') not in QUALIFIED_STATUSES:
+            errors.append(shard + ': FAIL/NOT_RUN/incomplete')
+        elif report.get('status') != qualified_status(case_counts):
             errors.append(shard + ': status does not preserve deferral/skip result')
         if report.get('errors') != []:
             errors.append(shard + ': qualification errors')
-        all_cases.update({case: cases.get(case, 'DEFERRED_USER' if case in deferred else 'NOT_RUN') for case in expected})
     counts = dict(collections.Counter(all_cases.values()))
     if os.environ['MATRIX_RESULT'] != 'success':
         errors.append('matrix job result: ' + os.environ['MATRIX_RESULT'])
@@ -404,7 +466,8 @@ def aggregate(directory):
         errors.append('FAIL/NOT_RUN/unknown case result')
     status = 'FAIL' if errors else qualified_status(counts)
     result = {'status': status, 'head': head, 'counts': counts,
-              'errors': errors, 'cases': all_cases, 'shardAttempts': attempts, 'requiredShardAttempts': required_attempts,
+              'errors': errors, 'cases': all_cases, 'skipReasons': skip_reasons,
+              'shardAttempts': attempts, 'requiredShardAttempts': required_attempts,
               'latestShardJobConclusions': job_conclusions,
               'expectedTotal': len(all_cases),
               'observedTotal': sum(value != 'DEFERRED_USER' and value != 'NOT_RUN' for value in all_cases.values()),

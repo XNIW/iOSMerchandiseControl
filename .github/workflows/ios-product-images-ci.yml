@@ -927,6 +927,15 @@ jobs:
         if: ${{ always() && matrix.shard != 'campaign-a' }}
         run: python3 .github/ci/ios-xctest-shards.py qualify '${{ matrix.shard }}'
 
+      - name: Preserve coverage receipt for aggregation
+        if: ${{ always() && matrix.shard != 'campaign-a' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: task146-ci-coverage-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios-xctest-shard/coverage.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Stop selected Simulator after native consumers
         if: ${{ always() && env.DEVICE_ID != '' }}
         run: |
@@ -1049,8 +1058,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Build once per UI profile. Each suite uses a different Simulator VM
-  # from the compilation and can run independently after its build.
+  # Each UI profile builds once. Its consumers depend only on that profile's
+  # producer, so a queued stock runner cannot suppress the timed suites.
   isolated-xctest-build:
     if: &run_complete_native ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
@@ -1059,10 +1068,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [ui-core, ui-long-observation]
+        shard: [ui-core]
     env:
       TASK146_NATIVE_ISOLATED_BUILDER: 'true'
-    steps:
+    steps: &isolated_native_build_steps
       - *checkout_test_head
       - *verify_native_contracts
       - *admit_native_disk
@@ -1073,6 +1082,19 @@ jobs:
       - *record_native_disk_postflight
       - *preserve_native_disk_postflight
 
+  isolated-timing-build:
+    if: *run_complete_native
+    name: Build isolated XCTest products (${{ matrix.shard }})
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ui-long-observation]
+    env:
+      TASK146_NATIVE_ISOLATED_BUILDER: 'true'
+    steps: *isolated_native_build_steps
+
   isolated-xctest:
     name: XCTest (${{ matrix.shard }})
     needs: isolated-xctest-build
@@ -1080,19 +1102,32 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      # Leave a macOS slot for the unit or Release job that can overlap this matrix.
-      max-parallel: 4
+      max-parallel: 2
       matrix:
         include:
-          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
-          - {shard: ui-tab-cycles, product_shard: ui-long-observation}
-          - {shard: ui-long-observation, product_shard: ui-long-observation}
           - {shard: ui-core, product_shard: ui-core}
           - {shard: ui-core-continuation, product_shard: ui-core}
           - {shard: ui-t18-it, product_shard: ui-core}
           - {shard: ui-t18-en, product_shard: ui-core}
           - {shard: ui-t18-es, product_shard: ui-core}
           - {shard: ui-t18-zh, product_shard: ui-core}
+    env:
+      TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
+    steps: *native_xctest_steps
+
+  isolated-timing-xctest:
+    name: XCTest (${{ matrix.shard }})
+    needs: isolated-timing-build
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
+          - {shard: ui-tab-cycles, product_shard: ui-long-observation}
+          - {shard: ui-long-observation, product_shard: ui-long-observation}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
@@ -1119,7 +1154,7 @@ jobs:
 
   complete-coverage:
     if: ${{ always() && inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
-    needs: [product-images, isolated-xctest, isolated-xctest-build]
+    needs: [product-images, isolated-xctest, isolated-xctest-build, isolated-timing-xctest, isolated-timing-build, product-images-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1130,20 +1165,23 @@ jobs:
         id: collect_shards
         uses: actions/download-artifact@v4
         with:
-          pattern: task145-ci-shard-*-${{ github.run_id }}-*
+          pattern: task146-ci-coverage-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ios-all-shards
       - name: Read recorded execution attempts for the shard jobs
+        if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" \
             > "$RUNNER_TEMP/ios-shard-jobs.json"
+      - name: Verify the coverage receipt parser
+        run: python3 -B .github/ci/test_ios_xctest_shards.py
       - name: Require complete original coverage
         if: ${{ always() }}
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           SHARD_DOWNLOAD_OUTCOME: ${{ steps.collect_shards.outcome }}
-          MATRIX_RESULT: ${{ needs.product-images.result == 'success' && needs.isolated-xctest.result == 'success' && needs.isolated-xctest-build.result || 'failure' }}
+          MATRIX_RESULT: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') && 'success' || 'failure' }}
         run: python3 .github/ci/ios-xctest-shards.py aggregate "$RUNNER_TEMP/ios-all-shards"
       - name: Preserve aggregate accounting
         if: ${{ always() }}
