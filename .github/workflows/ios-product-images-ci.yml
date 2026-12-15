@@ -909,7 +909,7 @@ jobs:
                           export('runtime-cost.log', ['xcrun','simctl','spawn',os.environ['DEVICE_ID'],
                               'log','show','--style','compact','--info',
                               '--start','@'+str(int(started)-1),'--end','@'+str(int(started+duration)+2),
-                              '--predicate','(subsystem == "com.niwcyber.iOSMerchandiseControl" AND category == "LocalBodyQualification") OR eventMessage BEGINSWITH "TASK146_B2_COST39" OR eventMessage BEGINSWITH "TASK146_R4_INIT"'])
+                              '--predicate','(subsystem == "com.niwcyber.iOSMerchandiseControl" AND category == "LocalBodyQualification") OR eventMessage BEGINSWITH "TASK146_B2_COST39" OR eventMessage BEGINSWITH "TASK146_R4_INIT" OR eventMessage BEGINSWITH "TASK145_T14_NATIVE_RESTORATION"'])
               except (KeyError, ValueError, OSError, TypeError, RecursionError) as error:
                   provenance['selectionErrorType'] = type(error).__name__
                   provenance['selectionStatus'] = 'NOT_PARSED_SELECTION_ERROR'
