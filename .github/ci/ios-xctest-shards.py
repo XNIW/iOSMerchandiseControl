@@ -285,6 +285,27 @@ def qualify(shard_id):
     return 0 if report['status'] in QUALIFIED_STATUSES else 1
 
 
+def required_shard_attempts(path, expected_shards, run_id, max_attempt):
+    pages = json.loads(path.read_text())
+    job_names = {f'XCTest ({shard})': shard for shard in expected_shards}
+    latest = {}
+    seen = set()
+    for page in pages:
+        for job in page['jobs']:
+            shard = job_names.get(job.get('name'))
+            if shard is None:
+                continue
+            attempt = job['run_attempt']
+            assert str(job['run_id']) == run_id and isinstance(attempt, int) and 1 <= attempt <= max_attempt
+            assert (shard, attempt) not in seen, 'duplicate GitHub job for one shard attempt'
+            seen.add((shard, attempt))
+            if shard not in latest or attempt > latest[shard]['run_attempt']:
+                latest[shard] = job
+    assert set(latest) == set(expected_shards), 'missing GitHub shard jobs'
+    assert all(job['status'] == 'completed' and job['conclusion'] == 'success' for job in latest.values())
+    return {shard: job['run_attempt'] for shard, job in latest.items()}
+
+
 def aggregate(directory):
     manifest = load_manifest()
     expected_shards = {row['id']: set(row['expected']) for row in manifest['shards']}
@@ -296,8 +317,19 @@ def aggregate(directory):
     max_attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
     head = os.environ['EXPECTED_HEAD']
     manifest_sha = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
+    required_attempts = {}
+    try:
+        assert os.environ.get('SHARD_DOWNLOAD_OUTCOME') == 'success', 'shard artifact download did not succeed'
+        required_attempts = required_shard_attempts(
+            Path(os.environ['RUNNER_TEMP']) / 'ios-shard-jobs.json', expected_shards, run_id, max_attempt)
+    except (AssertionError, KeyError, OSError, TypeError, ValueError) as error:
+        errors.append('shard attempt provenance: ' + type(error).__name__ + ': ' + str(error))
     seen = set()
-    for path in sorted(Path(directory).glob('*/ios-xctest-shard/coverage.json')):
+    for artifact in sorted(Path(directory).glob('task145-ci-shard-*')):
+        path = artifact / 'ios-xctest-shard' / 'coverage.json'
+        if not path.is_file():
+            errors.append('missing coverage receipt: ' + artifact.name)
+            continue
         report = json.loads(path.read_text())
         shard = report.get('shard')
         raw_attempt = report.get('runAttempt')
@@ -319,8 +351,8 @@ def aggregate(directory):
     all_cases = {}
     for shard, expected in expected_shards.items():
         report = reports.get(shard, {})
-        if not report:
-            errors.append(shard + ': missing exact report')
+        if not report or attempts.get(shard) != required_attempts.get(shard):
+            errors.append(shard + ': missing exact latest job report')
         cases = report.get('cases', {})
         selection = selections[shard]
         if set(cases) != expected or report.get('status') not in QUALIFIED_STATUSES:
@@ -352,7 +384,7 @@ def aggregate(directory):
         errors.append('FAIL/NOT_RUN/unknown case result')
     status = 'FAIL' if errors else qualified_status(counts)
     result = {'status': status, 'head': head, 'counts': counts,
-              'errors': errors, 'cases': all_cases, 'shardAttempts': attempts,
+              'errors': errors, 'cases': all_cases, 'shardAttempts': attempts, 'requiredShardAttempts': required_attempts,
               'expectedTotal': len(all_cases),
               'observedTotal': sum(value != 'DEFERRED_USER' and value != 'NOT_RUN' for value in all_cases.values()),
               'deferredTotal': counts.get('DEFERRED_USER', 0),

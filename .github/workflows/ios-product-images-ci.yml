@@ -1067,7 +1067,7 @@ jobs:
 
   long-observation:
     if: *run_complete_native
-    name: XCTest (ui-long-observation)
+    name: XCTest (${{ matrix.shard }})
     needs: long-observation-build
     runs-on: macos-26
     timeout-minutes: 75
@@ -1108,15 +1108,21 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Collect every shard result
+        id: collect_shards
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           pattern: task145-ci-shard-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ios-all-shards
+      - name: Read recorded execution attempts for the shard jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100"             > "$RUNNER_TEMP/ios-shard-jobs.json"
       - name: Require complete original coverage
         if: ${{ always() }}
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHARD_DOWNLOAD_OUTCOME: ${{ steps.collect_shards.outcome }}
           MATRIX_RESULT: ${{ needs.product-images.result == 'success' && needs.long-observation.result || needs.product-images.result }}
         run: python3 .github/ci/ios-xctest-shards.py aggregate "$RUNNER_TEMP/ios-all-shards"
       - name: Preserve aggregate accounting
