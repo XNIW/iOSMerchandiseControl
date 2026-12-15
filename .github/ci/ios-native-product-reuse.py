@@ -115,7 +115,18 @@ def main():
     same_workflow = bool(isolated_shard)
     consumer_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if same_workflow:
-        assert isolated_shard in {"ui-core", "ui-long-observation"}
+        producer_for_shard = {
+            "ui-core": "ui-core",
+            "ui-core-continuation": "ui-core",
+            "ui-t18-it": "ui-core",
+            "ui-t18-en": "ui-core",
+            "ui-t18-es": "ui-core",
+            "ui-t18-zh": "ui-core",
+            "ui-cached-catalog": "ui-long-observation",
+            "ui-long-observation": "ui-long-observation",
+            "ui-tab-cycles": "ui-long-observation",
+        }
+        expected_producer = producer_for_shard[isolated_shard]
         assert not os.environ.get("TASK146_REUSE_NATIVE_RUN")
         assert not os.environ.get("TASK146_FOCUSED_TESTS")
         source_run = os.environ["GITHUB_RUN_ID"]
@@ -140,7 +151,7 @@ def main():
     if same_workflow:
         assert 1 <= int(app["runAttempt"]) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
         assert app["workflowSHA256"] == sha(Path(".github/workflows/ios-product-images-ci.yml"))
-        assert native["shard"] == isolated_shard
+        assert native["shard"] == expected_producer
     else:
         assert app["runAttempt"] == "1"
     xcode = subprocess.check_output(["xcodebuild", "-version"], text=True).strip()
@@ -159,7 +170,7 @@ def main():
     assert app["debugBuildProfile"] == native["debugBuildProfile"]
     profile = native["debugBuildProfile"]
     assert profile["SDKBuildExit"] == 0 and profile["SDKProfileVerification"]["status"] == "PASS"
-    if isolated_shard == "ui-core":
+    if same_workflow and expected_producer == "ui-core":
         assert profile["name"] == "DEBUG_STANDARD"
         assert profile["optimization"] == "-Onone(project Debug)"
         assert profile["assertConfiguration"] == "Debug(project default)"

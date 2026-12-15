@@ -2157,15 +2157,29 @@
       ]
     },
     {
+      "id": "ui-cached-catalog",
+      "onlyTesting": [
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld"
+      ],
+      "expected": [
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld"
+      ]
+    },
+    {
       "id": "ui-long-observation",
       "onlyTesting": [
-        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld",
-        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testTenMinuteNormalUseDuringHeldRecoveryPreservesNativeEditorAndResumesAfterQuietGap",
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testTenMinuteNormalUseDuringHeldRecoveryPreservesNativeEditorAndResumesAfterQuietGap"
+      ],
+      "expected": [
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testTenMinuteNormalUseDuringHeldRecoveryPreservesNativeEditorAndResumesAfterQuietGap"
+      ]
+    },
+    {
+      "id": "ui-tab-cycles",
+      "onlyTesting": [
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testThirtyHealthyNoOpCyclesPreserveStoreAndTabsAcrossRootRecreation"
       ],
       "expected": [
-        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld",
-        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testTenMinuteNormalUseDuringHeldRecoveryPreservesNativeEditorAndResumesAfterQuietGap",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testThirtyHealthyNoOpCyclesPreserveStoreAndTabsAcrossRootRecreation"
       ]
     },

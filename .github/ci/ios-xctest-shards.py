@@ -73,7 +73,7 @@ def selected_shard(manifest, shard_id):
     if shard_id != 'focused':
         return next(row for row in manifest['shards'] if row['id'] == shard_id)
     # Explicit hosted diagnostics reuse the same build, discovery and exports.
-    # They never stand in for the complete eight-shard acceptance matrix.
+    # They never stand in for the complete acceptance matrix.
     assert os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'focus requires explicit dispatch'
     assert os.environ.get('TASK144_A_CAMPAIGN') != 'true', 'focus and campaign are exclusive'
     selectors = json.loads(os.environ['TASK146_FOCUSED_TESTS'])

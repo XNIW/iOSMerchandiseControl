@@ -149,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target","ui-core-continuation","ui-t18-it","ui-t18-en","ui-t18-es","ui-t18-zh"]') }}
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target"]') }}
     runs-on: ${{ inputs.task146_b2_arm_memory == true && 'macos-26-xlarge' || 'macos-26' }}
     timeout-minutes: ${{ inputs.task146_b2_arm_memory == true && 20 || 75 }}
     env:
@@ -338,7 +338,7 @@ jobs:
         if: ${{ env.TASK146_NATIVE_ISOLATED_SHARD != '' }}
         uses: actions/download-artifact@v4
         with:
-          name: task146-native-${{ matrix.shard }}-${{ github.run_id }}
+          name: task146-native-${{ matrix.product_shard }}-${{ github.run_id }}
           path: ${{ runner.temp }}/task146-native-reuse-input
 
       - name: Verify identical native products before reuse
@@ -357,16 +357,17 @@ jobs:
           from pathlib import Path
           temporary=Path(os.environ['RUNNER_TEMP'])
           selected=json.loads(os.environ.get('TASK146_FOCUSED_TESTS')or'[]')
-          # Measure cached startup first in the existing long-observation shard,
-          # before earlier UI cases accumulate runner state. All2101 selectors
-          # stay in the same eight-way matrix; T0/5s and assertions are unchanged.
-          cache_selector='iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld'
+          # These tests share one signed optimized Debug build. Run each on
+          # its own Simulator VM so the ten-minute test cannot load the host
+          # before the cold-start or tab latency measurements.
+          performance_shards={'ui-cached-catalog','ui-long-observation','ui-tab-cycles'}
           coverage=json.loads(Path('.github/ci/ios-xctest-coverage.json').read_text())
-          cached_start_suite=next(row for row in coverage['shards']if row['id']=='ui-long-observation')
-          optimized=(os.environ['TASK146_BUILD_SHARD']=='ui-long-observation'or(
-              os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
-              and os.environ['TASK146_BUILD_SHARD']=='focused'
-              and cache_selector in selected and set(selected)<=set(cached_start_suite['expected'])))
+          performance_selectors={case for row in coverage['shards'] if row['id'] in performance_shards
+                                 for case in row['expected']}
+          shard=os.environ['TASK146_BUILD_SHARD']
+          optimized=shard=='ui-long-observation' or (
+              os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch' and shard=='focused'
+              and bool(selected) and set(selected)<=performance_selectors)
           argv=['xcodebuild','-project','iOSMerchandiseControl.xcodeproj','-scheme','iOSMerchandiseControl',
               '-configuration','Debug','-destination','platform=iOS Simulator,id='+os.environ['DEVICE_ID'],
               'CODE_SIGNING_ALLOWED=YES','CODE_SIGN_IDENTITY=-']
@@ -1049,8 +1050,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Keep SDK compilation on a different VM from the timing-sensitive cold
-  # launch and the stock-Debug core UI suite. Each shard keeps its own profile.
+  # Build once per UI profile. Each suite uses a different Simulator VM
+  # from the compilation and can run independently after its build.
   isolated-xctest-build:
     if: &run_complete_native ${{ inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true && (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
@@ -1081,7 +1082,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [ui-core, ui-long-observation]
+        include:
+          - {shard: ui-core, product_shard: ui-core}
+          - {shard: ui-core-continuation, product_shard: ui-core}
+          - {shard: ui-t18-it, product_shard: ui-core}
+          - {shard: ui-t18-en, product_shard: ui-core}
+          - {shard: ui-t18-es, product_shard: ui-core}
+          - {shard: ui-t18-zh, product_shard: ui-core}
+          - {shard: ui-cached-catalog, product_shard: ui-long-observation}
+          - {shard: ui-long-observation, product_shard: ui-long-observation}
+          - {shard: ui-tab-cycles, product_shard: ui-long-observation}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
