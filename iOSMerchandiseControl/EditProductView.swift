@@ -1771,11 +1771,21 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
         private weak var observedScroll: UIScrollView?
         private var offsetObservation: NSKeyValueObservation?
         private var focusObservation: AnyCancellable?
+        private var restorationDisplayLink: CADisplayLink?
+        private var restorationDisplayTurns = 0
         private var scheduled = false
         private var invalidated = false
         private var restorationAttempts = 0
         private var observedRestorationID: UUID?
         private var configurationVersion = 0
+        #if DEBUG
+        private static let observesT14Restoration = ProcessInfo.processInfo.environment["TASK145_T14_OBSERVATION"] == "1"
+
+        private func recordT14Restoration(_ stage: String, desired: Restoration, offset: CGPoint?) {
+            guard Self.observesT14Restoration else { return }
+            NSLog("TASK145_T14_NATIVE_RESTORATION stage=\(stage) attempt=\(restorationAttempts) target=\(desired.offset) actual=\(String(describing: offset))")
+        }
+        #endif
 
         func configure(_ configuration: ProductEditorNativeStateBridge) {
             guard !invalidated else { return }
@@ -1796,6 +1806,8 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
         }
         private func stopObservations() {
             verification = nil
+            restorationDisplayLink?.invalidate()
+            restorationDisplayLink = nil
             offsetObservation?.invalidate()
             offsetObservation = nil
             observedScroll = nil
@@ -1803,7 +1815,7 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
             focusObservation = nil
         }
         private func schedule() {
-            guard !invalidated, !scheduled, window != nil else { return }
+            guard !invalidated, !scheduled, window != nil, restorationDisplayLink == nil else { return }
             if focusObservation == nil {
                 focusObservation = NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)
                     .sink { [weak self] _ in
@@ -1814,9 +1826,29 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scheduled = false
-                guard !self.invalidated, self.window != nil else { return }
+                guard !self.invalidated, self.window != nil, self.restorationDisplayLink == nil else { return }
                 self.observeAttachedField()
             }
+        }
+        private func scheduleRestorationVerification() {
+            guard !invalidated, window != nil, restorationDisplayLink == nil else { return }
+            // Let UIKit present the layout and adjust for the native focus
+            // before checking the result on a fresh main-queue observation.
+            let link = CADisplayLink(target: self, selector: #selector(restorationDisplayDidRefresh(_:)))
+            restorationDisplayTurns = 2
+            restorationDisplayLink = link
+            link.add(to: .main, forMode: .common)
+        }
+        @objc private func restorationDisplayDidRefresh(_ link: CADisplayLink) {
+            guard restorationDisplayLink === link else {
+                link.invalidate()
+                return
+            }
+            restorationDisplayTurns -= 1
+            guard restorationDisplayTurns == 0 else { return }
+            link.invalidate()
+            restorationDisplayLink = nil
+            schedule()
         }
         private func observeAttachedField() {
             guard let configuration, let window else { return }
@@ -1832,6 +1864,9 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
                 if let desired = cappedRestoration,
                    configurationVersion == observedConfigurationVersion,
                    self.configuration?.restoration() == desired {
+                    #if DEBUG
+                    recordT14Restoration("capped", desired: desired, offset: observedScroll?.contentOffset)
+                    #endif
                     verification = nil
                     configuration.abandoned(desired)
                     schedule()
@@ -1887,6 +1922,9 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
                 guard configurationVersion == observedConfigurationVersion,
                       configuration.restoration() == desired else { return }
                 if scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
+                    #if DEBUG
+                    recordT14Restoration("interacting", desired: desired, offset: scroll.contentOffset)
+                    #endif
                     verification = nil
                     configuration.abandoned(desired)
                     schedule()
@@ -1918,20 +1956,26 @@ private struct ProductEditorNativeStateBridge: UIViewRepresentable {
                         bounds: scroll.bounds, contentSize: scroll.contentSize,
                         adjustedInsets: scroll.adjustedContentInset)
                 }
-                // UIKit may scroll asynchronously after realizing a selection.
-                // Complete only on a later coalesced observation of this layout.
+                // UIKit may scroll after realizing a selection. Confirm the
+                // same geometry after display updates and with current scope.
                 if verification == readVerification(), scroll.contentOffset == desired.offset,
                    selectedRangeMatches {
                     guard configurationVersion == observedConfigurationVersion,
                           configuration.restoration() == desired, field.isFirstResponder,
                           (field.text ?? "").utf16.elementsEqual(nativeText.utf16) else { return }
+                    #if DEBUG
+                    recordT14Restoration("confirmed", desired: desired, offset: scroll.contentOffset)
+                    #endif
                     verification = nil
                     configuration.restored(desired)
                     return
                 }
                 guard restorationAttempts < 4 else { return }
                 restorationAttempts += 1
-                defer { schedule() }
+                #if DEBUG
+                recordT14Restoration("attempt", desired: desired, offset: scroll.contentOffset)
+                #endif
+                defer { scheduleRestorationVerification() }
                 // Revalidate before every native effect; no retired models.
                 guard configurationVersion == observedConfigurationVersion,
                       configuration.restoration() == desired,
