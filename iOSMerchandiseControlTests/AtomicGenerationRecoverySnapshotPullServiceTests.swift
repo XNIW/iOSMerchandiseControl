@@ -16057,13 +16057,15 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     "\(resultPrefix)_did_work": lastRun?.didWork ?? false,
                     "continuation_receipt_present": lastRun?.continuationReceipt != nil,
                     "verified_convergence": lastRun?.verifiedConvergence ?? false,
-                    "verified_finalization_present": lastRun?.verifiedFinalization != nil,
+                    "verified_finalization_present": lastRun?.verifiedFinalization != nil]
+            let scopeDiagnostics: [String: Any] = [
                     "automatic_scope_captured": lastScope != nil,
                     "automatic_scope_current": scopeCurrent,
                     "automatic_scope_revalidation_error_type": scopeErrorType,
                     "pending_journal_present": journal != nil,
                     "pending_journal_mode": journal?.mode.rawValue ?? "",
-                    "active_generation_unchanged": fixture.controller.activeManifest?.generationID == initialGeneration,
+                    "active_generation_unchanged": fixture.controller.activeManifest?.generationID == initialGeneration]
+            let recoveryDiagnostics: [String: Any] = [
                     "recovery_task_present": usesFacadeAdmission ? facadeRecoveryTask != nil : recoveryTask != nil,
                     "recovery_task_cancelled": usesFacadeAdmission ? (facadeRecoveryTask?.isCancelled ?? false) : (recoveryTask?.isCancelled ?? false),
                     "recovery_entered": recoveryProbe.entered,
@@ -16073,8 +16075,10 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     "transport_released": hold.isReleased,
                     "reconciliation_calls": remote.reconciliationFetchCallCount,
                     "targeted_catalog_calls": remote.catalogFetchCallCount]
+            snapshot.merge(scopeDiagnostics) { _, new in new }
+            snapshot.merge(recoveryDiagnostics) { _, new in new }
             if usesFacadeAdmission {
-                snapshot.merge([
+                let admissionDiagnostics: [String: Any] = [
                     "series_id": "ios-facade-candidate-01",
                     "scope_capture_boundary": "facade_pending_journal_guard_precedes_scope_capture",
                     "shared_flight_initial_observed": facadeInitialFlight != nil,
@@ -16082,7 +16086,8 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     "shared_flight_initial_suspended": facadeInitialFlight?.suspended ?? false,
                     "shared_flight_before_observed": facadeFlightBefore != nil,
                     "shared_flight_before_running": facadeFlightBefore?.running ?? false,
-                    "shared_flight_before_suspended": facadeFlightBefore?.suspended ?? false,
+                    "shared_flight_before_suspended": facadeFlightBefore?.suspended ?? false]
+                let terminalDiagnostics: [String: Any] = [
                     "shared_flight_after_observed": facadeFlightAfter != nil,
                     "shared_flight_after_running": facadeFlightAfter?.running ?? false,
                     "shared_flight_after_suspended": facadeFlightAfter?.suspended ?? false,
@@ -16094,8 +16099,9 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
                     "fence_advance_calls": remote.fenceAdvances.count,
                     "held_transport_pages": facadeHeldTransport?.counts().pages ?? -1,
                     "held_transport_checkpoint_calls": facadeHeldTransport?.counts().checkpoints ?? -1,
-                    "held_transport_tail_pages": facadeHeldTransport?.counts().tailPages ?? -1
-                ]) { _, new in new }
+                    "held_transport_tail_pages": facadeHeldTransport?.counts().tailPages ?? -1]
+                snapshot.merge(admissionDiagnostics) { _, new in new }
+                snapshot.merge(terminalDiagnostics) { _, new in new }
             }
             return snapshot
         }
