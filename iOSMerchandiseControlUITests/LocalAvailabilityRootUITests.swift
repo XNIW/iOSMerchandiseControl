@@ -1044,6 +1044,21 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             app.launch()
             XCTAssertEqual((app.value(forKey: "idleAnimationWaitEnabled") as? NSNumber)?.boolValue, false)
         }
+        func releaseHeldDomain(_ phase: String) throws {
+            // A SpringBoard banner can cover the control and invalidate the
+            // gesture's hit point while XCTest handles the interruption.
+            let notification = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                .descendants(matching: .any)["NotificationShortLookView"].firstMatch
+            XCTAssertTrue(notification.waitForNonExistence(timeout: 15),
+                          "SpringBoard must clear the release control for \(phase)")
+            let identifier = "task144.controlled.release"
+            let release = app.buttons[identifier]
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            XCTAssertTrue(try controlledReleaseInputIsReady(release, identifier: identifier,
+                stage: phase + "-release-admission", deadline: deadline))
+            release.press(forDuration: 1.5)
+            XCTAssertTrue(app.staticTexts["task146.b2.\(phase).qualified"].waitForExistence(timeout: 10))
+        }
 
         launch("seed")
         XCTAssertTrue(app.staticTexts["task146.b2.seed-qualified"].waitForExistence(timeout: 30))
@@ -1068,8 +1083,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(
             format: "label CONTAINS %@", "8050000000001")).firstMatch.waitForExistence(timeout: 5))
         XCTAssertTrue(pricesHeld.exists)
-        app.buttons["task144.controlled.release"].press(forDuration: 1.2)
-        XCTAssertTrue(app.staticTexts["task146.b2.hold-prices.qualified"].waitForExistence(timeout: 10))
+        try releaseHeldDomain("hold-prices")
         app.terminate()
 
         launch("hold-sessions")
@@ -1079,8 +1093,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let catalogRow = app.staticTexts["Safe local baseline"]
         XCTAssertTrue(catalogRow.waitForExistence(timeout: 5))
         XCTAssertTrue(sessionsHeld.exists)
-        app.buttons["task144.controlled.release"].press(forDuration: 1.2)
-        XCTAssertTrue(app.staticTexts["task146.b2.hold-sessions.qualified"].waitForExistence(timeout: 10))
+        try releaseHeldDomain("hold-sessions")
         app.terminate()
 
         app.launchEnvironment["TASK146_B2_DOMAIN_UI"] = "cache"
