@@ -433,7 +433,11 @@ struct ContentView: View {
                 ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
             )
         )
-        if let selected = values?.selectedTab { selectedTab = selected }
+        // The app-level tab binding already survives a store cutover. A
+        // scope callback must not restore an older tab over that selection.
+        if selectedTabOverride == nil, let selected = values?.selectedTab {
+            selectedTab = selected
+        }
     }
 
     private var hidesBusinessDataForPendingRecovery: Bool {
