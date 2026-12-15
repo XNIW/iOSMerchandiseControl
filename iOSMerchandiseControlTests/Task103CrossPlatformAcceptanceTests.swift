@@ -3392,7 +3392,13 @@ extension Task103CrossPlatformAcceptanceTests {
             throw LocalBackendError.contaminatedLocalScope
         }
 
-        let context = try makeContext()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Task146-LocalCatalog-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let container = try SyncStoreSchema.makeFileBackedContainer(
+            at: directory.appendingPathComponent("catalog.store")
+        )
+        let context = ModelContext(container)
         let adapter = CatalogRemoteSupabaseAdapter(remote: transport)
         if phase == "publish" {
             let product = Product(barcode: "ECO1215-IOS-\(runID)", productName: "iOS cross-platform",
@@ -3400,10 +3406,13 @@ extension Task103CrossPlatformAcceptanceTests {
             context.insert(product)
             let pending = LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
                 storeIdentity: selection.localStoreIdentity)
-            try pending.recordProductChange(product: product, operation: .create, origin: .manualCatalogSave,
-                                            changedFields: ["barcode", "productName", "retailPrice", "stockQuantity"])
+            let change = try XCTUnwrap(try pending.recordProductChange(product: product, operation: .create,
+                origin: .manualCatalogSave, changedFields: ["barcode", "productName", "retailPrice", "stockQuantity"]))
             try context.save()
-            let push = CatalogPushService(modelContainer: context.container, remote: adapter)
+            let persisted = try XCTUnwrap(try ModelContext(container).fetch(FetchDescriptor<LocalPendingChange>()).first)
+            XCTAssertEqual(persisted.changeID, change.changeID)
+            XCTAssertEqual(persisted.status, .pending)
+            let push = CatalogPushService(modelContainer: container, remote: adapter)
             let result = try await push.pushPendingCatalog(ownerUserID: owner)
             XCTAssertEqual(result.productCreates, 1)
             let readbackContext = ModelContext(context.container)
