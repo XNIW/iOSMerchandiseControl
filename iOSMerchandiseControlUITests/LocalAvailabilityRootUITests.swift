@@ -1712,7 +1712,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                         || (!scrollBars.isEmpty && scrollBars.allSatisfy({ $0.value == "100%" }))
                 }
                 if editorFieldIdentifier != nil, let frame {
-                    dragDistance = min(dragDistance, max(48, abs(frame.midY - midpoint)))
+                    // The native Form continues moving after the pointer
+                    // stops. Use a smaller correction once the row is measured.
+                    dragDistance = min(dragDistance, max(36, abs(frame.midY - midpoint) / 2))
                 }
                 observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(String(describing: frame)); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags); target-above=\(targetIsAbove); distance=\(dragDistance)")
                 if inside, hit, ProcessInfo.processInfo.systemUptime < deadline { return }
@@ -3002,7 +3004,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try runSavedNameRestartScenario("post-commit")
     }
 
-    private func runSavedNameRestartScenario(_ scenario: String) throws {
+    private func runSavedNameRestartScenario(_ scenario: String, collectRepeatedMaterialAtTerminalReopen: Bool = false) throws {
         if scenario == "post-commit" { try task146ConfigureAnimationIdleDriver() }
         app.launchEnvironment["TASK145_RESTART_UI"] = scenario
         app.launch()
@@ -3046,6 +3048,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertEqual((terminal.state["eventAttempts"] as? [[String: Any]])?.count, 1)
         app.terminate()
         XCTAssertEqual(app.state, .notRunning)
+        if collectRepeatedMaterialAtTerminalReopen {
+            app.launchEnvironment["TASK145_T19_STAGE"] = "collect"
+        }
         app.launch()
         try awaitRestartFact("terminal-reopened-no-resend", timeout: 40)
         let final = try restartLedgerAttachment("terminal reopen and successful normal wake without resend")
@@ -3280,16 +3285,27 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         field.tap()
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(feedbackUI ? historyFeedbackExists(keyboard, timeout: 5) : keyboard.waitForExistence(timeout: 5))
-        if historyTitle {
-            let clear = app.buttons["Clear"].firstMatch
-            XCTAssertTrue(feedbackUI ? historyFeedbackExists(clear, timeout: 5) : clear.waitForExistence(timeout: 5)); clear.tap()
-        } else if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
+        let historyInputDeadline = historyTitle ? ProcessInfo.processInfo.systemUptime + 5 : nil
+        if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
             field.press(forDuration: 1.1)
-            let selectAll = app.menuItems["Select All"].firstMatch
-            let selectAllButton = app.buttons["Select All"].firstMatch
-            if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
-            else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
-            else { throw NSError(domain: "Task145DomainUI", code: 2) }
+            if let historyInputDeadline {
+                // Native focus can be active while the SwiftUI keyboard
+                // toolbar is between updates. Use the actual field menu.
+                let selectAll = app.descendants(matching: .any).matching(NSPredicate(format:
+                    "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
+                    XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
+                guard directNativeExists(selectAll, timeout: historyInputDeadline - ProcessInfo.processInfo.systemUptime),
+                      ProcessInfo.processInfo.systemUptime <= historyInputDeadline else {
+                    throw NSError(domain: "Task145DomainUI", code: 2)
+                }
+                selectAll.tap()
+            } else {
+                let selectAll = app.menuItems["Select All"].firstMatch
+                let selectAllButton = app.buttons["Select All"].firstMatch
+                if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
+                else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
+                else { throw NSError(domain: "Task145DomainUI", code: 2) }
+            }
             field.typeText(XCUIKeyboardKey.delete.rawValue)
         }
         let cleared = field.value as? String ?? ""
@@ -6832,10 +6848,15 @@ extension LocalAvailabilityRootUITests {
             XCTAssertTrue(stopped, "Owned app must be stopped before host preservation; otherwise native qualification fails")
         }
         do {
-            try runSavedNameRestartScenario("pre-send")
-            app.terminate(); XCTAssertEqual(app.state, .notRunning)
-            app.launchEnvironment["TASK145_T19_STAGE"] = "collect"
-            app.launch()
+            let collectOnTerminalReopen = mode == "repeated-material"
+            // The terminal reopen already executes a real no-work wake and
+            // verifies the byte-identical ACK. Use that wake for this baseline.
+            try runSavedNameRestartScenario("pre-send", collectRepeatedMaterialAtTerminalReopen: collectOnTerminalReopen)
+            if !collectOnTerminalReopen {
+                app.terminate(); XCTAssertEqual(app.state, .notRunning)
+                app.launchEnvironment["TASK145_T19_STAGE"] = "collect"
+                app.launch()
+            }
             stage = "qualified-baseline"
             let baseline = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 45)) { value in
                 value["baseline"] as? String != nil && value["qualifiedPID"] as? Int == value["pid"] as? Int
