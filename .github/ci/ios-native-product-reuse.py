@@ -111,9 +111,11 @@ def validate_plan_paths(plan, same_workflow=False):
 
 
 def main():
-    same_workflow = os.environ.get("TASK146_NATIVE_LONG_RUNNER") == "true"
+    isolated_shard = os.environ.get("TASK146_NATIVE_ISOLATED_SHARD")
+    same_workflow = bool(isolated_shard)
     consumer_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if same_workflow:
+        assert isolated_shard in {"ui-core", "ui-long-observation"}
         assert not os.environ.get("TASK146_REUSE_NATIVE_RUN")
         assert not os.environ.get("TASK146_FOCUSED_TESTS")
         source_run = os.environ["GITHUB_RUN_ID"]
@@ -138,6 +140,7 @@ def main():
     if same_workflow:
         assert 1 <= int(app["runAttempt"]) <= int(os.environ["GITHUB_RUN_ATTEMPT"])
         assert app["workflowSHA256"] == sha(Path(".github/workflows/ios-product-images-ci.yml"))
+        assert native["shard"] == isolated_shard
     else:
         assert app["runAttempt"] == "1"
     xcode = subprocess.check_output(["xcodebuild", "-version"], text=True).strip()
@@ -155,9 +158,14 @@ def main():
     assert all(git_tree(path) == pin for path, pin in native["sourceTrees"].items())
     assert app["debugBuildProfile"] == native["debugBuildProfile"]
     profile = native["debugBuildProfile"]
-    assert profile["SDKBuildExit"] == 0 and profile["name"] == "DEBUG_OPTIMIZED_ASSERTIONS_CACHED_START"
-    assert profile["SDKProfileVerification"]["status"] == "PASS"
-    assert profile["assertionProbe"]["status"] == "PASS_REAL_DEBUG_ASSERTION_RETAINED"
+    assert profile["SDKBuildExit"] == 0 and profile["SDKProfileVerification"]["status"] == "PASS"
+    if isolated_shard == "ui-core":
+        assert profile["name"] == "DEBUG_STANDARD"
+        assert profile["optimization"] == "-Onone(project Debug)"
+        assert profile["assertConfiguration"] == "Debug(project default)"
+    else:
+        assert profile["name"] == "DEBUG_OPTIMIZED_ASSERTIONS_CACHED_START"
+        assert profile["assertionProbe"]["status"] == "PASS_REAL_DEBUG_ASSERTION_RETAINED"
     devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True, timeout=20))
     selected = [(runtime, device) for runtime, rows in devices["devices"].items() for device in rows if device["udid"] == os.environ["DEVICE_ID"]]
     assert len(selected) == 1
@@ -181,7 +189,8 @@ def main():
     (temporary/"task146-debug-build-profile.json").write_text(json.dumps(profile, indent=2)+"\n")
     receipt = {"status": "PASS_IDENTICAL_NATIVE_PRODUCTS", "sourceHead": source_head,
                "sourceRun": source_run, "sourceAttempt": app["runAttempt"], "consumerHead": consumer_head,
-               "sameWorkflow": same_workflow, "sourceTrees": native["sourceTrees"],
+               "sameWorkflow": same_workflow, "isolatedShard": isolated_shard,
+               "sourceTrees": native["sourceTrees"],
                "manifestSHA256": manifest_hashes, "plan": str(plan),
                "nativeFilesVerified": len(app["files"])+len(native["files"]), "architecture": arch,
                "xcode": xcode, "runtime": selected[0][0], "SDKCompilationInConsumer": "NOT_RUN_REUSED_EXACT_SOURCE_PRODUCTS",

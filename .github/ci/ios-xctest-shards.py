@@ -160,6 +160,10 @@ def run(shard_id):
         receipt = json.loads((Path(os.environ['RUNNER_TEMP']) / 'task146-native-product-reuse.json').read_text())
         assert receipt['status'] == 'PASS_IDENTICAL_NATIVE_PRODUCTS' and receipt['plan'] == str(plan)
         assert receipt['consumerHead'] == record['head']
+        if receipt['sameWorkflow']:
+            assert receipt['isolatedShard'] == shard_id
+        else:
+            assert shard_id == 'focused'
         base = ['xcodebuild', 'test-without-building', '-xctestrun', str(plan),
                 '-destination', 'platform=iOS Simulator,id=' + os.environ['DEVICE_ID']]
         record['nativeProductReuse'] = receipt
