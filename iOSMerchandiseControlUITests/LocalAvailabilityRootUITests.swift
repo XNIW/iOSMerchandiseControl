@@ -42,8 +42,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 5)); row.tap()
         let name = app.textFields["task144.product.name"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
-        // The first edit can also open below the keyboard's future viewport.
-        positionNameInEditorViewport(name)
+        positionNameInEditorViewport(name, requiresInitialViewport: true)
         replaceText(in: name, with: "Saved before network release")
         assertHeldBoundary()
         app.buttons["Save"].tap()
@@ -55,7 +54,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                       "The fixture must read the real file-backed store with a fresh context while RPC is still held")
         app.staticTexts["Saved before network release"].tap()
         XCTAssertTrue(name.waitForExistence(timeout: 5))
-        positionNameInEditorViewport(name)
+        positionNameInEditorViewport(name, requiresInitialViewport: true)
         replaceText(in: name, with: "Unsaved second draft")
         XCTAssertEqual(name.value as? String, "Unsaved second draft",
                        "The intended draft must be present before the cloud state update")
@@ -685,7 +684,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         return false
     }
 
-    private func positionNameInEditorViewport(_ field: XCUIElement) {
+    private func positionNameInEditorViewport(_ field: XCUIElement, requiresInitialViewport: Bool = false) {
         let form = app.collectionViews.containing(.textField, identifier: "task144.product.name").firstMatch
         let viewport = app.frame
         let formFrame = form.frame
@@ -722,6 +721,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             geometry.name = "Task144 actual Name viewport before the sole focus tap"
             geometry.lifetime = .keepAlways
             add(geometry)
+        }
+        if requiresInitialViewport && !inside {
+            captureGeometry()
+            XCTFail("Name must start fully visible above the expected keyboard without scrolling")
+            return
         }
         if !inside {
             // Content moved less than the finger in the failing main run.

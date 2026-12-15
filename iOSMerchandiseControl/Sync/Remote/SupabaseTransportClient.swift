@@ -100,6 +100,28 @@ actor SupabaseTransportClient {
         }
     }
 
+    private nonisolated static func canInspectScopeFenceResponse(
+        _ response: HTTPURLResponse, function: String, requestURL: URL
+    ) -> Bool {
+        (function == "shop_sync_event_page_v1" || function == "shop_sync_recovery_checkpoint_v1")
+            && response.url == requestURL && response.statusCode == 500 && response.mimeType == "application/json"
+    }
+
+    nonisolated static func validateScopeFenceResponse(
+        _ response: HTTPURLResponse, body: Data, function: String, requestURL: URL
+    ) throws {
+        if canInspectScopeFenceResponse(response, function: function, requestURL: requestURL),
+           body.count <= 4_096,
+           let error = try? JSONDecoder().decode(PostgrestError.self, from: body),
+           error.code == "55000",
+           error.message == "shop_sync_recovery_scope_changed" {
+            // The old authority cannot advance its cursor. Full recovery obtains
+            // a new authenticated checkpoint and applies the usual scope guards.
+            throw ShopSyncRecoveryContractError.fullRecoveryRequired
+        }
+        try validateRPCResponse(response)
+    }
+
     nonisolated static func recoveryFailure(for error: PostgrestError) -> AutomaticSyncFailure {
         let disposition: AutomaticSyncFailure.Disposition
         let category: AutomaticSyncFailure.Category
@@ -134,7 +156,8 @@ actor SupabaseTransportClient {
     func boundedRPC<Parameters: Encodable & Sendable>(
         _ function: String,
         parameters: Parameters,
-        maximumResponseBytes: Int
+        maximumResponseBytes: Int,
+        recognizesScopeFenceChange: Bool = false
     ) async throws -> Data {
         guard !function.isEmpty,
               function.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }),
@@ -184,13 +207,30 @@ actor SupabaseTransportClient {
             let bounded = try await BoundedURLSessionDataLoader.data(
                 for: request,
                 configuration: rpcSessionConfiguration,
-                maximumBytes: maximumResponseBytes
+                maximumBytes: maximumResponseBytes,
+                errorBodyPolicy: { response in
+                    guard recognizesScopeFenceChange,
+                          Self.canInspectScopeFenceResponse(response, function: function, requestURL: url) else {
+                        return nil
+                    }
+                    return (4_096, AutomaticSyncFailure.http(status: response.statusCode,
+                        retryAfterUntil: Self.retryAfterUntil(response.value(forHTTPHeaderField: "Retry-After"), now: Date())))
+                }
             ) { response in
-                try Self.validateRPCResponse(response)
+                if !recognizesScopeFenceChange
+                    || !Self.canInspectScopeFenceResponse(response, function: function, requestURL: url) {
+                    try Self.validateRPCResponse(response)
+                }
+            }
+            if recognizesScopeFenceChange,
+               Self.canInspectScopeFenceResponse(bounded.1, function: function, requestURL: url) {
+                try Self.validateScopeFenceResponse(bounded.1, body: bounded.0, function: function, requestURL: url)
             }
             return bounded.0
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ShopSyncRecoveryContractError {
+            throw error
         } catch let error as AutomaticSyncFailure {
             throw error
         } catch is BoundedHTTPBodyError {

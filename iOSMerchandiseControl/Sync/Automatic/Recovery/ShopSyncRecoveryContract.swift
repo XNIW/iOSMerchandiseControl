@@ -717,6 +717,12 @@ extension ShopSyncRecoveryRPCTransporting {
 
 struct SupabaseShopSyncRecoveryRPCTransport: ShopSyncRecoveryRPCTransporting {
     let remote: SupabaseTransportClient
+    private let recognizesCheckpointScopeFenceChange: Bool
+
+    init(remote: SupabaseTransportClient, recognizesCheckpointScopeFenceChange: Bool = false) {
+        self.remote = remote
+        self.recognizesCheckpointScopeFenceChange = recognizesCheckpointScopeFenceChange
+    }
 
     func authenticatedUserID() async throws -> UUID {
         try await remote.authenticatedUserID()
@@ -726,7 +732,8 @@ struct SupabaseShopSyncRecoveryRPCTransport: ShopSyncRecoveryRPCTransporting {
         try await execute(
             "shop_sync_recovery_checkpoint_v1",
             parameters: parameters,
-            maximumResponseBytes: ShopSyncRecoveryLimits.maximumCheckpointResponseBytes
+            maximumResponseBytes: ShopSyncRecoveryLimits.maximumCheckpointResponseBytes,
+            recognizesScopeFenceChange: recognizesCheckpointScopeFenceChange
         )
     }
 
@@ -757,16 +764,20 @@ struct SupabaseShopSyncRecoveryRPCTransport: ShopSyncRecoveryRPCTransporting {
     private func execute<Parameters: Encodable & Sendable>(
         _ function: String,
         parameters: Parameters,
-        maximumResponseBytes: Int
+        maximumResponseBytes: Int,
+        recognizesScopeFenceChange: Bool = false
     ) async throws -> Data {
         do {
             return try await remote.boundedRPC(
                 function,
                 parameters: parameters,
-                maximumResponseBytes: maximumResponseBytes
+                maximumResponseBytes: maximumResponseBytes,
+                recognizesScopeFenceChange: recognizesScopeFenceChange
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ShopSyncRecoveryContractError {
+            throw error
         } catch let error as AutomaticSyncFailure {
             throw error
         } catch let error as DecodingError {
@@ -819,14 +830,23 @@ actor ShopSyncRecoveryRemoteAdapter {
         guard authenticated == ownerUserID else {
             throw ShopSyncRecoveryContractError.authenticationChanged
         }
-        let data = try await transport.checkpoint(
-            ShopSyncRecoveryCheckpointParameters(
-                shopID: scope.shopID,
-                deviceIdentifier: scope.deviceInstallID,
-                verifiedBaselineID: verifiedBaselineID,
-                expectedBaselineScopeKey: expectedBaselineScopeKey
+        let data: Data
+        do {
+            data = try await transport.checkpoint(
+                ShopSyncRecoveryCheckpointParameters(
+                    shopID: scope.shopID,
+                    deviceIdentifier: scope.deviceInstallID,
+                    verifiedBaselineID: verifiedBaselineID,
+                    expectedBaselineScopeKey: expectedBaselineScopeKey
+                )
             )
-        )
+        } catch ShopSyncRecoveryContractError.fullRecoveryRequired {
+            guard try await transport.authenticatedUserID() == ownerUserID else {
+                throw ShopSyncRecoveryContractError.authenticationChanged
+            }
+            try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaultsBox.value)
+            throw ShopSyncRecoveryContractError.fullRecoveryRequired
+        }
         guard data.count <= ShopSyncRecoveryLimits.maximumCheckpointResponseBytes else {
             throw ShopSyncRecoveryContractError.totalResourceBudgetExceeded
         }

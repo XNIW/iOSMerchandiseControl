@@ -125,9 +125,14 @@ struct EditProductView: View {
                 }
             }
 
-            productImageSection
-
             Section(L("product.section.main")) {
+                TextField(L("product.field.name"), text: $name)
+                    .focused($focusedField, equals: .name)
+                    .textInputAutocapitalization(.words)
+                    .submitLabel(.next)
+                    .accessibilityLabel(Text(L("product.field.name")))
+                    .accessibilityIdentifier("task144.product.name")
+
                 TextField(L("product.field.barcode"), text: $barcode)
                     .focused($focusedField, equals: .barcode)
                     .textInputAutocapitalization(.never)
@@ -144,19 +149,14 @@ struct EditProductView: View {
                     .submitLabel(.next)
                     .accessibilityLabel(Text(L("product.field.item_number")))
 
-                TextField(L("product.field.name"), text: $name)
-                    .focused($focusedField, equals: .name)
-                    .textInputAutocapitalization(.words)
-                    .submitLabel(.next)
-                    .accessibilityLabel(Text(L("product.field.name")))
-                    .accessibilityIdentifier("task144.product.name")
-
                 TextField(L("product.field.second_name"), text: $secondName)
                     .focused($focusedField, equals: .secondName)
                     .textInputAutocapitalization(.words)
                     .submitLabel(.next)
                     .accessibilityLabel(Text(L("product.field.second_name")))
             }
+
+            productImageSection
 
             Section(L("product.section.warehouse")) {
                 TextField(L("product.field.stock_quantity"), text: $stockQuantity)
