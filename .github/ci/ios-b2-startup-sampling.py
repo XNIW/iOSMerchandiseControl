@@ -23,7 +23,8 @@ assert os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 assert json.loads(os.environ["TASK146_FOCUSED_TESTS"]) == [SELECTOR]
 assert os.environ.get("TASK144_A_CAMPAIGN", "false").lower() == "false"
 probe_only = sys.argv[1:] == ["--probe-only"]
-assert probe_only or (sys.argv[1] == "--" and len(sys.argv) > 2)
+birth_only = sys.argv[1:3] == ["--birth-only", "--"] and len(sys.argv) > 3
+assert probe_only or birth_only or (sys.argv[1] == "--" and len(sys.argv) > 2)
 root = Path(os.environ["RUNNER_TEMP"]).resolve()
 output = root / "task146-b2-sampling"
 output.mkdir(exist_ok=not probe_only)
@@ -47,6 +48,19 @@ def boot_uptime_ns():
     # XCTest ProcessInfo.systemUptime and app DispatchTime share this boot
     # epoch. macOS Python's monotonic clock can start at interpreter launch.
     return time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+
+
+def birth_window_ns(identity, request_uptime):
+    # libproc's birth identity is realtime. Bracket the realtime read with
+    # Darwin uptime to preserve the clock-conversion uncertainty in evidence.
+    before = boot_uptime_ns()
+    wall = time.time_ns()
+    after = boot_uptime_ns()
+    start = identity["sec"] * 10**9 + identity["usec"] * 1_000
+    offset = start - wall - round(request_uptime * 10**9)
+    elapsed = [offset + before, offset + after]
+    assert 0 <= after - before <= 20_000_000 and 0 <= elapsed[0] <= elapsed[1] < 10**10
+    return elapsed
 
 
 def selected_process_environment(pid, keys):
@@ -301,6 +315,13 @@ def read_cache_process():
                 identity, request, namespace = admitted["targetBirth"], admitted["requestUptime"], admitted["namespace"]
                 assert birth(pid) == identity and not observations
                 phase = "cache-process-start"
+                if birth_only:
+                    window = birth_window_ns(identity, request)
+                    assert birth(pid) == identity
+                    observations[phase] = {"pid": pid, "targetBirth": identity, "namespace": namespace,
+                        "requestUptime": request, "requestToBirthNanoseconds": window,
+                        "requestToObserverNanoseconds": boot_uptime_ns() - round(request * 10**9)}
+                    return
                 label, duration = phases[phase]
                 raw, stderr = output / (label + ".raw.sample.txt"), output / (label + ".stderr.txt")
                 started = boot_uptime_ns()
@@ -343,6 +364,27 @@ for sig in (signal.SIGINT, signal.SIGTERM):
 
 if probe_only:
     raise SystemExit(self_probe())
+if birth_only:
+    # Use the same native test, clock and real-row verdict. No attached
+    # profiler or Simulator CLI call runs in the measured window.
+    birth_receipt_path = output / "birth-receipt.json"
+    assert not birth_receipt_path.exists(), "refuse mixed launch observations"
+    observer = threading.Thread(target=read_cache_process, daemon=True)
+    observer.start()
+    try:
+        native = subprocess.Popen(sys.argv[3:])
+        native_code = native.wait()
+    finally:
+        stop.set()
+        observer.join(timeout=3)
+    receipt = {"head": os.environ["GITHUB_SHA"], "atUTC": now(),
+        "clock": "DARWIN_CLOCK_UPTIME_RAW; KERNEL_REALTIME_BIRTH_BRACKETED_AT_READBACK",
+        "scope": "OWNED_B2_BIRTH_OBSERVATION_WITHOUT_PROFILER",
+        "nativeExit": native_code, "observations": list(observations.values()), "errors": errors,
+        "diagnosticComplete": not observer.is_alive() and not errors and len(observations) == 1}
+    birth_receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({key: receipt[key] for key in ("scope", "nativeExit", "diagnosticComplete", "errors")}), flush=True)
+    raise SystemExit(native_code if native_code != 0 else (0 if receipt["diagnosticComplete"] else 86))
 probe = json.loads((output / "self-probe/proof.json").read_text())
 assert probe["status"] == "PASS" and probe["head"] == os.environ["GITHUB_SHA"]
 assert probe["scriptSHA256"] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
