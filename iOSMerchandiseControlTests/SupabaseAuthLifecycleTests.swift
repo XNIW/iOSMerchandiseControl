@@ -274,7 +274,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
     func testOfflineRefreshKeepsStoredSessionUntilCanonicalRevocationClearsBothStoresAcrossRestart() async throws {
         continueAfterFailure = false
         let fixture = try AuthLifecycleFixture()
-        let storage = SupabaseAuthLocalStorage()
+        let storage = SupabaseAuthLocalStorage(usesSimulatorFallback: true)
         let mirrorKey = "debug.simulator.\(fixture.storageKey)"
         defer { try? storage.remove(key: fixture.storageKey) }
         let provider = makeConcreteAuthProvider(fixture, storage: storage)
