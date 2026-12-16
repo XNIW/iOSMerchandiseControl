@@ -60,6 +60,7 @@ nonisolated enum SupabaseAuthEvent: Sendable {
     case initialSession(SupabaseAuthSessionInfo?)
     case signedIn(SupabaseAuthSessionInfo)
     case signedOut
+    case reauthenticationRequired
     case tokenRefreshed(SupabaseAuthSessionInfo?)
     case other(SupabaseAuthSessionInfo?)
 }
@@ -112,6 +113,25 @@ final class SupabaseAuthService: @unchecked Sendable {
 
     func acceptsAuthGeneration(_ generation: UUID) -> Bool {
         provider.acceptsAuthGeneration(generation)
+    }
+
+    func acceptsAuthEvent(_ change: SupabaseScopedAuthEvent) -> Bool {
+        switch change.event {
+        case .signedOut, .initialSession(nil):
+            return provider.acceptsAuthBoundaryEvent(change.generation)
+        default:
+            return provider.acceptsAuthGeneration(change.generation)
+        }
+    }
+
+    var localIdentityReadWitness: SupabaseLocalAuthReadWitness? { provider.localIdentityReadWitness }
+
+    func acceptsLocalIdentityReadWitness(_ witness: SupabaseLocalAuthReadWitness) -> Bool {
+        provider.acceptsLocalIdentityReadWitness(witness)
+    }
+
+    func reauthenticationFailure(generation: UUID) -> SupabaseAuthServiceError? {
+        provider.reauthenticationFailure(generation: generation)
     }
 
     func signInWithGoogle() async throws -> SupabaseAuthSessionResult {
@@ -212,16 +232,26 @@ final class SupabaseAuthService: @unchecked Sendable {
                 defer { listener?.cancel(); continuation.finish() }
                 for await snapshot in provider.authClientChanges() {
                     listener?.cancel()
+                    if provider.requiresReauthentication(generation: snapshot.generation) {
+                        continuation.yield(.init(generation: snapshot.generation, event: .reauthenticationRequired))
+                        continue
+                    }
                     listener = Task {
                         for await change in snapshot.client.auth.authStateChanges {
-                            guard !Task.isCancelled,
-                                  provider.acceptsAuthGeneration(snapshot.generation) else { continue }
+                            guard !Task.isCancelled else { continue }
+                            let scopedEvent = SupabaseScopedAuthEvent(generation: snapshot.generation,
+                                event: Self.authEvent(from: change.event, session: change.session))
+                            guard acceptsAuthEvent(scopedEvent) else { continue }
+                            if case .signedOut = scopedEvent.event,
+                               provider.requiresReauthentication(generation: snapshot.generation) {
+                                continuation.yield(.init(generation: snapshot.generation, event: .reauthenticationRequired))
+                                continue
+                            }
                             if let session = change.session,
                                snapshot.client.auth.currentSession?.accessToken != session.accessToken {
                                 continue
                             }
-                            continuation.yield(.init(generation: snapshot.generation,
-                                event: Self.authEvent(from: change.event, session: change.session)))
+                            continuation.yield(scopedEvent)
                         }
                     }
                 }
