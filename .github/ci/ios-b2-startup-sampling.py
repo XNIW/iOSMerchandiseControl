@@ -41,6 +41,14 @@ phases = {"cache-process-start": ("mainactor-admission-region", 4)}
 # custody. A unique constant in the log predicate identifies only this stream.
 lifecycle = runpy.run_path("tools/agent/lib/artifact_lifecycle.py")
 birth, BsdInfo = lifecycle["birth"], lifecycle["BsdInfo"]
+
+
+def boot_uptime_ns():
+    # XCTest ProcessInfo.systemUptime and app DispatchTime share this boot
+    # epoch. macOS Python's monotonic clock can start at interpreter launch.
+    return time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+
+
 def selected_process_environment(pid, keys):
     # KERN_PROCARGS2 is read only for an already verified owned target. Never
     # persist or print its other environment fields, including inherited secrets.
@@ -117,7 +125,8 @@ def cache_process_identity(pid, command, selected_device):
         return None
     request = float(environment[b"TASK146_B2_LAUNCH_REQUEST_UPTIME"])
     namespace = str(uuid.UUID(environment[b"TASK144_LOCAL_AVAILABILITY_FIXTURE"]))
-    if not 0 < request <= time.monotonic() or time.monotonic() - request >= 10 or birth(pid) != identity:
+    now_uptime = boot_uptime_ns() / 1e9
+    if not 0 < request <= now_uptime or now_uptime - request >= 10 or birth(pid) != identity:
         return None
     return {"pid": pid, "targetBirth": identity, "targetUID": info.uid,
             "namespace": namespace, "requestUptime": request}
@@ -131,17 +140,21 @@ def probe_target_admission(probe):
     executable.chmod(0o700)
     expected_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
     namespace = str(uuid.uuid4())
+    request_uptime = int(subprocess.check_output([sys.executable, "-c",
+        "import time; print(time.clock_gettime_ns(time.CLOCK_UPTIME_RAW))"], timeout=5)) / 1e9
     child = subprocess.Popen([str(executable), "15"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env={**os.environ, "TASK146_B2_DOMAIN_UI": "cache", "TASK146_B2_LAUNCH_REQUEST_UPTIME": str(time.monotonic()),
+        env={**os.environ, "TASK146_B2_DOMAIN_UI": "cache", "TASK146_B2_LAUNCH_REQUEST_UPTIME": str(request_uptime),
              "TASK144_LOCAL_AVAILABILITY_FIXTURE": namespace})
     try:
         paths = dict(owned_process_paths())
         assert paths.get(child.pid) == str(executable)
         admitted = cache_process_identity(child.pid, paths[child.pid], selected)
         assert admitted and admitted["namespace"] == namespace and admitted["targetUID"] == os.getuid()
+        assert admitted["requestUptime"] == request_uptime and 0 <= boot_uptime_ns() / 1e9 - request_uptime < 10
         assert cache_process_identity(child.pid, paths[child.pid], "wrong-device") is None
         result = {"status": "PASS", "pid": child.pid, "targetUID": os.getuid(),
                   "kernelBirth": admitted["targetBirth"], "pathUIDBirthEnvironmentAndNamespace": True,
+                  "requestClock": "DARWIN_CLOCK_UPTIME_RAW_FROM_SEPARATE_PROCESS",
                   "wrongDeviceRejected": True, "onlySyntheticChild": True,
                   "temporaryExecutableBytes": executable.stat().st_size, "executableSHA256": expected_hash}
     finally:
@@ -247,7 +260,7 @@ def after_render_symbol_information(row):
     process = row["process"]
     try:
         code = process.wait(timeout=25)
-        row["recordFinishedAtMonotonicNs"] = time.monotonic_ns()
+        row["recordFinishedAtMonotonicNs"] = boot_uptime_ns()
         if code != 0:
             return
         deadline = time.monotonic() + 15
@@ -265,7 +278,7 @@ def after_render_symbol_information(row):
                 and int(matched[1]) >= int(row["requestUptime"] * 1e9)
                 and birth(row["pid"]) == row["targetBirth"]):
                 row["afterRenderAuthorityMarkerUptimeNs"] = int(matched[1])
-                row["symbolLookupStartedAtMonotonicNs"] = time.monotonic_ns()
+                row["symbolLookupStartedAtMonotonicNs"] = boot_uptime_ns()
                 symbolic = output / (row["label"] + ".symbolicated.txt")
                 row["afterRenderOfflineExit"] = offline_report(row["raw"], symbolic, inspect_after_render=True)
                 row["liveImageLookupScope"] = "SAMPLE_DEFAULT_AFTER_RECORDING; NO_MAYDIE; COPY_AFTER_RENDER_MARKER"
@@ -290,7 +303,7 @@ def read_cache_process():
                 phase = "cache-process-start"
                 label, duration = phases[phase]
                 raw, stderr = output / (label + ".raw.sample.txt"), output / (label + ".stderr.txt")
-                started = time.monotonic_ns()
+                started = boot_uptime_ns()
                 with stderr.open("xb") as err:
                     process = subprocess.Popen(record_command(pid, duration, raw), stdout=subprocess.DEVNULL,
                         stderr=err, start_new_session=True)
@@ -398,6 +411,7 @@ finally:
         rows.append(row)
     report = {"atUTC": now(), "head": os.environ["GITHUB_SHA"],
         "scope": "B2_CPU_DIAGNOSTIC_NOT_GATE_QUALIFICATION", "backend": "sample-10ms-no-mayDie",
+        "captureClock": "DARWIN_CLOCK_UPTIME_RAW_SHARED_WITH_APP_AND_TEST",
         "nativeExit": code, "observations": rows, "markers": marker_rows, "errors": errors,
         "symbolInformation": "sample exact owned PID, 4s at10ms, no-mayDie; symbolication after bounded recording, exact all-thread text copied offline; aggregated stacks do not establish per-sample phase or owner",
         "selfProbe": probe,
