@@ -108,6 +108,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     func testCurrentProductSaveIsCloudConfirmedWhileAnIndependentHistoryIntentRemainsPending() {
         app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_INDEPENDENT_PENDING"] = "1"
         app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_SCOPE"] = "1"
+        app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_EDITOR_CUTOVER"] = "1"
         app.launch()
         XCTAssertTrue(app.staticTexts["task144.controlled.held"].waitForExistence(timeout: 20))
         let row = app.staticTexts["Safe local baseline"]
@@ -122,7 +123,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["task144.controlled.independent-history-pending"].waitForExistence(timeout: 5),
                       "The independent intent must be durably present before release")
         app.buttons["task144.controlled.release"].press(forDuration: 1.2)
-        XCTAssertTrue(app.staticTexts["task144.controlled.activated"].waitForExistence(timeout: 20))
+        let activated = app.staticTexts["task144.controlled.activated"].waitForExistence(timeout: 20)
+        if !activated { captureControlledAutomaticReadback() }
+        XCTAssertTrue(activated)
         let ownACK = app.staticTexts["task144.controlled.product-ack-other-pending"].waitForExistence(timeout: 20)
         if !ownACK { captureControlledAutomaticReadback() }
         XCTAssertTrue(ownACK, "Actual product ACK must coexist with the other durable unacknowledged intent")

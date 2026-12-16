@@ -25,6 +25,11 @@ on:
         type: boolean
         required: false
         default: false
+      task144_independent_pending_diagnosis:
+        description: "Run the single independent-history product ACK diagnostic on its branch"
+        type: boolean
+        required: false
+        default: false
       use_intel_runner:
         description: "Use the standard macOS 26 Intel runner for ordinary qualification"
         type: boolean
@@ -134,19 +139,28 @@ jobs:
           -destination "platform=iOS Simulator,id=$DEVICE_ID"
           CODE_SIGNING_ALLOWED=NO build
 
-      - name: XCTest full suite
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.task144_a_campaign != true }}
+      - name: ${{ github.event_name == 'workflow_dispatch' && inputs.task144_independent_pending_diagnosis && 'XCTest independent-history product ACK diagnostic' || 'XCTest full suite' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.task144_a_campaign != true || inputs.task144_independent_pending_diagnosis == true }}
         id: xctest
-        run: >-
-          xcodebuild -project iOSMerchandiseControl.xcodeproj
-          -scheme iOSMerchandiseControl
-          -configuration Debug
-          -destination "platform=iOS Simulator,id=$DEVICE_ID"
-          -resultBundlePath "$RUNNER_TEMP/ios-merchandise-control-tests.xcresult"
-          CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
+        env:
+          TASK144_INDEPENDENT_PENDING_DIAGNOSIS: ${{ github.event_name == 'workflow_dispatch' && inputs.task144_independent_pending_diagnosis == true }}
+        run: |
+          if [[ "$TASK144_INDEPENDENT_PENDING_DIAGNOSIS" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/codex/task144-independent-history-postmerge-diagnosis-20261216 ]]; then
+              echo 'The independent-history product ACK diagnostic requires its dedicated branch.' >&2
+              exit 64
+            fi
+            set -- -only-testing:iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testCurrentProductSaveIsCloudConfirmedWhileAnIndependentHistoryIntentRemainsPending
+          fi
+          xcodebuild -project iOSMerchandiseControl.xcodeproj \
+            -scheme iOSMerchandiseControl \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -resultBundlePath "$RUNNER_TEMP/ios-merchandise-control-tests.xcresult" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test "$@"
 
       - name: XCTest A fixed campaign
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true && inputs.task144_independent_pending_diagnosis != true }}
         id: a_campaign
         run: |
           CAMPAIGN_DIR="$RUNNER_TEMP/task144-a-campaign"
@@ -464,6 +478,7 @@ jobs:
           include-hidden-files: false
 
       - name: Analyze
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.task144_independent_pending_diagnosis != true }}
         run: >-
           xcodebuild -project iOSMerchandiseControl.xcodeproj
           -scheme iOSMerchandiseControl
@@ -506,6 +521,7 @@ jobs:
           PY
 
   product-images-release:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.task144_independent_pending_diagnosis != true }}
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_intel_runner && !inputs.task144_a_campaign && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 75
     steps:
