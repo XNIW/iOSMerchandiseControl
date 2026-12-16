@@ -822,6 +822,8 @@ nonisolated enum LocalCatalogUnavailableReason {
 }
 
 private struct SyncReplacementPrivacyGate: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let reason: LocalCatalogUnavailableReason
     let state: SyncState
     let isBusy: Bool
@@ -831,14 +833,15 @@ private struct SyncReplacementPrivacyGate: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Text(L(reason.titleKey)).font(.headline).multilineTextAlignment(.center)
-            Text(L(reason.detailKey)).multilineTextAlignment(.center)
-                .accessibilityIdentifier("sync-recovery-phase")
-            if isBusy, let progress = state.recoveryProgress, let domain = progress.domain {
-                Text(String(format: L("options.supabase.automaticSync.recovery.counts"),
-                    L(SyncRecoveryGatePresentation.domainKey(domain)), progress.pages, progress.persistedRows))
-                    .font(.subheadline.monospacedDigit()).multilineTextAlignment(.center)
-                    .accessibilityIdentifier("sync-recovery-counts")
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView {
+                    VStack(spacing: 16) { statusText }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("sync-recovery-details")
+            } else {
+                statusText
             }
             Button(L(requiresManualReview ? "options.accountDecision.review" : "sync.local.openOptions"),
                    action: requiresManualReview ? review : openOptions)
@@ -847,6 +850,20 @@ private struct SyncReplacementPrivacyGate: View {
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
         .accessibilityIdentifier("sync-replacement-business-data-gate")
+        .navigationBarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .automatic)
+    }
+
+    @ViewBuilder
+    private var statusText: some View {
+        Text(L(reason.titleKey)).font(.headline).multilineTextAlignment(.center)
+        Text(L(reason.detailKey)).multilineTextAlignment(.center)
+            .accessibilityIdentifier("sync-recovery-phase")
+        if isBusy, let progress = state.recoveryProgress, let domain = progress.domain {
+            Text(String(format: L("options.supabase.automaticSync.recovery.counts"),
+                L(SyncRecoveryGatePresentation.domainKey(domain)), progress.pages, progress.persistedRows))
+                .font(.subheadline.monospacedDigit()).multilineTextAlignment(.center)
+                .accessibilityIdentifier("sync-recovery-counts")
+        }
     }
 }
 

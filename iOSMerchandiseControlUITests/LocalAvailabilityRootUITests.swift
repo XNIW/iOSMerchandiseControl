@@ -6487,6 +6487,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 cells[index]["screenshotAttachment"] = screenshotName; cells[index]["axAttachment"] = axName
                 cells[index]["keyboardCount"] = app.keyboards.count
                 cells[index]["lastRowHitTargetLabelJudgment"] = "PENDING_NATIVE_REVIEW"
+                if state == "action" && language == "es" && maximumFont && theme == "dark"
+                    && (route == "history" || route == "database") {
+                    let revealedName = groupID + " " + id + " privacy details revealed"
+                    try t18ExercisePrivacyDetails(route: route, attachmentName: revealedName)
+                    cells[index]["privacyDetailsAttachment"] = revealedName
+                }
             }
             try t18EmitResult(groupID: groupID, failure: nil, cells: cells)
         } catch {
@@ -6804,6 +6810,35 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         timing["selectionReturnedUptime"] = selectionReturned
         timing["selectionResult"] = result.rawValue
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
+    }
+
+    private func t18ExercisePrivacyDetails(route: String, attachmentName: String) throws {
+        let explanationLabel = NSPredicate(format: "label == %@",
+            "Estamos verificando los datos guardados en este dispositivo. Las demás secciones siguen disponibles.")
+        let details = app.scrollViews.containing(explanationLabel).element
+        let explanation = details.staticTexts.matching(explanationLabel).element
+        let action = app.buttons.matching(NSPredicate(format: "label == %@", "Abrir Opciones")).element
+        try t18Require(details.isHittable && explanation.exists && action.isHittable,
+            route + "-privacy-content-or-action-not-reachable")
+        let viewport = details.frame
+        let actionFrame = action.frame
+        let initial = explanation.frame
+        try t18Require(viewport.width > 0 && viewport.height > 0 && initial.height > 0,
+            route + "-privacy-explanation-geometry-invalid")
+        let needsScroll = initial.maxY > viewport.maxY + 1
+        var revealed = initial
+        for _ in 0..<2 where revealed.maxY > viewport.maxY + 1 {
+            details.swipeUp()
+            revealed = explanation.frame
+        }
+        try t18Require(revealed.maxY <= viewport.maxY + 1 && (!needsScroll || revealed.minY < initial.minY),
+            route + "-privacy-explanation-bottom-not-revealed")
+        try t18Require(action.isHittable && action.frame == actionFrame,
+            route + "-privacy-action-obscured-after-scroll")
+        try t18Require(!app.staticTexts["Safe local baseline"].exists && !app.textFields["task144.product.name"].exists,
+            route + "-denied-business-exposed-after-scroll")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = attachmentName; screenshot.lifetime = .keepAlways; add(screenshot)
     }
 
     private func t18ExerciseReview(_ language: String) throws {
