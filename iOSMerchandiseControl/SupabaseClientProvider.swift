@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Supabase
 
 nonisolated enum SupabaseOAuthRedirect {
@@ -255,8 +256,18 @@ nonisolated private struct SupabaseGenerationStorage: AuthLocalStorage {
     func remove(key: String) throws { try fence.remove(key: key, generation: generation) }
 }
 
-private struct SupabaseAuthLocalStorage: AuthLocalStorage {
-    private var keychainStorage: KeychainLocalStorage { KeychainLocalStorage() }
+struct SupabaseAuthLocalStorage: AuthLocalStorage {
+    private static let keychainService = "supabase.gotrue.swift"
+    private var keychainStorage: KeychainLocalStorage { KeychainLocalStorage(service: Self.keychainService) }
+
+#if DEBUG && targetEnvironment(simulator)
+    private let usesSimulatorFallback: Bool
+
+    // Let tests exercise the normal Keychain-only path on a simulator.
+    init(usesSimulatorFallback: Bool = true) {
+        self.usesSimulatorFallback = usesSimulatorFallback
+    }
+#endif
 
     func store(key: String, value: Data) throws {
         if isPKCECodeVerifierKey(key) {
@@ -264,18 +275,14 @@ private struct SupabaseAuthLocalStorage: AuthLocalStorage {
             return
         }
 
-        do {
-            try keychainStorage.store(key: key, value: value)
 #if DEBUG && targetEnvironment(simulator)
+        if usesSimulatorFallback {
+            try? keychainStorage.store(key: key, value: value)
             storeSimulatorFallback(key: key, value: value)
-#endif
-        } catch {
-#if DEBUG && targetEnvironment(simulator)
-            storeSimulatorFallback(key: key, value: value)
-#else
-            throw error
-#endif
+            return
         }
+#endif
+        try keychainStorage.store(key: key, value: value)
     }
 
     func retrieve(key: String) throws -> Data? {
@@ -284,25 +291,14 @@ private struct SupabaseAuthLocalStorage: AuthLocalStorage {
         }
 
 #if DEBUG && targetEnvironment(simulator)
-        if shouldUseSimulatorFallbackOnly(),
-           let value = simulatorFallbackValue(key: key) {
-            return value
-        }
-
-        do {
-            if let value = try keychainStorage.retrieve(key: key) {
+        if usesSimulatorFallback {
+            if shouldUseSimulatorFallbackOnly(), let value = simulatorFallbackValue(key: key) {
                 return value
             }
-        } catch {
-            return simulatorFallbackValue(key: key)
+            return (try? retrieveKeychainItem(key: key)) ?? simulatorFallbackValue(key: key)
         }
-        return simulatorFallbackValue(key: key)
-#else
-        if let value = try keychainStorage.retrieve(key: key) {
-            return value
-        }
-        return nil
 #endif
+        return try retrieveKeychainItem(key: key)
     }
 
     func remove(key: String) throws {
@@ -312,11 +308,49 @@ private struct SupabaseAuthLocalStorage: AuthLocalStorage {
         }
 
 #if DEBUG && targetEnvironment(simulator)
-        removeSimulatorFallback(key: key)
-        try? keychainStorage.remove(key: key)
-#else
-        try keychainStorage.remove(key: key)
+        if usesSimulatorFallback {
+            removeSimulatorFallback(key: key)
+            try? removeKeychainItem(key: key)
+            return
+        }
 #endif
+        try removeKeychainItem(key: key)
+    }
+
+    private func keychainQuery(key: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: key,
+        ]
+    }
+
+    private func retrieveKeychainItem(key: String) throws -> Data? {
+        var query = keychainQuery(key: key)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard try Self.keychainOperationFoundItem(SecItemCopyMatching(query as CFDictionary, &result)) else {
+            return nil
+        }
+        guard let data = result as? Data else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecDecode))
+        }
+        return data
+    }
+
+    private func removeKeychainItem(key: String) throws {
+        _ = try Self.keychainOperationFoundItem(SecItemDelete(keychainQuery(key: key) as CFDictionary))
+    }
+
+    // Login and logout verify absence. Preserve all Keychain failures other
+    // than a confirmed missing item, including protected-data access errors.
+    static func keychainOperationFoundItem(_ status: OSStatus) throws -> Bool {
+        switch status {
+        case errSecSuccess: return true
+        case errSecItemNotFound: return false
+        default: throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
     }
 
     private func isPKCECodeVerifierKey(_ key: String) -> Bool {
