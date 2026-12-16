@@ -131,7 +131,22 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
         }
         try requirePresentation(attentionWasReachable && diagnostics.isHittable,
             "scoped-error-and-diagnostics-reachable-in-Options")
-        diagnostics.tap()
+        // SwiftUI exposes the card's identifier on each of its buttons.
+        // Take the tap point from the uniquely labelled native button.
+        let diagnosticsSnapshot = try app.snapshot()
+        let optionsGeometry = geometry(from: diagnosticsSnapshot, tab: "Options", showsBanner: false)
+        let currentOptions = try XCTUnwrap(optionsGeometry.geometry)
+        try requirePresentation(optionsGeometry.diagnostics.count == 1, "unique-native-diagnostics-button")
+        let diagnosticsFrame = optionsGeometry.diagnostics[0]
+        let tapPoint = CGPoint(x: diagnosticsFrame.midX, y: diagnosticsFrame.midY)
+        let navigation = try XCTUnwrap(currentOptions.navigationBar)
+        try requirePresentation(diagnosticsFrame.width > 0 && diagnosticsFrame.height > 0
+            && currentOptions.nativeViewport.contains(tapPoint) && diagnosticsSnapshot.frame.contains(tapPoint)
+            && tapPoint.y > navigation.maxY && tapPoint.y < currentOptions.tabBar.minY
+            && ProcessInfo.processInfo.systemUptime < deadline,
+            "native-diagnostics-button-center-within-Options")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
+            dx: tapPoint.x - diagnosticsSnapshot.frame.minX, dy: tapPoint.y - diagnosticsSnapshot.frame.minY)).tap()
         try requirePresentation(app.buttons["Hide diagnostics"].waitForExistence(timeout: 5), "real-diagnostics-action-opens")
         let after = try observePresentation()
         try requirePresentation(finalPresentationIsQualified(after: after, before: before),
@@ -342,7 +357,7 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
     }
 
     private func geometry(from root: XCUIElementSnapshot, tab: String, showsBanner: Bool)
-        -> (geometry: Geometry?, diagnostic: String) {
+        -> (geometry: Geometry?, diagnostic: String, diagnostics: [CGRect]) {
         var pending: [(node: XCUIElementSnapshot, scroll: CGRect?, inTabBar: Bool, inBanner: Bool, ancestors: [String], ancestorFrames: [SnapshotRegion], path: String)] = [(root, nil, false, false, [], [], "root")]
         var visited = 0
         var navigation: [CGRect] = []
@@ -357,6 +372,7 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
         var messageFrames: [CGRect] = []
         var messageLabels: [String] = []
         var retries: [CGRect] = []
+        var diagnostics: [CGRect] = []
         var controls: [CGRect] = []
         var tabBars: [CGRect] = []
         var selectedTabs = 0
@@ -367,7 +383,7 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
             let node = entry.node
             visited += 1
             guard visited <= 1_024 else {
-                return (nil, "snapshot-incomplete=true;node-cap=1024")
+                return (nil, "snapshot-incomplete=true;node-cap=1024", [])
             }
             if node.elementType == .navigationBar {
                 navigation.append(node.frame)
@@ -387,6 +403,10 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
                 messageLabels.append(node.label)
             }
             if entry.inBanner && node.elementType == .button && node.label == "Retry" { retries.append(node.frame) }
+            if tab == "Options", node.elementType == .button,
+               node.identifier == "options.sync-business-summary", node.label == "Diagnostics" {
+                diagnostics.append(node.frame)
+            }
             if node.elementType == .button && node.identifier == "task144.controlled.release" {
                 controls.append(node.frame)
                 controlAncestors.append(entry.ancestors)
@@ -453,11 +473,11 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
               !showsBanner || (banners[0].height > 0 && messageFrames.count == 2 && messageLabels.sorted() == [errorTitle, errorDetail].sorted()
                                && retries.count == 1
                                && retries[0].height > 0 && retries[0].width > 0
-                               && messageFrames.allSatisfy({ $0.height > 0 && $0.width > 0 })) else { return (nil, diagnostic) }
+                               && messageFrames.allSatisfy({ $0.height > 0 && $0.width > 0 })) else { return (nil, diagnostic, []) }
         return (Geometry(tab: tab, navigationBar: isInventory ? nil : navigation[0], banner: banners.first,
                          controls: controls[0], fixtureBand: fixtureBands[0], nativeViewport: viewports[0], messageFrames: messageFrames, messageLabels: messageLabels, retryFrame: retries.first, tabBar: tabBars[0],
                          inventoryScroll: inventoryAnchors.first?.scroll,
-                         inventoryTitle: inventoryAnchors.first?.title), diagnostic)
+                         inventoryTitle: inventoryAnchors.first?.title), diagnostic, diagnostics)
     }
 
     private func assertVisibleErrorBanner(_ sample: Geometry, category: UIContentSizeCategory) throws {

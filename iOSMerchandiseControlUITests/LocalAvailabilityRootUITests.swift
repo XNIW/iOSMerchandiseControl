@@ -5533,10 +5533,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
         try c3OptionsReveal(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
             stage: "C3-return-A-local", downstream: ["qualified-summary-return"], velocity: .slow, halfStepFraction: 0.45)
-        try scopeRequire(summary.waitForExistence(timeout: 10) && summary.isHittable && !unavailable.exists,
+        let summaryDeadline = ProcessInfo.processInfo.systemUptime + 10
+        let summaryReturned = summary.waitForExistence(timeout: max(0, summaryDeadline - ProcessInfo.processInfo.systemUptime))
+        let returnedViewport = try c3OptionsViewport(returnedForm, stage: "C3-return-A-summary-viewport",
+            ordinal: 0, deadline: summaryDeadline, collectContentAnchors: false,
+            downstream: ["qualified-summary-return"])
+        try scopeRequire(summaryReturned && returnedViewport.localProductIsVisible && !unavailable.exists
+            && ProcessInfo.processInfo.systemUptime < summaryDeadline,
             stage: "C3-current-A-summary-return", downstream: ["qualified-summary-return"])
         try c3RequireLocalSummaryValues(returnedForm,
-            stage: "C3-real-A-values-return-without-injection", downstream: [])
+            stage: "C3-real-A-values-return-without-injection", downstream: [],
+            passiveCardVisible: returnedViewport.localProductIsVisible)
         let returned = try scopeObserveAndRead("C3 explicit A return qualifies original preserved body")
         let returnedBody = try scopeLastValues(returned, kind: "native-ui-checkpoint")
         try scopeRequire(returnedBody["fingerprint"] == original["initial-fingerprint"]
@@ -5548,7 +5555,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     // LabeledContent exports sibling StaticText rows with the card's identifier.
     // Bind the two exact public rows to one Cell rather than treating a row as their container.
     private func c3RequireLocalSummaryValues(_ form: XCUIElement, stage: String,
-                                             downstream: [String]) throws {
+                                             downstream: [String], passiveCardVisible: Bool? = nil) throws {
         let identifier = "options.local-database-summary"
         let datePrefix = "Last sync, "
         let productsPredicate = NSPredicate(format: "identifier == %@ AND label == %@", identifier, "Products, 1")
@@ -5561,7 +5568,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let product = products.element(boundBy: 0)
         let baseline = baselines.element(boundBy: 0)
         let card = cards.element(boundBy: 0)
-        try scopeRequire(card.exists && card.isHittable && product.exists && baseline.exists
+        try scopeRequire(card.exists && (passiveCardVisible ?? card.isHittable) && product.exists && baseline.exists
             && card.staticTexts.matching(productsPredicate).count == 1
             && card.staticTexts.matching(baselinePredicate).count == 1
             && !baseline.label.dropFirst(datePrefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -5832,7 +5839,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
                                    deadline: TimeInterval, collectContentAnchors: Bool = true,
-                                   downstream: [String]) throws -> (anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint, decisionReviewFrame: CGRect?, scrollValues: [String]) {
+                                   downstream: [String]) throws -> (anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint, decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool) {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-before-viewport", downstream: downstream)
         let observationStarted = ProcessInfo.processInfo.systemUptime
@@ -5893,6 +5900,18 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             && !viewportFrame.isNull && !viewportFrame.isInfinite && viewportFrame.width > 1 && viewportFrame.height > 1
             && ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-actual-visible-Form-frame-NOT_QUALIFIED", downstream: downstream)
+        let formNodes = nodes.filter { $0.path.count > formNode.path.count && $0.path.starts(with: formNode.path) }
+        let localProducts = formNodes.filter { $0.elementType == .staticText
+            && $0.identifier == "options.local-database-summary" && $0.label == "Products, 1" }
+        // The text is passive, and the larger cell may extend below the tab bar.
+        // Require the exact row inside the viewport and its unique native cell.
+        let localProductIsVisible = localProducts.count == 1 && localProducts.allSatisfy { product in
+            product.frame.width > 0 && product.frame.height > 0 && viewportFrame.contains(product.frame)
+                && formNodes.filter { cell in
+                    cell.elementType == .cell && cell.path.count < product.path.count
+                        && product.path.starts(with: cell.path) && cell.frame.contains(product.frame)
+                }.count == 1
+        }
         if !collectContentAnchors {
             // Use this same fresh hierarchy for Review geometry; the caller
             // still requires its actual live hit point before the sole tap.
@@ -5904,9 +5923,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 && $0.path.starts(with: formNode.path) && $0.label.hasPrefix("Vertical scroll bar") }
                 .map { $0.value ?? "UNAVAILABLE" }
             return (anchors: [:], viewport: viewportFrame, applicationOrigin: root.frame.origin,
-                decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues)
+                decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible)
         }
-        let formNodes = nodes.filter { $0.path.count > formNode.path.count && $0.path.starts(with: formNode.path) }
         // These eight source-unique OptionRow roles are Buttons in Section bodies,
         // never Theme/Language/Cloud headers. Titles and subtitles are the pinned English UI.
         let optionRows: [(role: String, title: String, subtitle: String)] = [
@@ -6087,7 +6105,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-after-viewport", downstream: downstream)
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
-            decisionReviewFrame: nil, scrollValues: snapshotScrollValues)
+            decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible)
     }
     private func c3OptionsDrag(_ form: XCUIElement, viewport: CGRect, applicationOrigin: CGPoint, upward: Bool,
                                halfStepFraction: CGFloat = 0.29, velocity: XCUIGestureVelocity = .slow) {
