@@ -291,30 +291,32 @@ struct ContentView: View {
         let runtimeModelContainer = syncStoreGenerationController.modelContainer
         let hidesBusinessData = hidesBusinessDataForPendingRecovery
         return ZStack {
-            tabContent(syncOrchestrator: scopedSyncOrchestrator, hidesBusinessData: hidesBusinessData)
+            // Give the tab tree a stable boundary apart from the root
+            // dialogs and cloud lifecycle modifiers.
+            AnyView(tabContent(syncOrchestrator: scopedSyncOrchestrator, hidesBusinessData: hidesBusinessData))
             AppSyncRootHost(
-            modelContainer: runtimeModelContainer,
-            presentationID: hostPresentationID,
-            authViewModel: supabaseAuthViewModel,
-            supabaseTransportClient: supabaseTransportClient,
-            activityRecorder: syncEventOutboxDrainRecorder,
-            syncEventSignalWatcher: syncEventSignalWatcher,
-            syncStateStore: syncStateStore,
-            selectedTab: selectedTabBinding,
-            activityCenter: foregroundActivityCenter,
-            shopContextStore: shopContextStore,
-            syncStoreGenerationController: syncStoreGenerationController,
-            shopDeviceRegistrationService: shopDeviceRegistrationService,
-            publishPresentation: { orchestrator, state in
-                guard syncStoreGenerationController.presentationID == hostPresentationID else { return }
-                currentSyncOrchestrator = orchestrator
-                runtimePresentationID = hostPresentationID
-                rootIndicatorState = state
-            }
-        ) { _ in Color.clear }
-        .id(hostPresentationID)
-        .frame(width: 0, height: 0)
-        .accessibilityHidden(true)
+                modelContainer: runtimeModelContainer,
+                presentationID: hostPresentationID,
+                authViewModel: supabaseAuthViewModel,
+                supabaseTransportClient: supabaseTransportClient,
+                activityRecorder: syncEventOutboxDrainRecorder,
+                syncEventSignalWatcher: syncEventSignalWatcher,
+                syncStateStore: syncStateStore,
+                selectedTab: selectedTabBinding,
+                activityCenter: foregroundActivityCenter,
+                shopContextStore: shopContextStore,
+                syncStoreGenerationController: syncStoreGenerationController,
+                shopDeviceRegistrationService: shopDeviceRegistrationService,
+                publishPresentation: { orchestrator, state in
+                    guard syncStoreGenerationController.presentationID == hostPresentationID else { return }
+                    currentSyncOrchestrator = orchestrator
+                    runtimePresentationID = hostPresentationID
+                    rootIndicatorState = state
+                }
+            )
+            .id(hostPresentationID)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
         }
         .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
         .accountSyncDecisionDialog(
@@ -848,7 +850,7 @@ private struct SyncReplacementPrivacyGate: View {
     }
 }
 
-private struct AppSyncRootHost<Content: View>: View {
+private struct AppSyncRootHost: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -859,7 +861,6 @@ private struct AppSyncRootHost<Content: View>: View {
     @Binding private var selectedTab: Int
 
     private let shopDeviceRegistrationService: ShopDeviceRegistrationService?
-    private let content: (SyncOrchestrator) -> Content
     private let publishPresentation: (SyncOrchestrator, SyncRootPresentationState) -> Void
     #if DEBUG
     private let t10PresentationGenerationID: UUID?
@@ -879,8 +880,7 @@ private struct AppSyncRootHost<Content: View>: View {
         shopContextStore: ShopContextStore,
         syncStoreGenerationController: SyncStoreGenerationController,
         shopDeviceRegistrationService: ShopDeviceRegistrationService?,
-        publishPresentation: @escaping (SyncOrchestrator, SyncRootPresentationState) -> Void,
-        @ViewBuilder content: @escaping (SyncOrchestrator) -> Content
+        publishPresentation: @escaping (SyncOrchestrator, SyncRootPresentationState) -> Void
     ) {
         _syncOrchestrator = StateObject(
             wrappedValue: SyncOrchestrator(
@@ -907,7 +907,6 @@ private struct AppSyncRootHost<Content: View>: View {
         _authViewModel = ObservedObject(wrappedValue: authViewModel)
         _shopContextStore = ObservedObject(wrappedValue: shopContextStore)
         self.shopDeviceRegistrationService = shopDeviceRegistrationService
-        self.content = content
         self.publishPresentation = publishPresentation
         #if DEBUG
         t10PresentationGenerationID = UUID(uuidString: presentationID)
@@ -919,7 +918,7 @@ private struct AppSyncRootHost<Content: View>: View {
         let showsRootBanner = syncOrchestrator.shouldShowRootBanner(rootBannerState, selectedTab: selectedTab)
 
         let published = showsRootBanner && significantWorkVisible ? rootBannerState : .hidden
-        content(syncOrchestrator)
+        Color.clear
             .onChange(of: published, initial: true) { _, state in publishPresentation(syncOrchestrator, state) }
             .task(id: syncOrchestrator.visibleWorkInvocationID) {
                 significantWorkVisible = false

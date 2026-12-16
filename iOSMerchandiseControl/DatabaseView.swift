@@ -4118,12 +4118,8 @@ struct DatabaseView: View {
         }
     }
 
-    private var activeDatabase: some View {
-        #if DEBUG
-        Task144RootObservation.recordCachedCatalogPhase("database-construction-entry")
-        defer { Task144RootObservation.recordCachedCatalogPhase("database-construction-return") }
-        #endif
-        return databaseRootSurface
+    private var databaseNavigationSurface: some View {
+        databaseRootSurface
         .navigationTitle(L("database.title"))
         .onAppear { restoreLocalPresentation(); routePersistedCatalogConflictReview() }
         .background {
@@ -4209,6 +4205,12 @@ struct DatabaseView: View {
                 }
             }
         }
+    }
+
+    private var databaseEditorSurface: some View {
+        // Keep the large editor presentation types outside the list and
+        // toolbar's SwiftUI type. The navigation surface keeps its identity.
+        AnyView(databaseNavigationSurface)
         // Sheet per NUOVO prodotto
         .sheet(isPresented: $showAddSheet, onDismiss: clearRetainedEditor) {
             NavigationStack {
@@ -4259,6 +4261,14 @@ struct DatabaseView: View {
                 )
             }
         }
+    }
+
+    private var activeDatabase: some View {
+        #if DEBUG
+        Task144RootObservation.recordCachedCatalogPhase("database-construction-entry")
+        defer { Task144RootObservation.recordCachedCatalogPhase("database-construction-return") }
+        #endif
+        return AnyView(databaseEditorSurface)
         // Sheet per condividere il CSV/XLSX export
         .sheet(isPresented: $showingExportSheet) {
             if let exportURL {
