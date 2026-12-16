@@ -6092,6 +6092,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let reachedBottom = !snapshotScrollValues.isEmpty && snapshotScrollValues.allSatisfy { $0 == "100%" }
         let screenshotName = "C3 Form " + stage + " #\(ordinal)"
         let deferredScreenshot = bottomFooterExists && reachedBottom ? screenshotName : nil
+        var screenshotHandedOff = false
+        defer {
+            if !screenshotHandedOff, let deferredScreenshot { scopeUIAttachment(deferredScreenshot) }
+        }
         let values: [String: Any] = ["stage": stage, "ordinal": ordinal,
             "uptime": ProcessInfo.processInfo.systemUptime, "observationStarted": observationStarted,
             "snapshotStarted": captureStarted, "snapshotFinished": captureFinished, "anchorsFinished": anchorsFinished,
@@ -6119,6 +6123,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         timing.lifetime = .keepAlways; add(timing)
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-after-viewport", downstream: downstream)
+        screenshotHandedOff = true
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
             decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible,
             bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
