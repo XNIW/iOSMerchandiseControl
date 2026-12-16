@@ -928,6 +928,8 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCancelledHeldDeviceStatusCannotClearConfirmedRevocation",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCancelledLogoutStillRetiresRefreshAndClearsPersistentSession",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationFromRetiredClientCannotRemoveNewSameAccountLogin",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationBlocksColdRestoreWithFailedKeychainOrLegacyDeletion",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalSessionRemovalRejectsHeldRefreshAndPreservesFreshSameAccountLogin",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcurrentExpiredSessionConsumersOfOneProjectShareARefresh",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcreteAuthStoragePublishesLoginRefreshAndLogoutOnMainBeforeFence",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcreteAuthStorageRetiresHeldRefreshAndPublishesWorkerPKCEOnMain",
@@ -950,6 +952,7 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testNewExplicitLoginRetiresEarlierRefreshEvenWithoutLogout",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testNoOpLegacyRemovalCannotPassEmptySessionVerification",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testOfflineRefreshKeepsStoredSessionUntilCanonicalRevocationClearsBothStoresAcrossRestart",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testOrdinarySimulatorDiscardsHistoricalMirrorAndReopensOnlyFromKeychain",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testOrdinaryExpiredBootstrapRefreshRemainsValid",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testOrdinaryRefreshAndBootstrapRemainValid",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testOrdinaryRefreshHTTPFailurePreservesCurrentStoredSession",
@@ -963,6 +966,7 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testRealDeviceAuthorizationPublicationOccursOnMainActorBeforeObservedDefaultsWrite",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testRetiredSDKCannotWriteOrRemoveCurrentPKCEVerifier",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testTransportRefresh401KeepsActualAuthenticationDenialStatus",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testTransportRefresh401VerifiesPurgeWhenDenialRecordCannotBeWritten",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testTransportRefresh500KeepsStructuredTransientFailure",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testTransportRefreshNetworkFailureDoesNotBecomeMissingSession",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testViewModelDropsEarlierSignInFailureAfterNewLogin",
@@ -2391,7 +2395,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2109 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds six native session lifecycle regressions to the unit shard.",
+  "source": "Runtime discovery must match all 2113 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds ten native session lifecycle regressions to the unit shard.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",

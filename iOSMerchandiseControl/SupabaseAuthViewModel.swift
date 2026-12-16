@@ -261,14 +261,14 @@ final class SupabaseAuthViewModel: ObservableObject {
 
     func apply(_ change: SupabaseScopedAuthEvent) {
         if case .reauthenticationRequired = change.event {
-            guard authService?.requiresReauthentication(generation: change.generation) == true else { return }
+            guard let failure = authService?.reauthenticationFailure(generation: change.generation) else { return }
             localIdentity = nil
             sessionInfo = nil
             hasResolvedInitialSession = true
-            state = .failed(.sessionMissing)
+            state = .failed(failure)
             return
         }
-        guard authService?.acceptsAuthGeneration(change.generation) == true else { return }
+        guard authService?.acceptsAuthEvent(change) == true else { return }
         switch change.event {
         case .initialSession, .tokenRefreshed, .signedIn, .signedOut:
             if !hasResolvedInitialSession { hasResolvedInitialSession = true }

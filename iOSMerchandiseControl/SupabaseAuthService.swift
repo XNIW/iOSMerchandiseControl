@@ -115,14 +115,23 @@ final class SupabaseAuthService: @unchecked Sendable {
         provider.acceptsAuthGeneration(generation)
     }
 
+    func acceptsAuthEvent(_ change: SupabaseScopedAuthEvent) -> Bool {
+        switch change.event {
+        case .signedOut, .initialSession(nil):
+            return provider.acceptsAuthBoundaryEvent(change.generation)
+        default:
+            return provider.acceptsAuthGeneration(change.generation)
+        }
+    }
+
     var localIdentityReadWitness: SupabaseLocalAuthReadWitness? { provider.localIdentityReadWitness }
 
     func acceptsLocalIdentityReadWitness(_ witness: SupabaseLocalAuthReadWitness) -> Bool {
         provider.acceptsLocalIdentityReadWitness(witness)
     }
 
-    func requiresReauthentication(generation: UUID) -> Bool {
-        provider.requiresReauthentication(generation: generation)
+    func reauthenticationFailure(generation: UUID) -> SupabaseAuthServiceError? {
+        provider.reauthenticationFailure(generation: generation)
     }
 
     func signInWithGoogle() async throws -> SupabaseAuthSessionResult {
@@ -229,14 +238,15 @@ final class SupabaseAuthService: @unchecked Sendable {
                     }
                     listener = Task {
                         for await change in snapshot.client.auth.authStateChanges {
-                            guard !Task.isCancelled,
-                                  provider.acceptsAuthGeneration(snapshot.generation) else { continue }
+                            guard !Task.isCancelled else { continue }
+                            let scopedEvent = SupabaseScopedAuthEvent(generation: snapshot.generation,
+                                event: Self.authEvent(from: change.event, session: change.session))
+                            guard acceptsAuthEvent(scopedEvent) else { continue }
                             if let session = change.session,
                                snapshot.client.auth.currentSession?.accessToken != session.accessToken {
                                 continue
                             }
-                            continuation.yield(.init(generation: snapshot.generation,
-                                event: Self.authEvent(from: change.event, session: change.session)))
+                            continuation.yield(scopedEvent)
                         }
                     }
                 }

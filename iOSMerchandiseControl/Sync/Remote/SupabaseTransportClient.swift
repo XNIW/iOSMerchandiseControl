@@ -290,7 +290,7 @@ actor SupabaseTransportClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            guard await clientProvider.acceptsAuthGeneration(snapshot.generation) else {
+            guard await clientProvider.acceptsAuthReadFailure(error, generation: snapshot.generation) else {
                 throw CancellationError()
             }
             await clientProvider.recordSessionReadFailure(error, generation: snapshot.generation)
