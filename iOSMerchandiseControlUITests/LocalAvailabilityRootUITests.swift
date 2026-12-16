@@ -5843,7 +5843,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
                                    deadline: TimeInterval, collectContentAnchors: Bool = true,
-                                   downstream: [String]) throws -> (anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint, decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool) {
+                                   footerLabelForBottomWitness: String? = nil, downstream: [String]) throws -> (
+                                    anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint,
+                                    decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool,
+                                    bottomFooterExists: Bool, deferredScreenshot: String?) {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-before-viewport", downstream: downstream)
         let observationStarted = ProcessInfo.processInfo.systemUptime
@@ -5927,7 +5930,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 && $0.path.starts(with: formNode.path) && $0.label.hasPrefix("Vertical scroll bar") }
                 .map { $0.value ?? "UNAVAILABLE" }
             return (anchors: [:], viewport: viewportFrame, applicationOrigin: root.frame.origin,
-                decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible)
+                decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible,
+                bottomFooterExists: false, deferredScreenshot: nil)
         }
         // These eight source-unique OptionRow roles are Buttons in Section bodies,
         // never Theme/Language/Cloud headers. Titles and subtitles are the pinned English UI.
@@ -6082,10 +6086,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         }
         let snapshotScrollValues = formNodes.filter { $0.label.hasPrefix("Vertical scroll bar") }
             .map { $0.value ?? "UNAVAILABLE" }
+        let bottomFooterExists = footerLabelForBottomWitness.map { footerLabel in
+            postGetterNodes.filter { !$0.path.isEmpty && $0.elementType == .staticText && $0.label == footerLabel }.count == 1
+        } ?? false
+        let reachedBottom = !snapshotScrollValues.isEmpty && snapshotScrollValues.allSatisfy { $0 == "100%" }
+        let screenshotName = "C3 Form " + stage + " #\(ordinal)"
+        let deferredScreenshot = bottomFooterExists && reachedBottom ? screenshotName : nil
         let values: [String: Any] = ["stage": stage, "ordinal": ordinal,
             "uptime": ProcessInfo.processInfo.systemUptime, "observationStarted": observationStarted,
             "snapshotStarted": captureStarted, "snapshotFinished": captureFinished, "anchorsFinished": anchorsFinished,
             "deadline": deadline, "snapshotNodeCount": nodes.count, "snapshotScrollValues": snapshotScrollValues,
+            "bottomFooterExists": bottomFooterExists, "bottomScreenshotDeferred": deferredScreenshot != nil,
             "snapshotStaticTextsGeometryOnly": staticTextDiagnostics,
             "qualifiedContentAnchors": anchors.values.sorted { $0.role < $1.role }.map {
                 ["role": $0.role, "identity": $0.identity, "frame": String(describing: $0.frame),
@@ -6098,7 +6109,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             uniformTypeIdentifier: "public.json")
         hierarchy.name = "TASK145 C3 public snapshot hierarchy " + stage + " #\(ordinal)"
         hierarchy.lifetime = .keepAlways; add(hierarchy)
-        scopeUIAttachment("C3 Form " + stage + " #\(ordinal)")
+        if deferredScreenshot == nil { scopeUIAttachment(screenshotName) }
         let queryMetrics = XCTAttachment(string: queryTiming.diagnosticText())
         queryMetrics.name = "TASK145 C3 live query timing " + stage + " #\(ordinal)"
         queryMetrics.lifetime = .keepAlways; add(queryMetrics)
@@ -6109,7 +6120,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-after-viewport", downstream: downstream)
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
-            decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible)
+            decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible,
+            bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
     }
     private func c3OptionsDrag(_ form: XCUIElement, viewport: CGRect, applicationOrigin: CGPoint, upward: Bool,
                                halfStepFraction: CGFloat = 0.29, velocity: XCUIGestureVelocity = .slow) {
@@ -6209,13 +6221,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
     private func c3OptionsTraverseAdministrativeForm(_ form: XCUIElement) throws {
         let downstream = ["explicit-return-A"]
+        let footerLabel = "Language changes apply immediately."
         try c3OptionsRewindToTop(form, stage: "C3-B-qualified-top", privacy: true, downstream: downstream)
         let deadline = ProcessInfo.processInfo.systemUptime + 15
         var previousAnchors: [String: C3OptionsContentAnchor]?
         var administrativeSurfaceSeen = false
         for ordinal in 0...5 {
             let observation = try c3OptionsViewport(form, stage: "C3-B-top-to-bottom", ordinal: ordinal,
-                deadline: deadline, downstream: downstream)
+                deadline: deadline, footerLabelForBottomWitness: footerLabel, downstream: downstream)
+            var deferredScreenshot = observation.deferredScreenshot
+            func captureDeferredScreenshot() {
+                guard let name = deferredScreenshot else { return }
+                deferredScreenshot = nil
+                scopeUIAttachment(name)
+            }
+            // Capture the same viewport after the real terminal predicates,
+            // including on failure. A nonterminal iteration captures before its next drag.
+            defer { captureDeferredScreenshot() }
             let anchors = observation.anchors
             try scopeRequire(!anchors.isEmpty,
                 stage: "C3-B-content-anchor-identity-NOT_QUALIFIED-\(ordinal)", downstream: downstream)
@@ -6247,12 +6269,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             // This anchor already required current live hit and fresh identity/content.
             if anchors["cloud.administrative-text"] != nil { administrativeSurfaceSeen = true }
             // Cloud is now first; Language is the final administrative section.
-            let footer = form.staticTexts["Language changes apply immediately."]
-            // This viewport's actual native scrollbar values were captured with
-            // its geometry. No gesture has intervened. Keep nonempty/all100%,
-            // the live footer and the SAME traversal deadline; no offset estimate.
+            let footer = form.staticTexts[footerLabel]
+            // The fresh native Form proves the footer exists. Its live hit test
+            // plus the native scrollbars still decide the original timed endpoint.
             if !observation.scrollValues.isEmpty && observation.scrollValues.allSatisfy({ $0 == "100%" })
-                && footer.exists && footer.isHittable {
+                && observation.bottomFooterExists && footer.isHittable {
                 try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
                     stage: "C3-B-traversal-deadline-at-bottom", downstream: downstream)
                 try scopeRequire(administrativeSurfaceSeen,
@@ -6278,6 +6299,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let overlapReserve: CGFloat = ordinal == 0 ? 88 : 2
             let distance = min(observation.viewport.height * (ordinal == 0 ? 0.58 : 0.95),
                 max(24, anchorBottom - observation.viewport.minY - overlapReserve))
+            captureDeferredScreenshot()
             c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin, upward: true,
                 halfStepFraction: distance / observation.viewport.height / 2,
                 velocity: ordinal == 0 ? .slow : XCUIGestureVelocity(rawValue: 400))
