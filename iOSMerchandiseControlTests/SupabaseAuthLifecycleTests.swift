@@ -325,9 +325,10 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
     }
 
     func testCanonicalRevocationBlocksColdRestoreWithFailedKeychainOrLegacyDeletion() async throws {
-        for failedKeyIsLegacy in [false, true] {
+        for (failedKeyIsLegacy, primaryWritable) in [(false, true), (true, true), (false, false), (true, false)] {
             let fixture = try AuthLifecycleFixture(sameUserForNewLogin: true)
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let directories = try AuthInvalidationTestDirectories(primaryWritable: primaryWritable)
+            addTeardownBlock { directories.remove() }
             let legacyKey = "supabase.session"
             let verifierKey = "\(fixture.storageKey)-code-verifier"
             let keys = [fixture.storageKey, legacyKey, verifierKey]
@@ -335,7 +336,9 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             defer {
                 storage.failDeletion(of: nil)
                 for key in keys { try? storage.remove(key: key) }
-                try? FileManager.default.removeItem(at: directory)
+            }
+            if !primaryWritable {
+                XCTAssertThrowsError(try Data().write(to: directories.primary.appendingPathComponent("write-check"), options: .atomic))
             }
             var expired = fixture.original
             expired.expiresAt = Date().timeIntervalSince1970 - 60
@@ -343,7 +346,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             try storage.store(key: fixture.storageKey, value: original)
             let makeProvider = {
                 SupabaseClientProvider(config: fixture.config, authStorage: storage, session: fixture.session,
-                    autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry(invalidationDirectory: directory))
+                    autoRefreshToken: false, authRegistry: directories.makeRegistry())
             }
             let first = makeProvider()
             let revokedGeneration = first.authSnapshot.generation
@@ -372,6 +375,8 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             XCTAssertEqual(try storage.retrieve(key: failedKey), original, "Verify that a genuine stored value remains after the injected deletion error")
             XCTAssertNil(try storage.retrieve(key: failedKeyIsLegacy ? fixture.storageKey : legacyKey))
             XCTAssertNil(try storage.retrieve(key: verifierKey))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).count,
+                primaryWritable ? 0 : 1, "A read-only primary requires a separate durable denial")
 
             let reopened = makeProvider()
             let service = SupabaseAuthService(provider: reopened, googleSignIn: { client, _ in
@@ -394,7 +399,43 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             XCTAssertNil(try storage.retrieve(key: legacyKey))
             XCTAssertNil(try storage.retrieve(key: verifierKey))
             XCTAssertEqual(makeProvider().client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).isEmpty)
         }
+    }
+
+    func testMirrorAbsenceCannotQualifyUnrecordedLogoutWithInaccessibleKeychain() async throws {
+        let directories = try AuthInvalidationTestDirectories(primaryWritable: false, fallbackWritable: false)
+        addTeardownBlock { directories.remove() }
+        let fixture = try AuthLifecycleFixture()
+        let key = fixture.storageKey
+        let mirror = "debug.simulator.\(key)"
+        let native = SupabaseAuthLocalStorage(usesSimulatorFallback: false)
+        let mirrored = SupabaseAuthLocalStorage(usesSimulatorFallback: true,
+            keychainFailureForTesting: errSecInteractionNotAllowed)
+        defer {
+            try? native.remove(key: key)
+            UserDefaults.standard.removeObject(forKey: mirror)
+        }
+        let original = try JSONEncoder().encode(fixture.original)
+        try native.store(key: key, value: original)
+        UserDefaults.standard.set(original, forKey: mirror)
+        XCTAssertEqual(try mirrored.retrieve(key: key), original, "Compatibility admission sees the mirror during Keychain unavailability")
+        XCTAssertThrowsError(try mirrored.isAbsentAfterRemoval(key: key)) { error in
+            let failure = error as NSError
+            XCTAssertEqual(failure.domain, NSOSStatusErrorDomain)
+            XCTAssertEqual(failure.code, Int(errSecInteractionNotAllowed))
+        }
+        let provider = SupabaseClientProvider(config: fixture.config, authStorage: mirrored, session: fixture.session,
+            autoRefreshToken: false, authRegistry: directories.makeRegistry())
+        let service = SupabaseAuthService(provider: provider)
+        do { try await service.signOut(); XCTFail("Removing only a mirror cannot qualify durable logout") }
+        catch is SupabaseAuthOperationFailure { }
+        XCTAssertEqual(fixture.transport.requestCount, 0)
+        XCTAssertNil(UserDefaults.standard.object(forKey: mirror))
+        XCTAssertEqual(nativeSessionKeychainStatus(key), errSecSuccess)
+        XCTAssertNil(service.currentSession)
+        XCTAssertNil(service.localIdentityReadWitness)
+        XCTAssertFalse(service.acceptsAuthGeneration(service.authGeneration))
     }
 
     private func makeConcreteAuthProvider(_ fixture: AuthLifecycleFixture,
@@ -629,17 +670,25 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
     }
 
     func testTransportRefresh401KeepsActualAuthenticationDenialStatus() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fixture = try AuthLifecycleFixture(refreshStatus: 401, expiredOriginal: true, invalidationDirectory: directory)
-        let service = SupabaseAuthService(provider: fixture.provider)
+        for primaryWritable in [true, false] {
+            try await assertTransportRefresh401KeepsDenial(primaryWritable: primaryWritable)
+        }
+    }
+
+    private func assertTransportRefresh401KeepsDenial(primaryWritable: Bool) async throws {
+        let directories = try AuthInvalidationTestDirectories(primaryWritable: primaryWritable)
+        addTeardownBlock { directories.remove() }
+        let fixture = try AuthLifecycleFixture(refreshStatus: 401, expiredOriginal: true,
+            invalidationDirectory: directories.primary, fallbackInvalidationDirectory: directories.fallback)
+        let provider = fixture.provider
+        let service = SupabaseAuthService(provider: provider)
         let viewModel = SupabaseAuthViewModel(authService: service)
         let generation = service.authGeneration
         let storedSession = try fixture.storage.retrieve(key: fixture.storageKey)
         let requiresSignIn = expectation(description: "Typed current-generation refresh denial reaches the existing auth lifecycle")
         let observation = viewModel.$state.filter { $0 == .failed(.sessionMissing) }.prefix(1).sink { _ in requiresSignIn.fulfill() }
         defer { observation.cancel() }
-        let remote = SupabaseTransportClient(clientProvider: fixture.provider)
+        let remote = SupabaseTransportClient(clientProvider: provider)
         let request = Task { () -> AutomaticSyncFailure? in
             do { _ = try await remote.authenticatedUserID(); return nil }
             catch { return AutomaticSyncFailure.classify(error) }
@@ -660,8 +709,10 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertFalse(service.acceptsAuthGeneration(generation))
         XCTAssertEqual(try fixture.storage.retrieve(key: fixture.storageKey), storedSession,
             "A typed denial retires authority but preserves the SDK credentials; this is not a synthetic logout")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).count,
+            primaryWritable ? 0 : 1)
         let reopened = SupabaseClientProvider(config: fixture.config, authStorage: fixture.storage, session: fixture.session,
-            autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry(invalidationDirectory: directory))
+            autoRefreshToken: false, authRegistry: directories.makeRegistry())
         XCTAssertNil(reopened.client.auth.currentSession, "A retained session cannot regain authority after a typed denial")
     }
 
@@ -718,6 +769,49 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
                 XCTAssertNil(reopened.client.auth.currentSession, "Verified fallback must deny cold restore without a marker")
             }
         }
+    }
+
+    func testCanonicalRevocationReportsStorageUnavailableWhenNeitherDenialCanBeWritten() async throws {
+        let directories = try AuthInvalidationTestDirectories(primaryWritable: false, fallbackWritable: false)
+        addTeardownBlock { directories.remove() }
+        XCTAssertThrowsError(try Data().write(to: directories.primary.appendingPathComponent("write-check"), options: .atomic))
+        XCTAssertThrowsError(try FileManager.default.createDirectory(at: directories.fallback.appendingPathComponent("write-check"),
+            withIntermediateDirectories: true))
+        let fixture = try AuthLifecycleFixture(expiredOriginal: true,
+            invalidationDirectory: directories.primary, fallbackInvalidationDirectory: directories.fallback)
+        let provider = fixture.provider
+        let service = SupabaseAuthService(provider: provider)
+        let generation = service.authGeneration
+        let viewModel = SupabaseAuthViewModel(authService: service)
+        let storageUnavailable = expectation(description: "A swallowed SDK deletion error reaches the lifecycle")
+        let error = SupabaseAuthServiceError.unknown(message: "Local session removal failed")
+        let observation = viewModel.$state.filter { $0 == .failed(error) }.prefix(1).sink { _ in storageUnavailable.fulfill() }
+        defer { observation.cancel() }
+        let transport = SupabaseTransportClient(clientProvider: provider)
+        let refresh = Task { () -> (any Error)? in
+            do { _ = try await transport.authenticatedUserID(); return nil }
+            catch { return error }
+        }
+        defer { fixture.transport.releaseRefresh(); refresh.cancel() }
+        await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        let retained = try XCTUnwrap(fixture.storage.retrieve(key: fixture.storageKey))
+        fixture.storage.failRemoval(key: fixture.storageKey)
+        guard fixture.transport.rejectRefreshAsRevoked() else {
+            return XCTFail("The single fixture SDK refresh must reach the versioned denial barrier")
+        }
+        let rejection = await refresh.value
+        guard case .sessionMissing? = rejection as? SupabaseTransportClientError else {
+            return XCTFail("The SDK's canonical denial still maps to sessionMissing")
+        }
+        await fulfillment(of: [storageUnavailable], timeout: 3)
+        XCTAssertFalse(service.acceptsAuthGeneration(generation))
+        XCTAssertNil(service.currentSession)
+        XCTAssertNil(viewModel.localMutationOwnerUserID)
+        XCTAssertEqual(viewModel.state, .failed(error))
+        XCTAssertEqual(fixture.transport.refreshRequestCount, 1)
+        XCTAssertEqual(try fixture.storage.retrieve(key: fixture.storageKey), retained)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directories.primary.path).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).isEmpty)
     }
 
     func testBoundedRpcRefresh500KeepsStructuredTransientFailureBeforeRpc() async throws {
@@ -1341,6 +1435,89 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             "SDK HTTP retries must retain the local sign-out scope")
     }
 
+    func testLogoutIntentDeniesColdRestoreBeforeSDKReadsOrDeletes() async throws {
+        for primaryWritable in [true, false] {
+            let directories = try AuthInvalidationTestDirectories(primaryWritable: primaryWritable)
+            addTeardownBlock { directories.remove() }
+            let fixture = try AuthLifecycleFixture()
+            let makeProvider = {
+                SupabaseClientProvider(config: fixture.config, authStorage: fixture.storage, session: fixture.session,
+                    autoRefreshToken: false, authRegistry: directories.makeRegistry())
+            }
+            let provider = makeProvider()
+            XCTAssertEqual(makeProvider().client.auth.currentSession?.user.id, fixture.original.user.id,
+                "Offline restoration works before a logout intent exists")
+            let original = try XCTUnwrap(fixture.storage.retrieve(key: fixture.storageKey))
+            let retiring = try provider.beginSignOut()
+            XCTAssertEqual(fixture.transport.requestCount, 0)
+            XCTAssertFalse(provider.acceptsAuthGeneration(retiring.generation))
+            XCTAssertEqual(try fixture.storage.retrieve(key: fixture.storageKey), original)
+            XCTAssertNil(makeProvider().client.auth.currentSession,
+                "The state visible to a new process denies restore even before SDK deletion or network")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).count,
+                primaryWritable ? 0 : 1)
+
+            let other = try AuthLifecycleFixture()
+            let otherProvider = SupabaseClientProvider(config: other.config, authStorage: other.storage, session: other.session,
+                autoRefreshToken: false, authRegistry: directories.makeRegistry())
+            XCTAssertEqual(otherProvider.client.auth.currentSession?.user.id, other.original.user.id)
+
+            try await retiring.client.auth.signOut(scope: SupabaseAuthService.mobileSignOutScope)
+            _ = try await provider.finishSignOut(retiring)
+            XCTAssertEqual(fixture.transport.logoutScopes, ["local"])
+            XCTAssertNil(try fixture.storage.retrieve(key: fixture.storageKey))
+            XCTAssertNil(makeProvider().client.auth.currentSession)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directories.primary.path).isEmpty)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directories.fallback.path).isEmpty)
+        }
+    }
+
+    func testLogoutWithoutEitherMarkerVerifiesLocalPurgeBeforeSDKNetwork() async throws {
+        for deletionDenied in [false, true] {
+            let directories = try AuthInvalidationTestDirectories(primaryWritable: false, fallbackWritable: false)
+            addTeardownBlock { directories.remove() }
+            let fixture = try AuthLifecycleFixture(invalidationDirectory: directories.primary,
+                fallbackInvalidationDirectory: directories.fallback)
+            let provider = fixture.provider
+            let service = SupabaseAuthService(provider: provider)
+            let storage = fixture.storage
+            let key = fixture.storageKey
+            let stored = try XCTUnwrap(storage.retrieve(key: key))
+            let retiringSDK = provider.client
+            if deletionDenied { storage.failRemoval(key: key) }
+            let bearer = "Bearer \(fixture.original.accessToken)"
+            fixture.transport.observeLogout { request in
+                do {
+                    let value = try storage.retrieve(key: key)
+                    XCTAssertNil(value, "A local SDK logout must see the credential already purged from storage")
+                } catch {
+                    XCTFail("Could not verify local credential absence before SDK dispatch")
+                }
+                XCTAssertTrue(request.value(forHTTPHeaderField: "Authorization") == bearer,
+                    "The SDK keeps the captured local-device authority")
+            }
+            defer { fixture.transport.observeLogout(nil) }
+
+            if deletionDenied {
+                do { try await service.signOut(); XCTFail("Failed persistence cannot start SDK logout or report success") }
+                catch is SupabaseAuthOperationFailure { }
+                XCTAssertEqual(fixture.transport.requestCount, 0)
+                XCTAssertEqual(try storage.retrieve(key: key), stored)
+                XCTAssertNotNil(service.reauthenticationFailure(generation: service.authGeneration))
+            } else {
+                _ = try await service.signOut()
+                XCTAssertEqual(fixture.transport.logoutScopes, ["local"])
+                XCTAssertNil(try storage.retrieve(key: key))
+                let reopened = SupabaseClientProvider(config: fixture.config, authStorage: storage, session: fixture.session,
+                    autoRefreshToken: false, authRegistry: directories.makeRegistry())
+                XCTAssertNil(reopened.client.auth.currentSession)
+            }
+            XCTAssertNil(retiringSDK.auth.currentSession)
+            XCTAssertNil(service.currentSession)
+            XCTAssertNil(service.localIdentityReadWitness)
+        }
+    }
+
     func testCancelledLogoutStillRetiresRefreshAndClearsPersistentSession() async throws {
         let fixture = try AuthLifecycleFixture(holdLogout: true)
         let oldClient = fixture.provider.client
@@ -1469,6 +1646,38 @@ nonisolated private final class AuthDefaultStoragePublicationObservation: @unche
 
 #endif
 
+nonisolated private struct AuthInvalidationTestDirectories: Sendable {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var primary: URL { root.appendingPathComponent("primary", isDirectory: true) }
+    var fallback: URL { root.appendingPathComponent("fallback", isDirectory: true) }
+
+    init(primaryWritable: Bool, fallbackWritable: Bool = true) throws {
+        let files = FileManager.default
+        try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            try files.createDirectory(at: primary, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: primaryWritable ? 0o700 : 0o500])
+            try files.createDirectory(at: fallback, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: fallbackWritable ? 0o700 : 0o500])
+        } catch {
+            remove()
+            throw error
+        }
+    }
+
+    @MainActor func makeRegistry() -> SupabaseAuthClientRegistry {
+        SupabaseAuthClientRegistry(invalidationDirectory: primary, fallbackInvalidationDirectory: fallback)
+    }
+
+    func remove() {
+        let files = FileManager.default
+        for directory in [primary, fallback] {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        }
+        try? files.removeItem(at: root)
+    }
+}
+
 @MainActor
 private final class AuthLifecycleFixture {
     let config: SupabaseConfig
@@ -1485,8 +1694,10 @@ private final class AuthLifecycleFixture {
     init(sameUserForNewLogin: Bool = false, holdFirstLogin: Bool = false,
          logoutStatus: Int = 204, holdLogout: Bool = false, refreshStatus: Int = 200,
          expiredOriginal: Bool = false, heldLoginStatus: Int = 200, originalUserID: UUID? = nil,
-         refreshFailureCode: URLError.Code? = nil, invalidationDirectory: URL? = nil) throws {
-        registry = SupabaseAuthClientRegistry(invalidationDirectory: invalidationDirectory)
+         refreshFailureCode: URLError.Code? = nil, invalidationDirectory: URL? = nil,
+         fallbackInvalidationDirectory: URL? = nil) throws {
+        registry = SupabaseAuthClientRegistry(invalidationDirectory: invalidationDirectory,
+            fallbackInvalidationDirectory: fallbackInvalidationDirectory)
         let host = "auth-\(UUID().uuidString.lowercased()).example.invalid"
         config = SupabaseConfig(projectURL: URL(string: "https://\(host)")!, publishableKey: "synthetic-publishable", productImageAPIBaseURL: nil)
         original = Self.session(userID: originalUserID?.uuidString ?? "11111111-2222-4333-8444-555555555555", suffix: "original", expired: expiredOriginal)
@@ -1598,6 +1809,7 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
     private var pendingLogin: AuthLifecycleURLProtocol?
     private var loginCount = 0
     private var observedLogoutScopes: [String] = []
+    private var logoutObserver: (@Sendable (URLRequest) -> Void)?
     private var heldDeviceStatus: AuthLifecycleURLProtocol?
     private var heldDeviceStatusActive = true
     private var nextDeviceStatusHold: (active: Bool, entered: XCTestExpectation)?
@@ -1658,7 +1870,11 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
                 headers: ["Content-Type": "application/json", "X-Supabase-Api-Version": "2024-01-01"])
         } else if url.lastPathComponent == "logout" {
             let scope = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "scope" }?.value ?? "missing"
-            lock.withLock { observedLogoutScopes.append(scope) }
+            let observer = lock.withLock {
+                observedLogoutScopes.append(scope)
+                return logoutObserver
+            }
+            observer?(request.request)
             logoutStarted.fulfill()
             if !holdLogout { request.respond(status: logoutStatus, data: responseData(status: logoutStatus, success: Data())) }
         } else if url.lastPathComponent == "shop_device_status_for_shop" {
@@ -1679,6 +1895,9 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
         } else {
             request.client?.urlProtocol(request, didFailWithError: URLError(.unsupportedURL))
         }
+    }
+    func observeLogout(_ observer: (@Sendable (URLRequest) -> Void)?) {
+        lock.withLock { logoutObserver = observer }
     }
     func releaseRefresh(index: Int = 0) {
         let request = lock.withLock { pendingRefresh.removeValue(forKey: index) }

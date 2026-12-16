@@ -929,6 +929,7 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCancelledLogoutStillRetiresRefreshAndClearsPersistentSession",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationFromRetiredClientCannotRemoveNewSameAccountLogin",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationBlocksColdRestoreWithFailedKeychainOrLegacyDeletion",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationReportsStorageUnavailableWhenNeitherDenialCanBeWritten",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalSessionRemovalRejectsHeldRefreshAndPreservesFreshSameAccountLogin",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcurrentExpiredSessionConsumersOfOneProjectShareARefresh",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcreteAuthStoragePublishesLoginRefreshAndLogoutOnMainBeforeFence",
@@ -946,7 +947,10 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testHealthyCacheReadDoesNotSupersedeAnAdmittedHeldDeviceStatusRPC",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testInteractiveGenerationDoesNotBootstrapRetiredExpiredSession",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testLogoutHTTPFailureStillRetiresRefreshAndClearsPersistedSession",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testLogoutIntentDeniesColdRestoreBeforeSDKReadsOrDeletes",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testLogoutStorageRemovalFailureCannotClaimSuccessOrPublishOldSession",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testLogoutWithoutEitherMarkerVerifiesLocalPurgeBeforeSDKNetwork",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testMirrorAbsenceCannotQualifyUnrecordedLogoutWithInaccessibleKeychain",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testNativeKeychainAbsenceAllowsReadAndRepeatRemovalWithoutFallback",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testNativeKeychainFailureStatusRemainsDistinguishableFromAbsence",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testNewExplicitLoginRetiresEarlierRefreshEvenWithoutLogout",
@@ -2395,7 +2399,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2113 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds ten native session lifecycle regressions to the unit shard.",
+  "source": "Runtime discovery must match all 2117 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",

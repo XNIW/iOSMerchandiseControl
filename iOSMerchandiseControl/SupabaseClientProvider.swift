@@ -158,8 +158,20 @@ final class SupabaseClientProvider: @unchecked Sendable {
     }
 
     func beginSignOut() throws -> SupabaseAuthClientSnapshot {
-        try authGroup.fence.beginSignOut(authGroup.snapshot.generation)
-        return authGroup.snapshot
+        let retiring = authGroup.snapshot
+        if try authGroup.fence.beginSignOut(retiring.generation) { return retiring }
+
+        // The retiring SDK may still read its credential synchronously. Finish
+        // the verified local purge before allowing it to start any HTTP work.
+        let session = retiring.client.auth.currentSession
+        do {
+            try authGroup.fence.purgeForUnrecordedSignOut(retiring.generation)
+            guard let session else { return retiring }
+            return try authGroup.makePurgedSignOutClient(session: session, generation: retiring.generation)
+        } catch {
+            authGroup.fence.rejectUnrecordedSignOut(retiring.generation)
+            throw error
+        }
     }
 
     func finishSignOut(_ snapshot: SupabaseAuthClientSnapshot) async throws -> UUID {
@@ -184,9 +196,11 @@ final class SupabaseAuthClientRegistry {
     static let shared = SupabaseAuthClientRegistry()
     private var groups: [String: SupabaseAuthClientGroup] = [:]
     private let invalidationDirectory: URL?
+    private let fallbackInvalidationDirectory: URL?
 
-    init(invalidationDirectory: URL? = nil) {
+    init(invalidationDirectory: URL? = nil, fallbackInvalidationDirectory: URL? = nil) {
         self.invalidationDirectory = invalidationDirectory
+        self.fallbackInvalidationDirectory = fallbackInvalidationDirectory
     }
 
     fileprivate func group(
@@ -199,10 +213,16 @@ final class SupabaseAuthClientRegistry {
 #if DEBUG && targetEnvironment(simulator)
         (storage as? SupabaseAuthLocalStorage)?.discardHistoricalMirror(sessionKey: key)
 #endif
-        let directory = invalidationDirectory ?? (storage is SupabaseAuthLocalStorage
+        let usesAppDirectories = invalidationDirectory == nil && storage is SupabaseAuthLocalStorage
+        let directory = invalidationDirectory ?? (usesAppDirectories
             ? URL.applicationSupportDirectory.appendingPathComponent("AuthSessionInvalidation", isDirectory: true)
             : nil)
-        let invalidation = directory.map { SupabaseAuthInvalidation(directory: $0, key: key) }
+        let fallbackDirectory = fallbackInvalidationDirectory ?? (usesAppDirectories
+            ? URL.libraryDirectory.appendingPathComponent("AuthSessionRevocation", isDirectory: true)
+            : nil)
+        let invalidation = directory.map {
+            SupabaseAuthInvalidation(directory: $0, fallbackDirectory: fallbackDirectory, key: key)
+        }
         let group = SupabaseAuthClientGroup(config: config, redirectURL: redirectURL,
             storage: storage, storageKey: key, invalidation: invalidation,
             session: session, autoRefreshToken: autoRefreshToken)
@@ -232,7 +252,8 @@ private final class SupabaseAuthClientGroup {
         get { snapshotStorage.read() }
         set { snapshotStorage.replace(newValue) }
     }
-    private let makeClient: (UUID) -> SupabaseClient
+    private let storageKey: String
+    private let makeClient: (UUID, (any AuthLocalStorage)?) -> SupabaseClient
     private var observers: [UUID: AsyncStream<SupabaseAuthClientSnapshot>.Continuation] = [:]
 
     init(config: SupabaseConfig, redirectURL: URL, storage: any AuthLocalStorage,
@@ -240,18 +261,24 @@ private final class SupabaseAuthClientGroup {
         let fence = SupabaseAuthStorageFence(storage: storage, sessionKey: storageKey, invalidation: invalidation)
         self.httpSession = session
         self.fence = fence
-        let makeClient: (UUID) -> SupabaseClient = { generation in
+        self.storageKey = storageKey
+        let makeClient: (UUID, (any AuthLocalStorage)?) -> SupabaseClient = { generation, transientStorage in
             SupabaseClient(supabaseURL: config.projectURL, supabaseKey: config.publishableKey,
                 options: .init(auth: .init(
-                    storage: SupabaseGenerationStorage(fence: fence, generation: generation),
+                    storage: transientStorage ?? SupabaseGenerationStorage(fence: fence, generation: generation),
                     redirectToURL: redirectURL, storageKey: storageKey,
-                    autoRefreshToken: autoRefreshToken, emitLocalSessionAsInitialSession: true
+                    autoRefreshToken: transientStorage == nil && autoRefreshToken, emitLocalSessionAsInitialSession: true
                 ), global: .init(session: session)))
         }
         self.makeClient = makeClient
         self.snapshotStorage = SupabaseAuthActiveSnapshot(
-            .init(generation: fence.generation, client: makeClient(fence.generation))
+            .init(generation: fence.generation, client: makeClient(fence.generation, nil))
         )
+    }
+
+    func makePurgedSignOutClient(session: Session, generation: UUID) throws -> SupabaseAuthClientSnapshot {
+        let storage = try SupabaseSignOutStorage(session: session, key: storageKey)
+        return .init(generation: generation, client: makeClient(generation, storage))
     }
 
     func changes() -> AsyncStream<SupabaseAuthClientSnapshot> {
@@ -272,12 +299,42 @@ private final class SupabaseAuthClientGroup {
     func rotateIfNeeded() async -> SupabaseAuthClientSnapshot {
         guard snapshot.generation != fence.generation else { return snapshot }
         let retired = snapshot.client
-        snapshot = .init(generation: fence.generation, client: makeClient(fence.generation))
+        snapshot = .init(generation: fence.generation, client: makeClient(fence.generation, nil))
         let replacement = snapshot
         for observer in observers.values { observer.yield(replacement) }
         await retired.auth.stopAutoRefresh()
         // A newer interactive generation can start during this await.
         return replacement
+    }
+}
+
+// Used only for SDK local-device logout after persisted credentials are gone.
+// This client never becomes the active snapshot and cannot restore a session.
+nonisolated private final class SupabaseSignOutStorage: AuthLocalStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private let key: String
+    private var data: Data?
+
+    init(session: Session, key: String) throws {
+        var retiring = session
+        retiring.providerToken = nil
+        retiring.providerRefreshToken = nil
+        retiring.refreshToken = ""
+        self.key = key
+        data = try JSONEncoder().encode(retiring)
+    }
+
+    func retrieve(key: String) throws -> Data? {
+        lock.withLock { key == self.key ? data : nil }
+    }
+
+    func store(key: String, value: Data) throws {
+        // SDK migration may re-encode reads. The one-shot copy stays immutable.
+    }
+
+    func remove(key: String) throws {
+        guard key == self.key else { return }
+        lock.withLock { data = nil }
     }
 }
 
@@ -293,15 +350,21 @@ nonisolated private enum SupabaseAuthStorageFenceError: Error {
 // Stores only the absence of authority. No session identifier or credentials are written here.
 nonisolated private struct SupabaseAuthInvalidation {
     private let file: URL
+    private let fallback: URL?
 
-    init(directory: URL, key: String) {
+    init(directory: URL, fallbackDirectory: URL?, key: String) {
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
         file = directory.appendingPathComponent(digest)
+        fallback = fallbackDirectory?.appendingPathComponent(digest, isDirectory: true)
     }
 
     var blocksRestoration: Bool {
+        isPresentOrUnreadable(file) || (fallback.map(isPresentOrUnreadable) ?? false)
+    }
+
+    private func isPresentOrUnreadable(_ marker: URL) -> Bool {
         do {
-            _ = try FileManager.default.attributesOfItem(atPath: file.path)
+            _ = try FileManager.default.attributesOfItem(atPath: marker.path)
             return true
         } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             return false
@@ -311,22 +374,36 @@ nonisolated private struct SupabaseAuthInvalidation {
     }
 
     func record() throws {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data().write(to: file, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file, options: .atomic)
+        } catch {
+            guard let fallback else { throw error }
+            // A directory entry in Library does not require the primary directory
+            // or an atomic file write. Both paths still share the app volume.
+            try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+        }
     }
 
     func clear() throws {
-        do {
-            try FileManager.default.removeItem(at: file)
-        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-            // Repeated cleanup of an already absent marker is safe.
+        var failure: (any Error)?
+        for marker in [file, fallback].compactMap({ $0 }) where isPresentOrUnreadable(marker) {
+            do {
+                try FileManager.default.removeItem(at: marker)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                continue
+            } catch {
+                failure = error
+            }
         }
+        if let failure { throw failure }
     }
 }
 
 // Store/remove and generation changes use the same lock. A retired SDK refresh
 // can finish and emit an event, but it cannot overwrite or delete a newer login.
 nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
+    private static let localRemovalFailure = SupabaseAuthServiceError.unknown(message: "Local session removal failed")
     private let lock = NSLock()
     private let storage: any AuthLocalStorage
     private let sessionKey: String
@@ -371,7 +448,7 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
                     do {
                         try removePersistedSession()
                     } catch {
-                        reauthenticationError = .unknown(message: "Local session removal failed")
+                        reauthenticationError = Self.localRemovalFailure
                     }
                 }
                 return true
@@ -398,12 +475,39 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
                 && (allowRemovedSession || !sessionRemovalRequested)
         }
     }
-    func beginSignOut(_ generation: UUID) throws {
+    func beginSignOut(_ generation: UUID) throws -> Bool {
         try lock.withLock {
             guard generation == currentGeneration, !signingOut else { throw CancellationError() }
             invalidateLocalIdentityRead()
             reauthenticationError = nil
             signingOut = true
+            // Persist the user's intent before handing control to the SDK. It
+            // still needs to read the old credential to revoke this device.
+            do {
+                try invalidation?.record()
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+    func purgeForUnrecordedSignOut(_ generation: UUID) throws {
+        try withStorageMutation {
+            try lock.withLock {
+                guard generation == currentGeneration, signingOut else { throw CancellationError() }
+                // Prevent all retiring SDK reads even before the verified purge.
+                sessionRemovalRequested = true
+                try removePersistedSession()
+            }
+        }
+    }
+    func rejectUnrecordedSignOut(_ generation: UUID) {
+        lock.withLock {
+            guard generation == currentGeneration, signingOut else { return }
+            invalidateLocalIdentityRead()
+            signingOut = false
+            blocked = true
+            reauthenticationError = Self.localRemovalFailure
         }
     }
     func finishSignOut(_ generation: UUID) throws {
@@ -412,6 +516,7 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
                 guard generation == currentGeneration else { return }
                 invalidateLocalIdentityRead()
                 reauthenticationError = nil
+                try? invalidation?.record()
                 do {
                     try removePersistedSession()
                     try? invalidation?.clear()
@@ -437,6 +542,7 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
                 // A new SDK client bootstraps persisted sessions even with its
                 // auto-refresh ticker disabled. Verify the retired session is gone
                 // before creating the generation that will own the explicit login.
+                try? invalidation?.record()
                 do {
                     try removePersistedSession()
                     try invalidation?.clear()
@@ -460,16 +566,15 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
         return try operation()
     }
     private func removePersistedSession() throws {
-        // Set the durable denial before touching credentials. If recording is
-        // unavailable, still attempt and verify deletion of every key.
-        try? invalidation?.record()
         // The SDK retries its legacy migration on every read. A retained legacy
         // session or PKCE verifier must not revive the retired login after restart.
         var allKeysAbsent = true
         for key in [sessionKey, "supabase.session", "\(sessionKey)-code-verifier"] {
             do {
                 try storage.remove(key: key)
-                if try storage.retrieve(key: key) != nil { allKeysAbsent = false }
+                let absent = try (storage as? SupabaseAuthLocalStorage)?.isAbsentAfterRemoval(key: key)
+                    ?? (storage.retrieve(key: key) == nil)
+                if !absent { allKeysAbsent = false }
             } catch {
                 allKeysAbsent = false
             }
@@ -519,8 +624,17 @@ nonisolated private final class SupabaseAuthStorageFence: @unchecked Sendable {
                 if key == sessionKey {
                     invalidateLocalIdentityRead()
                     sessionRemovalRequested = true
-                    try removePersistedSession()
-                    try? invalidation?.clear()
+                    // SDK cleanup errors are swallowed before signedOut. If no
+                    // denial was recorded and deletion fails, surface that local
+                    // failure while continuing to prevent in-process authority.
+                    let denialRecorded = (try? invalidation?.record()) != nil
+                    do {
+                        try removePersistedSession()
+                        try? invalidation?.clear()
+                    } catch {
+                        if !denialRecorded { reauthenticationError = Self.localRemovalFailure }
+                        throw error
+                    }
                 } else {
                     try storage.remove(key: key)
                 }
@@ -543,9 +657,11 @@ struct SupabaseAuthLocalStorage: AuthLocalStorage {
 
 #if DEBUG && targetEnvironment(simulator)
     private let usesSimulatorFallback: Bool
+    private let keychainFailureForTesting: OSStatus?
 
-    init(usesSimulatorFallback: Bool? = nil) {
+    init(usesSimulatorFallback: Bool? = nil, keychainFailureForTesting: OSStatus? = nil) {
         self.usesSimulatorFallback = usesSimulatorFallback ?? Self.simulatorFallbackRequested()
+        self.keychainFailureForTesting = keychainFailureForTesting
     }
 
     // Historical Debug builds persisted a second copy even with a working Keychain.
@@ -609,6 +725,18 @@ struct SupabaseAuthLocalStorage: AuthLocalStorage {
         try removeKeychainItem(key: key)
     }
 
+    nonisolated func isAbsentAfterRemoval(key: String) throws -> Bool {
+#if DEBUG && targetEnvironment(simulator)
+        if usesSimulatorFallback, !isPKCECodeVerifierKey(key) {
+            // Legacy fixture reads may use the mirror when SecItem is unavailable.
+            // A revocation marker can only be cleared after separately verifying both stores.
+            return try retrieveKeychainItem(key: key) == nil
+                && UserDefaults.standard.object(forKey: simulatorFallbackKey(key)) == nil
+        }
+#endif
+        return try retrieve(key: key) == nil
+    }
+
     private func keychainQuery(key: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -622,7 +750,8 @@ struct SupabaseAuthLocalStorage: AuthLocalStorage {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
-        guard try Self.keychainOperationFoundItem(SecItemCopyMatching(query as CFDictionary, &result)) else {
+        let status = keychainOperationStatus(SecItemCopyMatching(query as CFDictionary, &result))
+        guard try Self.keychainOperationFoundItem(status) else {
             return nil
         }
         guard let data = result as? Data else {
@@ -632,7 +761,15 @@ struct SupabaseAuthLocalStorage: AuthLocalStorage {
     }
 
     private func removeKeychainItem(key: String) throws {
-        _ = try Self.keychainOperationFoundItem(SecItemDelete(keychainQuery(key: key) as CFDictionary))
+        let status = keychainOperationStatus(SecItemDelete(keychainQuery(key: key) as CFDictionary))
+        _ = try Self.keychainOperationFoundItem(status)
+    }
+
+    private func keychainOperationStatus(_ operation: @autoclosure () -> OSStatus) -> OSStatus {
+#if DEBUG && targetEnvironment(simulator)
+        if let keychainFailureForTesting { return keychainFailureForTesting }
+#endif
+        return operation()
     }
 
     // Login and logout verify absence. Preserve all Keychain failures other

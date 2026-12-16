@@ -242,6 +242,11 @@ final class SupabaseAuthService: @unchecked Sendable {
                             let scopedEvent = SupabaseScopedAuthEvent(generation: snapshot.generation,
                                 event: Self.authEvent(from: change.event, session: change.session))
                             guard acceptsAuthEvent(scopedEvent) else { continue }
+                            if case .signedOut = scopedEvent.event,
+                               provider.requiresReauthentication(generation: snapshot.generation) {
+                                continuation.yield(.init(generation: snapshot.generation, event: .reauthenticationRequired))
+                                continue
+                            }
                             if let session = change.session,
                                snapshot.client.auth.currentSession?.accessToken != session.accessToken {
                                 continue
