@@ -353,7 +353,7 @@ jobs:
       - &build_native_debug
         name: Build Debug
         if: ${{ inputs.task146_reuse_native_run == '' && env.TASK146_NATIVE_ISOLATED_SHARD == '' }}
-        timeout-minutes: ${{ env.TASK146_NATIVE_ISOLATED_BUILDER == 'true' && 22 || 15 }}
+        timeout-minutes: ${{ (env.TASK146_NATIVE_ISOLATED_BUILDER == 'true' || matrix.shard == 'focused') && 22 || 15 }}
         env:
           TASK146_BUILD_SHARD: ${{ matrix.shard }}
         run: |
@@ -412,8 +412,8 @@ jobs:
                   'TASK146_NATIVE_PROFILE_SWIFT_FLAGS=-Xfrontend -assert-config -Xfrontend Debug -D TASK146_NATIVE_OPTIMIZED_ASSERTS']
           if wholemodule_comparison:
               assert optimized
-              argv+=['SWIFT_COMPILATION_MODE=wholemodule']
-              profile['compilationModeComparison']='WHOLE_MODULE_WITH_DEBUG_ASSERTIONS_AND_STANDARD_COVERAGE'
+              argv+=['TASK146_NATIVE_APP_COMPILATION_MODE=wholemodule']
+              profile['compilationModeComparison']='APP_WHOLE_MODULE_WITH_DEBUG_ASSERTIONS_AND_STANDARD_COVERAGE'
           argv+=['build-for-testing'];profile['buildArguments']=argv;save()
           print(json.dumps({key:profile[key]for key in['name','optimization','assertConfiguration','scope']}),flush=True)
           witnesses={}
@@ -442,9 +442,10 @@ jobs:
               profile['SDKProfileVerification']={'status':'PASS'if all(checks.values())else'FAIL','checks':checks}
               save();assert all(checks.values()),checks
           if wholemodule_comparison and code==0:
-              required_modules={'iOSMerchandiseControl','iOSMerchandiseControlUITests'}
               profile['wholeModuleCompilerWitnesses']=sorted(wholemodule_witnesses)
-              save();assert required_modules<=wholemodule_witnesses,wholemodule_witnesses
+              save()
+              assert 'iOSMerchandiseControl' in wholemodule_witnesses,wholemodule_witnesses
+              assert wholemodule_witnesses.isdisjoint({'iOSMerchandiseControlTests','iOSMerchandiseControlUITests'}),wholemodule_witnesses
           save()
           raise SystemExit(code)
           PYBUILD
