@@ -412,6 +412,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             captureControlledAutomaticReadback()
         }
         app.terminate()
+        task146RestoreAnimationIdleDriver()
+        app = nil
+        super.tearDown()
+    }
+
+    private func task146RestoreAnimationIdleDriver() {
         if let original = task146OriginalAnimationIdleWait {
             let before = (app.value(forKey: "idleAnimationWaitEnabled") as? NSNumber)?.boolValue
             app.setValue(NSNumber(value: original), forKey: "idleAnimationWaitEnabled")
@@ -424,11 +430,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             XCTAssertEqual(before, Optional(false), "TASK146 runner animation-idle setting changed during its owned witness")
             XCTAssertEqual(after, Optional(original), "TASK146 runner animation-idle setting was not restored")
         }
-        app = nil
-        super.tearDown()
     }
 
-    /// Runner-only, per-instance private SDK setting for the two long witnesses.
+    /// Runner-only, per-instance private SDK setting for the controlled witnesses.
     /// App animations stay enabled; native events and original main-loop waits
     /// remain in force. Unknown SDK selectors, ABI or KVC behavior fail admission.
     private func task146ConfigureAnimationIdleDriver() throws {
@@ -6370,19 +6374,35 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
                 let tab = app.tabBars.buttons[titles[index]]
                 try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
-                tab.tap()
+                let measuresOptionsTransition = route == "options" && language == "es"
+                    && maximumFont && theme == "dark" && state == "action"
                 // Keyboard dismissal may rebuild the bar. Read the selected state
                 // from the current exact-label row rather than the pre-tap element.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
-                    .element(boundBy: 0)
-                let selectedPublication = XCTNSPredicateExpectation(
-                    predicate: NSPredicate(format: "isSelected == true"), object: selected)
-                try t18Require(XCTWaiter.wait(for: [selectedPublication], timeout: 5) == .completed,
-                    route + "-tab-not-selected")
+                if measuresOptionsTransition {
+                    var timing: [String: Any] = [:]
+                    defer { cells[index]["nativeTabSelection"] = timing }
+                    let options = selected.matching(NSPredicate(format: "identifier == %@", "gearshape")).element
+                    try t18SelectActionOptions(tab, selected: options, timing: &timing)
+                } else {
+                    tab.tap()
+                    let selectedPublication = XCTNSPredicateExpectation(
+                        predicate: NSPredicate(format: "isSelected == true"), object: selected.element(boundBy: 0))
+                    try t18Require(XCTWaiter.wait(for: [selectedPublication], timeout: 5) == .completed,
+                        route + "-tab-not-selected")
+                }
                 try t18Require(app.alerts.count == 0, route + "-unexpected-modal")
                 if route == "options" {
-                    if state == "action" { try t18ExerciseReview(language) }
-                    else { try t18ReachAccount(language) }
+                    if state == "action" {
+                        let reviewStarted = ProcessInfo.processInfo.systemUptime
+                        defer {
+                            if measuresOptionsTransition {
+                                cells[index]["nativeReviewExercise"] = ["startedUptime": reviewStarted,
+                                    "endedUptime": ProcessInfo.processInfo.systemUptime]
+                            }
+                        }
+                        try t18ExerciseReview(language)
+                    } else { try t18ReachAccount(language) }
                 }
                 if state == "action" {
                     try t18Require(!app.staticTexts["Safe local baseline"].exists
@@ -6764,6 +6784,28 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(keep.exists && keep.isHittable, "unexpected-modal-in-action-producer")
         keep.tap()
     }
+    private func t18SelectActionOptions(_ tab: XCUIElement, selected: XCUIElement,
+                                        timing: inout [String: Any]) throws {
+        // The native tap was delivered before the stall. Suppress only the
+        // runner's animation-idle wait for this transition. Review uses the
+        // restored default, and selection still comes from current UIKit AX.
+        defer { task146RestoreAnimationIdleDriver() }
+        try task146ConfigureAnimationIdleDriver()
+        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
+        tab.tap()
+        let selectionStarted = ProcessInfo.processInfo.systemUptime
+        let selectionDeadline = selectionStarted + 5
+        timing["tapReturnedUptime"] = selectionStarted
+        timing["selectionDeadlineUptime"] = selectionDeadline
+        // XCResult records the first selected query and its duration separately.
+        let selection = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: selected)
+        let result = XCTWaiter.wait(for: [selection], timeout: max(0, selectionDeadline - ProcessInfo.processInfo.systemUptime))
+        let selectionReturned = ProcessInfo.processInfo.systemUptime
+        timing["selectionReturnedUptime"] = selectionReturned
+        timing["selectionResult"] = result.rawValue
+        try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
+    }
+
     private func t18ExerciseReview(_ language: String) throws {
         let labels = t18DecisionLabels(language)
         try t18DismissExpectedDecision(language)
@@ -6989,27 +7031,39 @@ extension LocalAvailabilityRootUITests {
                     XCTAssertEqual(app.state, .runningForeground)
                     let tabStart = ProcessInfo.processInfo.systemUptime
                     let tabDeadline = tabStart + 5
+                    let usesDatabaseCoordinate = cycles == 30 && tab == "Database"
+                    let tabBar = app.tabBars.element
                     let buttons = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", tab))
-                    let button = buttons.element(boundBy: 0)
+                    func currentTabButton() -> XCUIElement {
+                        usesDatabaseCoordinate
+                            ? buttons.matching(NSPredicate(format: "identifier == %@", "shippingbox")).element
+                            : buttons.element(boundBy: 0)
+                    }
+                    let button = currentTabButton()
                     var diagnostic: [String: Any] = ["cycle": number, "tab": tab,
                         "appPID": diagnosticAppPID as Any? ?? NSNull(),
-                        "startedUptime": tabStart, "deadlineUptime": tabDeadline]
-                    // Use the same live Button for presence and selection.
-                    // A second AX lookup here can cross a root recreation
-                    // before we have even dispatched the tap.
+                        "startedUptime": tabStart, "deadlineUptime": tabDeadline,
+                        "tapDriver": usesDatabaseCoordinate ? "native-tab-bar-coordinate" : "native-element-tap"]
+                    func snapshotForTap() -> (button: XCUIElementSnapshot?, offset: CGVector?) {
+                        guard usesDatabaseCoordinate else { return (try? button.snapshot(), nil) }
+                        let target = t19DatabaseTabTarget(in: tabBar)
+                        return (target?.button, target?.offset)
+                    }
+                    // Presence and the pre-tap selected flag come from one
+                    // live observation, before root recreation can change it.
                     diagnostic["preTapSnapshotStarted"] = ProcessInfo.processInfo.systemUptime
-                    var preTap = try? button.snapshot()
+                    var preTap = snapshotForTap()
                     diagnostic["preTapFirstSnapshotReturned"] = ProcessInfo.processInfo.systemUptime
-                    if preTap == nil && ProcessInfo.processInfo.systemUptime < tabDeadline {
+                    if preTap.button == nil && ProcessInfo.processInfo.systemUptime < tabDeadline {
                         diagnostic["existenceWaitStarted"] = ProcessInfo.processInfo.systemUptime
                         let appeared = button.waitForExistence(
                             timeout: max(0, tabDeadline - ProcessInfo.processInfo.systemUptime))
                         diagnostic["existenceWaitReturned"] = ProcessInfo.processInfo.systemUptime
                         if appeared && ProcessInfo.processInfo.systemUptime < tabDeadline {
-                            preTap = try? button.snapshot()
+                            preTap = snapshotForTap()
                         }
                     }
-                    let present = preTap?.elementType == .button && preTap?.label == tab
+                    let present = preTap.button?.elementType == .button && preTap.button?.label == tab
                     let presenceEvaluation = ProcessInfo.processInfo.systemUptime
                     let presentWithinDeadline = present && presenceEvaluation <= tabDeadline
                     diagnostic["present"] = present; diagnostic["presenceEvaluation"] = presenceEvaluation
@@ -7019,24 +7073,37 @@ extension LocalAvailabilityRootUITests {
                     }
                     XCTAssertTrue(presentWithinDeadline,
                         "T19 tab presence: present=\(present), evaluated=\(presenceEvaluation), deadline=\(tabDeadline)")
-                    let preTapSelected = try XCTUnwrap(preTap).isSelected
+                    let preTapSelected = try XCTUnwrap(preTap.button).isSelected
                     diagnostic["preTapSelected"] = preTapSelected
                     if !preTapSelected {
-                        diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
-                        button.tap()
+                        if usesDatabaseCoordinate {
+                            let offset = try XCTUnwrap(preTap.offset)
+                            diagnostic["nativeTabBarTapOffset"] = ["x": offset.dx, "y": offset.dy]
+                            let point = tabBar.coordinate(withNormalizedOffset: offset)
+                            let tapStarted = ProcessInfo.processInfo.systemUptime
+                            diagnostic["tapStarted"] = tapStarted
+                            if tapStarted > tabDeadline {
+                                tabDiagnostics.append(diagnostic); exportTabDiagnostics("native-coordinate-dispatch-deadline")
+                            }
+                            XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 Database tap must start within the original deadline")
+                            point.tap()
+                        } else {
+                            diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
+                            button.tap()
+                        }
                         diagnostic["tapReturned"] = ProcessInfo.processInfo.systemUptime
                     }
                     // Root recreation may replace the bar after tap returns.
                     // Keep the original fresh selected flag and same total5s.
                     diagnostic["postTapSelectedQueryStarted"] = ProcessInfo.processInfo.systemUptime
-                    var selected = buttons.element(boundBy: 0).isSelected
+                    var selected = currentTabButton().isSelected
                     diagnostic["postTapSelectedQueryReturned"] = ProcessInfo.processInfo.systemUptime
                     diagnostic["postTapSelected"] = selected
                     if !selected {
                         var polls: [[String: Any]] = [], droppedPolls = 0
                         let selection = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                             let began = ProcessInfo.processInfo.systemUptime
-                            let value = buttons.element(boundBy: 0).isSelected
+                            let value = currentTabButton().isSelected
                             let ended = ProcessInfo.processInfo.systemUptime
                             if polls.count < 16 { polls.append(["started": began, "returned": ended, "selected": value]) }
                             else { droppedPolls += 1 }
@@ -7123,6 +7190,32 @@ extension LocalAvailabilityRootUITests {
             captureControlledAutomaticReadback()
             throw error
         }
+    }
+
+    private func t19DatabaseTabTarget(in tabBar: XCUIElement) -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        guard let bar = try? tabBar.snapshot(), bar.elementType == .tabBar else { return nil }
+        let frame = bar.frame
+        guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
+              frame.width > 0, frame.height > 0 else { return nil }
+        var pending = bar.children
+        var buttons: [XCUIElementSnapshot] = []
+        while let node = pending.popLast() {
+            if node.elementType == .button { buttons.append(node) }
+            pending.append(contentsOf: node.children)
+        }
+        let matches = buttons.filter { $0.label == "Database" || $0.identifier == "shippingbox" }
+        guard matches.count == 1, let button = matches.first, button.label == "Database",
+              button.identifier == "shippingbox", button.isEnabled else { return nil }
+        let bounds = button.frame
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard bounds.width > 0, bounds.height > 0,
+              [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].allSatisfy({ $0.isFinite }),
+              frame.contains(bounds),
+              !buttons.contains(where: { $0.identifier != button.identifier && $0.frame.contains(center) }) else { return nil }
+        // Anchor to the current native bar. Synthesis needs its geometry, but
+        // no longer asks XCTest to resolve the button's activation point again.
+        return (button, CGVector(dx: (center.x - frame.minX) / frame.width,
+                                 dy: (center.y - frame.minY) / frame.height))
     }
 
     private func t19State(_ publishedReadback: String? = nil) throws -> [String: Any] {
