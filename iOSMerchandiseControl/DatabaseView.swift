@@ -4175,6 +4175,8 @@ struct DatabaseView: View {
         .toolbar {
             // import / export + nuovo prodotto
             ToolbarItem(placement: .navigationBarTrailing) {
+                let canUseToolbar = !importProgress.isRunning && !isFirstSnapshotPreparing
+                let canWrite = canUseToolbar && localWriteIsAllowed()
                 HStack {
                     Button {
                         // Mostra dialog per scegliere Excel vs CSV
@@ -4183,7 +4185,7 @@ struct DatabaseView: View {
                         Label(L("database.import.title"), systemImage: "tray.and.arrow.down")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing || !localWriteIsAllowed())
+                    .disabled(!canWrite)
                     .accessibilityLabel(L("database.import.title"))
                     .accessibilityIdentifier("task140.database.import")
 
@@ -4193,7 +4195,7 @@ struct DatabaseView: View {
                         Label(L("database.export.title"), systemImage: "square.and.arrow.up")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing || !localReadIsAllowed(.priceHistory))
+                    .disabled(!canUseToolbar || !localReadIsAllowed(.priceHistory))
                     .accessibilityLabel(L("database.export.title"))
 
                     Button {
@@ -4202,7 +4204,7 @@ struct DatabaseView: View {
                         Label(selectedDatabaseSection.addTitle, systemImage: "plus")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing || !localWriteIsAllowed())
+                    .disabled(!canWrite)
                     .accessibilityLabel(selectedDatabaseSection.addTitle)
                 }
             }
@@ -4570,9 +4572,9 @@ struct DatabaseView: View {
 
     private func routePersistedCatalogConflictReview() {
         guard isCurrentModelGeneration,
+              let request = localPresentation?.catalogConflictReviewRequest(presentationID: mountedPresentationID),
               Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: context.container, ownerUserID: currentPendingOwnerUserID),
-              let request = localPresentation?.catalogConflictReviewRequest(presentationID: mountedPresentationID)
+                modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
         else { return }
         if let editing = productToEdit {
             guard editing.remoteID == request.remoteID else {

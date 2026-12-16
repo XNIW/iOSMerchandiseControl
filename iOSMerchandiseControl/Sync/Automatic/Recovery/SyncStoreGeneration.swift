@@ -1752,7 +1752,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
 
     init(
         repository: SyncStoreGenerationRepository,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        startInitialQualification: Bool = true
     ) throws {
         #if DEBUG
         if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
@@ -1773,7 +1774,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         self.active = loaded
         self.loadFailureCode = nil
         Task126OwnerStoreGate.registerActiveGenerationContainer(loaded.container, manifest: loaded.manifest)
-        startLocalBodyQualification()
+        if startInitialQualification { startLocalBodyQualification() }
         #if DEBUG
         if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
             NSLog("TASK146_B2_COST39 phase.controller-init-return uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
@@ -1790,6 +1791,13 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         self.active = loaded
         self.loadFailureCode = nil
         Task126OwnerStoreGate.registerActiveGenerationContainer(loaded.container, manifest: loaded.manifest)
+    }
+
+    /// Once the opener has shared the container with its launch observer,
+    /// qualify with no owner only if that observer has not started an owned
+    /// qualification. An ownerless request would otherwise retire its worker.
+    func startInitialLocalBodyQualificationIfIdle() {
+        guard localBodyQualificationTask == nil else { return }
         startLocalBodyQualification()
     }
 

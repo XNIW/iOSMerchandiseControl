@@ -575,7 +575,8 @@ struct ContentView: View {
     }
 
     private var isCorruptJournalReplacementEnabled: Bool {
-        corruptJournalReplacementPreflight != nil
+        isCorruptJournalReviewPresented
+            && corruptJournalReplacementPreflight != nil
             && corruptJournalReplacementTask == nil
             && !foregroundActivityCenter.isBusy
             && productImageStore.canBeginAccountStoreReplacement
@@ -665,13 +666,15 @@ struct ContentView: View {
     @ViewBuilder
     private func tabContent(syncOrchestrator: SyncOrchestrator?, hidesBusinessData: Bool) -> some View {
         let presentationID = syncStoreGenerationController.presentationID
-        let catalogAvailable = !hidesBusinessData || canReadLocalDomain(.catalog)
-        let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
+        let showsInventory = selectedTab == 0 || openedTabs.contains(0)
+        let showsDatabase = selectedTab == 1 || openedTabs.contains(1)
+        let showsHistory = selectedTab == 2 || openedTabs.contains(2)
+        let catalogAvailable = !hidesBusinessData || ((showsInventory || showsDatabase) && canReadLocalDomain(.catalog))
         // A newly opened domain uses its lightweight privacy screen until
         // the first read proof. Keep its stack stable after it has appeared.
         TabView(selection: selectedTabBinding) {
             Group {
-                if selectedTab == 0 || openedTabs.contains(0) {
+                if showsInventory {
                     NavigationStack {
                         InventoryHomeView(isBusinessContentAvailable: catalogAvailable,
                             businessContentIsCurrent: { canReadLocalDomain(.catalog) },
@@ -688,7 +691,7 @@ struct ContentView: View {
             .tag(0)
 
             Group {
-                if selectedTab == 1 || openedTabs.contains(1) {
+                if showsDatabase {
                     if catalogAvailable || admittedBusinessNavigation.contains(1) {
                         NavigationStack {
                             Group {
@@ -720,7 +723,8 @@ struct ContentView: View {
             .tag(1)
 
             Group {
-                if selectedTab == 2 || openedTabs.contains(2) {
+                if showsHistory {
+                    let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
                     if sessionsAvailable || admittedBusinessNavigation.contains(2) {
                         NavigationStack {
                             Group {

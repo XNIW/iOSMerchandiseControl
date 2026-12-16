@@ -132,6 +132,7 @@ final class SyncStoreBootstrap: ObservableObject {
             let adopted = try SyncStoreGenerationController(adopting: result.get())
             // Value presentation and boundary observer are installed before the business branch is visible.
             openedObserver?(adopted)
+            adopted.startInitialLocalBodyQualificationIfIdle()
             controller = adopted; phase = .opened
             finishWaiters(.success(adopted))
         } catch {

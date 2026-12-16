@@ -1005,7 +1005,12 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             try Task145StoreLoadFailureObservation.malformedManifest.write(to: repository.manifestURL, options: .withoutOverwriting)
             controller = try SyncStoreGenerationController.openingControlledRepositoryForTesting(repository, runID: runID)
         } else {
-            do { controller = try SyncStoreGenerationController(repository: repository) }
+            do {
+                // Cached reopen is qualified by App's launch observer after
+                // the fixture builds its SDK session, just like normal adoption.
+                controller = try SyncStoreGenerationController(repository: repository,
+                    startInitialQualification: independentDomainPhase != .cache || existingManifest == nil)
+            }
             catch {
                 if r4Enabled, let manifest = existingManifest {
                     // Failure-only synthetic R4 metadata; no model query, retry,
