@@ -25,6 +25,11 @@ on:
         type: boolean
         required: false
         default: false
+      use_intel_runner:
+        description: "Use the standard macOS 26 Intel runner for ordinary qualification"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -35,7 +40,7 @@ concurrency:
 
 jobs:
   product-images:
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_intel_runner && !inputs.task144_a_campaign && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 75
     steps:
       - &checkout
@@ -501,7 +506,7 @@ jobs:
           PY
 
   product-images-release:
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_intel_runner && !inputs.task144_a_campaign && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 75
     steps:
       - *checkout
