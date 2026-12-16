@@ -7062,26 +7062,26 @@ extension LocalAvailabilityRootUITests {
                 let pid = try XCTUnwrap(row["pid"] as? Int)
                 let frame = try XCTUnwrap(row["frame"] as? Int)
                 XCTAssertGreaterThan(frame, 0)
+                let coordinateDrivenTabs = ["Database": "shippingbox", "Options": "gearshape"]
                 for tab in ["Database", "History", "Inventory", "Options"] {
                     XCTAssertEqual(app.state, .runningForeground)
                     let tabStart = ProcessInfo.processInfo.systemUptime
                     let tabDeadline = tabStart + 5
-                    let usesDatabaseCoordinate = cycles == 30 && tab == "Database"
+                    let coordinateIdentifier = cycles == 30 ? coordinateDrivenTabs[tab] : nil
                     let tabBar = app.tabBars.element
                     let buttons = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", tab))
                     func currentTabButton() -> XCUIElement {
-                        usesDatabaseCoordinate
-                            ? buttons.matching(NSPredicate(format: "identifier == %@", "shippingbox")).element
-                            : buttons.element(boundBy: 0)
+                        guard let coordinateIdentifier else { return buttons.element(boundBy: 0) }
+                        return buttons.matching(NSPredicate(format: "identifier == %@", coordinateIdentifier)).element
                     }
                     let button = currentTabButton()
                     var diagnostic: [String: Any] = ["cycle": number, "tab": tab,
                         "appPID": diagnosticAppPID as Any? ?? NSNull(),
                         "startedUptime": tabStart, "deadlineUptime": tabDeadline,
-                        "tapDriver": usesDatabaseCoordinate ? "native-tab-bar-coordinate" : "native-element-tap"]
+                        "tapDriver": coordinateIdentifier == nil ? "native-element-tap" : "native-tab-bar-coordinate"]
                     func snapshotForTap() -> (button: XCUIElementSnapshot?, offset: CGVector?) {
-                        guard usesDatabaseCoordinate else { return (try? button.snapshot(), nil) }
-                        let target = t19DatabaseTabTarget(in: tabBar)
+                        guard let coordinateIdentifier else { return (try? button.snapshot(), nil) }
+                        let target = t19NativeTabTarget(label: tab, identifier: coordinateIdentifier, in: tabBar)
                         return (target?.button, target?.offset)
                     }
                     // Presence and the pre-tap selected flag come from one
@@ -7111,7 +7111,7 @@ extension LocalAvailabilityRootUITests {
                     let preTapSelected = try XCTUnwrap(preTap.button).isSelected
                     diagnostic["preTapSelected"] = preTapSelected
                     if !preTapSelected {
-                        if usesDatabaseCoordinate {
+                        if coordinateIdentifier != nil {
                             let offset = try XCTUnwrap(preTap.offset)
                             diagnostic["nativeTabBarTapOffset"] = ["x": offset.dx, "y": offset.dy]
                             let point = tabBar.coordinate(withNormalizedOffset: offset)
@@ -7120,7 +7120,7 @@ extension LocalAvailabilityRootUITests {
                             if tapStarted > tabDeadline {
                                 tabDiagnostics.append(diagnostic); exportTabDiagnostics("native-coordinate-dispatch-deadline")
                             }
-                            XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 Database tap must start within the original deadline")
+                            XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 \(tab) tap must start within the original deadline")
                             point.tap()
                         } else {
                             diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
@@ -7227,7 +7227,8 @@ extension LocalAvailabilityRootUITests {
         }
     }
 
-    private func t19DatabaseTabTarget(in tabBar: XCUIElement) -> (button: XCUIElementSnapshot, offset: CGVector)? {
+    private func t19NativeTabTarget(label: String, identifier: String, in tabBar: XCUIElement)
+        -> (button: XCUIElementSnapshot, offset: CGVector)? {
         guard let bar = try? tabBar.snapshot(), bar.elementType == .tabBar else { return nil }
         let frame = bar.frame
         guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
@@ -7238,9 +7239,9 @@ extension LocalAvailabilityRootUITests {
             if node.elementType == .button { buttons.append(node) }
             pending.append(contentsOf: node.children)
         }
-        let matches = buttons.filter { $0.label == "Database" || $0.identifier == "shippingbox" }
-        guard matches.count == 1, let button = matches.first, button.label == "Database",
-              button.identifier == "shippingbox", button.isEnabled else { return nil }
+        let matches = buttons.filter { $0.label == label || $0.identifier == identifier }
+        guard matches.count == 1, let button = matches.first, button.label == label,
+              button.identifier == identifier, button.isEnabled else { return nil }
         let bounds = button.frame
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         guard bounds.width > 0, bounds.height > 0,
