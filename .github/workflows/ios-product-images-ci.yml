@@ -143,7 +143,7 @@ jobs:
           -configuration Debug
           -destination "platform=iOS Simulator,id=$DEVICE_ID"
           -resultBundlePath "$RUNNER_TEMP/ios-merchandise-control-tests.xcresult"
-          CODE_SIGNING_ALLOWED=NO test
+          CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
 
       - name: XCTest A fixed campaign
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true }}
