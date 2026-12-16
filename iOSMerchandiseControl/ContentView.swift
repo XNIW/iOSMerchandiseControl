@@ -449,18 +449,20 @@ struct ContentView: View {
         if Task144RootObservation.enabled { return observeTask144RootPrivacyChoice() }
         #endif
         _ = localAuthorizationRevisionState.revision
+        // The active generation gate validates the selected shop, durable
+        // device identity and explicit denial together under the same lease.
+        if syncStoreGenerationController.activeManifest != nil {
+            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: modelContext.container,
+                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
+            )
+        }
         if let owner = supabaseAuthViewModel.localMutationOwnerUserID,
            let shop = SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)),
            let device = try? DeviceInstallIDStore().requireDeviceInstallID(),
            SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
              shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) {
             return true
-        }
-        if syncStoreGenerationController.activeManifest != nil {
-            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
-            )
         }
         if syncStoreGenerationController.permitsScopedEmptyRoot(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID) {
             return false
@@ -478,6 +480,13 @@ struct ContentView: View {
         var branch = "NOT_SELECTED"
         defer { observation.finish(hidden, branch: branch, firstFalseLabel: "first-false-branch-condition") }
         _ = localAuthorizationRevisionState.revision
+        if observation.check(syncStoreGenerationController.activeManifest != nil, "active-manifest-present") {
+            branch = "active-local-access"
+            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: modelContext.container,
+                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "existing-local-access")
+            return hidden
+        }
         if let owner = observation.optional(supabaseAuthViewModel.localMutationOwnerUserID, "owner"),
            let shop = observation.optional(SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)), "selected-shop"),
            let device = observation.attempt("device", { try DeviceInstallIDStore().requireDeviceInstallID() }),
@@ -485,13 +494,6 @@ struct ContentView: View {
              shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)), "confirmed-denial") {
             branch = "confirmed-device-denial"; hidden = true
             return true
-        }
-        if observation.check(syncStoreGenerationController.activeManifest != nil, "active-manifest-present") {
-            branch = "active-local-access"
-            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "existing-local-access")
-            return hidden
         }
         if observation.check(syncStoreGenerationController.permitsScopedEmptyRoot(
             ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "scoped-empty-admitted") {

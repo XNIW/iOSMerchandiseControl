@@ -1494,14 +1494,16 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
     }
 
     private func boundedData(at url: URL, maximumBytes: Int) throws -> Data {
-        let attributes = try fileManager.attributesOfItem(atPath: url.path)
-        guard let size = attributes[.size] as? NSNumber,
-              size.int64Value >= 0,
-              size.int64Value <= Int64(maximumBytes) else {
+        // The live fence reads this manifest on every authority check. Query
+        // only the attributes needed to admit a bounded regular file.
+        let currentURL = URL(fileURLWithPath: url.path, isDirectory: false)
+        let values = try currentURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink == false,
+              let size = values.fileSize, size >= 0, size <= maximumBytes else {
             throw SyncStoreGenerationError.generationResourceBudgetExceeded
         }
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        guard data.count <= maximumBytes else {
+        let data = try Data(contentsOf: currentURL, options: [.mappedIfSafe])
+        guard data.count == size else {
             throw SyncStoreGenerationError.generationResourceBudgetExceeded
         }
         return data
