@@ -6514,10 +6514,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 cells[index]["screenshotAttachment"] = screenshotName; cells[index]["axAttachment"] = axName
                 cells[index]["keyboardCount"] = app.keyboards.count
                 cells[index]["lastRowHitTargetLabelJudgment"] = "PENDING_NATIVE_REVIEW"
-                if state == "action" && language == "es" && maximumFont && theme == "dark"
-                    && (route == "history" || route == "database") {
+                if state == "action", ["es", "it", "zh"].contains(language), maximumFont, theme == "dark",
+                   route == "history" || route == "database" {
                     let revealedName = groupID + " " + id + " privacy details revealed"
-                    try t18ExercisePrivacyDetails(route: route, attachmentName: revealedName)
+                    try t18ExercisePrivacyDetails(language: language, route: route, attachmentName: revealedName)
                     cells[index]["privacyDetailsAttachment"] = revealedName
                 }
             }
@@ -6839,12 +6839,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
     }
 
-    private func t18ExercisePrivacyDetails(route: String, attachmentName: String) throws {
-        let explanationLabel = NSPredicate(format: "label == %@",
-            "Estamos verificando los datos guardados en este dispositivo. Las demás secciones siguen disponibles.")
+    private func t18ExercisePrivacyDetails(language: String, route: String, attachmentName: String) throws {
+        let labelsByLanguage: [String: (explanation: String, action: String)] = [
+            "es": ("Estamos verificando los datos guardados en este dispositivo. Las demás secciones siguen disponibles.",
+                   "Abrir Opciones"),
+            "it": ("Stiamo verificando i dati salvati su questo dispositivo. Le altre sezioni restano disponibili.",
+                   "Apri Opzioni"),
+            "zh": ("正在检查此设备上保存的数据。其他页面仍然可用。", "打开选项")
+        ]
+        let labels = try XCTUnwrap(labelsByLanguage[language])
+        let explanationLabel = NSPredicate(format: "label == %@", labels.explanation)
         let details = app.scrollViews.containing(explanationLabel).element
         let explanation = details.staticTexts.matching(explanationLabel).element
-        let action = app.buttons.matching(NSPredicate(format: "label == %@", "Abrir Opciones")).element
+        let action = app.buttons.matching(NSPredicate(format: "label == %@", labels.action)).element
         try t18Require(details.isHittable && explanation.exists && action.isHittable,
             route + "-privacy-content-or-action-not-reachable")
         let viewport = details.frame
