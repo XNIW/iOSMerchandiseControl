@@ -3689,8 +3689,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let selectedButtons = windows.tabBars.buttons.matching(NSPredicate(
             format: "label == %@ AND selected == YES", title))
         let selectedExists = selectedButtons.element(boundBy: 0).exists
+        let selectionEnd = ProcessInfo.processInfo.systemUptime
         guard selectedExists else {
-            observe?("capture-start=\(started); capture-end=\(ProcessInfo.processInfo.systemUptime); owned-native-selected-exists=\(selectedExists)")
+            observe?("capture-start=\(started); selection-end=\(selectionEnd); owned-native-selected-exists=\(selectedExists)")
             return false
         }
         // The native owned-selected query proves at least one of EVERY role.
@@ -3699,8 +3700,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // count adds no missing role/uniqueness condition; avoid that third RPC.
         // Both native results must still finish in the caller's original5s.
         let afterCount = structures.count
+        let countEnd = ProcessInfo.processInfo.systemUptime
         let admitted = afterCount == expectedCount
-        observe?("capture-start=\(started); capture-end=\(ProcessInfo.processInfo.systemUptime); global-after=\(afterCount); expected=\(expectedCount); owned-native-selected-exists=\(selectedExists); native-filtered-admission=\(admitted)")
+        observe?("capture-start=\(started); selection-end=\(selectionEnd); capture-end=\(countEnd); global-after=\(afterCount); expected=\(expectedCount); owned-native-selected-exists=\(selectedExists); native-filtered-admission=\(admitted)")
         return admitted
     }
 
@@ -3741,6 +3743,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         }
         try require(optionsAdmitted,
             "T11 requires selected Options with its unique navigation bar and Form")
+        let timing = XCTAttachment(string: observations.joined(separator: "\n"))
+        timing.name = "T11 Options selection and structure count " + scenario
+        timing.lifetime = .keepAlways; add(timing)
         let form = forms.element(boundBy: 0)
         func reveal(_ rows: XCUIElementQuery, stage: String, upward: Bool,
                     stableFirstRow: XCUIElement? = nil, liveLabel: String? = nil) throws -> XCUIElement {
@@ -6400,23 +6405,25 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     try t18Require(XCTWaiter.wait(for: [keyboardHidden], timeout: 5) == .completed,
                         "database-keyboard-not-dismissed-before-options")
                 }
-                let tab = app.tabBars.buttons[titles[index]]
-                try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 let measuresOptionsTransition = route == "options" && language == "es"
                     && maximumFont && theme == "dark" && state == "action"
+                let observesInventoryTransition = route == "inventory" && (state == "recovery"
+                    || (language == "it" && maximumFont && theme == "dark" && state == "action"))
                 // Keyboard dismissal may rebuild the bar. Read the selected state
                 // from the current exact-label row rather than the pre-tap element.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
+                let tab = observesInventoryTransition
+                    ? selected.matching(identifier: "doc.on.doc").element : app.tabBars.buttons[titles[index]]
+                try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 if measuresOptionsTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     let options = selected.matching(NSPredicate(format: "identifier == %@", "gearshape")).element
                     try t18SelectActionOptions(tab, selected: options, timing: &timing)
-                } else if route == "inventory" && language == "it" && maximumFont && theme == "dark" && state == "action" {
+                } else if observesInventoryTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
-                    let inventory = selected.matching(NSPredicate(format: "identifier == %@", "doc.on.doc")).element
-                    try t18SelectRevokedInventory(tab, selected: inventory, label: titles[index], timing: &timing)
+                    try t18SelectInventory(tab, label: titles[index], timing: &timing)
                 } else {
                     tab.tap()
                     let selectedPublication = XCTNSPredicateExpectation(
@@ -6551,6 +6558,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 screenshot.name = "T18 FIRST_FAIL " + groupID; screenshot.lifetime = .keepAlways; add(screenshot)
                 let ax = XCTAttachment(string: app.debugDescription)
                 ax.name = "T18 FIRST_FAIL AX " + groupID; ax.lifetime = .keepAlways; add(ax)
+                if failure == "inventory-tab-not-selected", state == "recovery" {
+                    let native = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
+                    if let raw = native.value as? String, raw.utf8.count <= 8192 {
+                        let input = XCTAttachment(string: raw)
+                        input.name = "T18 FIRST_FAIL tab transitions " + groupID
+                        input.lifetime = .keepAlways; add(input)
+                    }
+                }
             }
             XCTFail("T18 \(groupID): \(failure!); dependent cells NOT_TRAVERSED")
         }
@@ -6845,8 +6860,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
     }
 
-    private func t18SelectRevokedInventory(_ tab: XCUIElement, selected: XCUIElement, label: String,
-                                           timing: inout [String: Any]) throws {
+    private func t18SelectInventory(_ tab: XCUIElement, label: String,
+                                    timing: inout [String: Any]) throws {
         try t18Require(app.state == .runningForeground && tab.identifier == "doc.on.doc",
             "inventory-native-target-not-foreground")
         timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
@@ -6855,13 +6870,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let deadline = tapReturned + 5
         timing["tapReturnedUptime"] = tapReturned
         timing["selectionDeadlineUptime"] = deadline
-        // The hosted failure captured Inventario selected after the waiter
-        // failed. Read the unique native control immediately, with one
-        // snapshot per attempt and the original post-tap deadline.
+        // Refresh the unique native control after the one tap, within the
+        // original post-tap deadline.
         var attempts = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             attempts += 1
-            let snapshot = try? selected.snapshot()
+            let snapshot = try? tab.snapshot()
             let returned = ProcessInfo.processInfo.systemUptime
             timing["selectionAttempts"] = attempts
             timing["selectionReturnedUptime"] = returned

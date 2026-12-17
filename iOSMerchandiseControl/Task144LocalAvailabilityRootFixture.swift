@@ -631,6 +631,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private var t18OSPathObserver: AutomaticSyncNetworkReachabilityObserver?
     private var t18OSPathSequence = 0
     private var t18OSPathObservedUptime: TimeInterval?
+    private var t18TabTransitions: [[String: Any]] = []
     private var usesT19InitialCanonicalRecovery: Bool {
         t19Control?.collecting == false && restartControl?.reopening == false
             && !facts.contains("task145.restart.admission-held")
@@ -1361,6 +1362,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     }
 
     // TASK145_T18_INSERT_BEGIN passive-snapshot
+    func recordT18TabTransition(_ stage: String, tab: Int) {
+        guard usesT18AutomaticHeldRecovery, t18TabTransitions.count < 24 else { return }
+        t18TabTransitions.append(["stage": stage, "tab": tab, "uptime": ProcessInfo.processInfo.systemUptime])
+    }
+
     /// Closed, on-demand reads for the existing UIKit AX observation control.
     /// No refresh, Task, sync request, persistence, mutation fence or authority grant.
     func t18PassiveSnapshot(traits: UITraitCollection) -> String {
@@ -1426,6 +1432,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         result["journalPresent"] = journalPresent
         result["journalPhase"] = journal?.phase.rawValue ?? "none"
         result["heldPage"] = facts.contains("task144.controlled.held") && transport.holdsProducts && !transport.isReleased
+        if usesT18AutomaticHeldRecovery { result["tabTransitions"] = t18TabTransitions }
         result["fixtureFailure"] = facts.contains("task144.controlled.failure")
         result["healthyTerminal"] = facts.contains("task145.seq6.automatic-terminal")
         result["membershipRefused"] = seq6Control?.state.facts["server-membership"] == "revoked"

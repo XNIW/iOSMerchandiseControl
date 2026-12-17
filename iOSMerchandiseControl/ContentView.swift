@@ -160,9 +160,12 @@ struct ContentView: View {
             let observedPresentation = syncStoreGenerationController.presentationID
             let observedRequest = Task146T19TabObservation.bindingRequested(from: selectedTab, to: newValue,
                 presentationID: observedPresentation)
+            let t18Fixture = Task144LocalAvailabilityRootFixture.current
+            t18Fixture?.recordT18TabTransition("requested", tab: newValue)
             defer {
                 Task146T19TabObservation.bindingAssignmentReturned(request: observedRequest,
                     tab: newValue, presentationID: observedPresentation)
+                t18Fixture?.recordT18TabTransition("setter-returned", tab: newValue)
             }
             #endif
             // Persist the actual choice before SwiftUI publishes it. A same-scope
@@ -365,6 +368,7 @@ struct ContentView: View {
             #if DEBUG
             Task146T19TabObservation.publicationObserved(tab: value,
                 presentationID: syncStoreGenerationController.presentationID)
+            Task144LocalAvailabilityRootFixture.current?.recordT18TabTransition("published", tab: value)
             #endif
             syncStoreGenerationController.preferLocalReadDomain(value == 2 ? .sessions : .catalog)
             guard isCurrentModelGeneration, !hidesBusinessDataForPendingRecovery else { return }
