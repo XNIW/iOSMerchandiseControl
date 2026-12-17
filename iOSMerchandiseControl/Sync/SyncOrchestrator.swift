@@ -297,10 +297,12 @@ final class SyncOrchestrator: ObservableObject {
         syncAuthPresentationContext()
         if !didReachInteractiveUI {
             await Task.yield()
+            guard !isStopped, !Task.isCancelled else { return }
             didReachInteractiveUI = true
             recordRuntimeDiagnostic("rootHost.didReachInteractiveUI", true)
         }
-        reconnectScheduler?.setForeground(scenePhase == .active)
+        // The scene observer can run while bootstrap yields to the UI.
+        reconnectScheduler?.setForeground(currentScenePhase == .active)
         updateSyncEventSignalWatcher()
         startSyncEventSafetyLoopIfNeeded()
         submitForegroundTrigger(forceIncremental: true)
