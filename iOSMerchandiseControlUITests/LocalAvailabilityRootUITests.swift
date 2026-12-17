@@ -228,8 +228,24 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 hierarchy.name = "Task144 relation input native hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
             }
             XCTAssertTrue(field.waitForExistence(timeout: 5)); XCTAssertTrue(field.isHittable)
-            field.tap(); field.typeText(value)
-            XCTAssertEqual(field.value as? String, value)
+            field.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            field.typeText(value)
+            let inputDeadline = ProcessInfo.processInfo.systemUptime + 5
+            var actual: String?
+            let published = NSPredicate { _, _ in
+                guard ProcessInfo.processInfo.systemUptime < inputDeadline else { return false }
+                actual = field.value as? String
+                return actual == value && ProcessInfo.processInfo.systemUptime <= inputDeadline
+            }
+            let immediatelyPublished = published.evaluate(with: nil)
+            let remaining = inputDeadline - ProcessInfo.processInfo.systemUptime
+            let observed = immediatelyPublished || (remaining > 0 && XCTWaiter.wait(for: [
+                XCTNSPredicateExpectation(predicate: published, object: nil)], timeout: remaining) == .completed)
+            let inputQualified = observed && ProcessInfo.processInfo.systemUptime <= inputDeadline
+            if !inputQualified { captureControlledAutomaticReadback() }
+            XCTAssertTrue(inputQualified, "The one native relation input must publish its exact value within five seconds")
+            XCTAssertEqual(actual, value)
         }
         for _ in 0..<4 where !name.isHittable {
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.30))
