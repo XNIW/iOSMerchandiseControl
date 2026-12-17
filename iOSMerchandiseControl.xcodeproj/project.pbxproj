@@ -873,7 +873,7 @@
 			repositoryURL = "https://github.com/supabase/supabase-swift.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 2.46.0;
+				minimumVersion = 2.55.9;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
