@@ -1830,7 +1830,8 @@ private func importSurfaceCardWidth(for geometry: GeometryProxy) -> CGFloat {
 struct DatabaseView: View {
     // Root admission for a proven physically empty first bootstrap is
     // presentation-only; it cannot imply a trustworthy empty catalog.
-    var isFirstSnapshotPreparing = false
+    let isFirstSnapshotPreparing: Bool
+    let hasRetainedEditor: Bool
     @Environment(\.modelContext) private var context
     @Environment(\.localRootPresentationState) private var localPresentation
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
@@ -4127,11 +4128,15 @@ struct DatabaseView: View {
         .navigationTitle(L("database.title"))
         .onAppear { restoreLocalPresentation(); routePersistedCatalogConflictReview() }
         .background {
-            DatabaseEditorRestorationHost(presentationID: generationController.presentationID) { presentationID in
-                restoreLocalPresentation(editorPresentationID: presentationID)
+            if hasRetainedEditor,
+               editorRestorationAttemptedPresentationID != generationController.presentationID,
+               !showAddSheet, productToEdit == nil {
+                DatabaseEditorRestorationHost(presentationID: generationController.presentationID) { presentationID in
+                    restoreLocalPresentation(editorPresentationID: presentationID)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
         }
         .onChange(of: barcodeFilter) { _, value in
             localPresentation?.update(presentationID: mountedPresentationID) { $0.barcodeFilter = value }
@@ -4524,6 +4529,11 @@ struct DatabaseView: View {
                 modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
         ) else { return }
         if editorPresentationID == nil {
+            // A fully admitted root with an empty draft has no editor to attach.
+            // If admission was deferred, a later retained draft can still attach.
+            if values.editor == nil {
+                editorRestorationAttemptedPresentationID = generationController.presentationID
+            }
             savedProductReceipt = values.savedProduct
             savedProductReadback = nil
             selectedDatabaseSection = DatabaseSection.allCases.first {

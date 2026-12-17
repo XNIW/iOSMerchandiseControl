@@ -203,6 +203,12 @@ final class LocalRootPresentationState: ObservableObject {
         mutation(&values)
     }
 
+    // A data-free hint for deciding whether to mount the native editor presenter.
+    // The presenter still requalifies the current generation, owner and scope.
+    func hasRetainedEditor(presentationID: String) -> Bool {
+        presentationID == self.presentationID && values.editor != nil
+    }
+
     func savedProduct(presentationID: String?) -> LocalProductSaveReceipt? {
         guard presentationID == self.presentationID, scope != nil, localAccessAdmitted else { return nil }
         return values.savedProduct
