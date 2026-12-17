@@ -1063,11 +1063,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Each UI profile builds once. Its consumers depend only on that profile's
-  # producer, so a queued stock runner cannot suppress the timed suites.
+  # Each UI profile builds once. Extra dependency edges sequence admission;
+  # each runtime chain still requires success only from its own producer.
   isolated-xctest-build:
     if: &run_complete_native >-
-      ${{ inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
+      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
           inputs.task146_t17_candidate_release != true &&
           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
@@ -1101,10 +1101,13 @@ jobs:
       - *preserve_native_disk_postflight
 
   isolated-timing-build:
+    # Start with the unit shard and the first product build. Schedule the
+    # second product build before the two independent runtime chains.
+    needs: isolated-xctest-build
     if: >-
-      ${{ inputs.task146_b2_isolated == true ||
+      ${{ !cancelled() && (inputs.task146_b2_isolated == true ||
           (inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true &&
-           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == ''))) }}
+           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')))) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
     runs-on: macos-26
     timeout-minutes: 30
@@ -1118,12 +1121,13 @@ jobs:
 
   isolated-xctest:
     name: XCTest (${{ matrix.shard }})
-    needs: isolated-xctest-build
+    needs: [isolated-xctest-build, isolated-timing-build]
+    if: ${{ !cancelled() && needs.isolated-xctest-build.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include:
           - {shard: ui-core, product_shard: ui-core}
@@ -1138,12 +1142,13 @@ jobs:
 
   isolated-timing-xctest:
     name: ${{ inputs.task146_b2_isolated == true && 'B2 diagnostic (isolated)' || format('XCTest ({0})', matrix.shard) }}
-    needs: isolated-timing-build
+    needs: [isolated-timing-build, product-images-release]
+    if: ${{ !cancelled() && needs.isolated-timing-build.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include: >-
           ${{ fromJSON(inputs.task146_b2_isolated == true &&
@@ -1154,6 +1159,7 @@ jobs:
     steps: *native_xctest_steps
 
   product-images-release:
+    needs: [product-images, isolated-timing-build]
     if: *run_complete_native
     runs-on: macos-26
     timeout-minutes: 75
