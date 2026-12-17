@@ -1650,13 +1650,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 if inside, hit, ProcessInfo.processInfo.systemUptime < deadline { return }
                 guard drags < 5, ProcessInfo.processInfo.systemUptime < deadline else { break }
                 let upward = target.map { $0.midY > (top + bottom) / 2 } ?? true
-                let distance = (bottom - top) * 0.85
-                let y = (top + bottom) / 2 + (upward ? distance / 2 : -distance / 2)
-                let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
-                    dx: frame.midX - window.minX, dy: y - window.minY))
+                let form = candidates.element(boundBy: 0).collectionViews.element(boundBy: 0)
+                let velocity = XCUIGestureVelocity(rawValue: 5_000)
                 drags += 1
-                start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(
-                    dx: 0, dy: upward ? -distance : distance)), withVelocity: XCUIGestureVelocity(rawValue: 5_000), thenHoldForDuration: 0)
+                if upward {
+                    form.swipeUp(velocity: velocity)
+                } else {
+                    form.swipeDown(velocity: velocity)
+                }
             }
             emit()
             XCTFail("R4 resolution control not reachable within 15 seconds and 5 drags")
