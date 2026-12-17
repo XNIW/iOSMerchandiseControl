@@ -76,7 +76,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         _ = try await Task.detached { try current.auth.getOAuthSignInURL(provider: .google) }.value
         let verifier = try XCTUnwrap(UserDefaults.standard.data(forKey: verifierKey))
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         _ = try await Task.detached { try retired.auth.getOAuthSignInURL(provider: .google) }.value
         XCTAssertFalse(provider.acceptsAuthGeneration(retiredGeneration))
         XCTAssertEqual(UserDefaults.standard.data(forKey: verifierKey), verifier, "A retired SDK cannot replace the current verifier")
@@ -169,7 +169,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertNil(try fixture.storage.retrieve(key: fixture.storageKey))
 
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(try fixture.storage.retrieve(key: fixture.storageKey), "No session write may follow canonical cleanup in this generation")
         XCTAssertFalse(fixture.provider.acceptsAuthGeneration(snapshot.generation))
         XCTAssertNil(service.currentSession)
@@ -1192,9 +1192,8 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let fixture = try AuthLifecycleFixture()
         let service = SupabaseAuthService(provider: fixture.provider)
         let oldClient = fixture.provider.client
-        let refreshed = expectation(description: "Real SDK late refresh completed")
         let registration = await oldClient.auth.onAuthStateChange { event, _ in
-            if event == .tokenRefreshed { refreshed.fulfill() }
+            if event == .tokenRefreshed { XCTFail("The retired SDK published a token refresh") }
         }
         defer { registration.remove() }
         let refresh = Task { try await oldClient.auth.refreshSession() }
@@ -1202,11 +1201,21 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         try await service.signOut()
         XCTAssertNil(service.currentSession)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
-        await fulfillment(of: [refreshed], timeout: 3)
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession, "Late refresh must not restore the completed logout")
         let restarted = fixture.makeIndependentSDKClient()
         XCTAssertNil(restarted.auth.currentSession, "Restart on the same persisted storage must remain signed out")
+    }
+
+    private func assertRetiredRefreshDiscarded(
+        _ refresh: Task<Session, any Error>,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        do {
+            _ = try await refresh.value
+            XCTFail("The SDK accepted a refresh after its session was retired", file: file, line: line)
+        } catch AuthError.refreshDiscarded {}
     }
 
     func testBackgroundProviderRefreshCannotRestoreForegroundLogout() async throws {
@@ -1217,7 +1226,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
         try await SupabaseAuthService(provider: fixture.provider).signOut()
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(fixture.provider.client.auth.currentSession)
         XCTAssertNil(backgroundProvider.client.auth.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
@@ -1240,7 +1249,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let newSession = try await fixture.provider.client.auth.signInWithIdToken(credentials: .init(provider: .google, idToken: "synthetic-new-login"))
         XCTAssertEqual(newSession.user.id, fixture.newLogin.user.id)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
     }
@@ -1292,12 +1301,16 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
     func testInteractiveGenerationDoesNotBootstrapRetiredExpiredSession() async throws {
         let fixture = try AuthLifecycleFixture(expiredOriginal: true)
         let oldClient = fixture.provider.client
-        let oldRefreshed = expectation(description: "Retired bootstrap refresh completes")
-        let oldRegistration = await oldClient.auth.onAuthStateChange { event, _ in
-            if event == .tokenRefreshed { oldRefreshed.fulfill() }
-        }
-        defer { oldRegistration.remove() }
+        let oldBootstrap = Task { try await oldClient.auth.session }
         await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        let oldRegistration = await oldClient.auth.onAuthStateChange { event, _ in
+            if event == .tokenRefreshed { XCTFail("The retired bootstrap published a token refresh") }
+        }
+        defer {
+            oldRegistration.remove()
+            fixture.transport.releaseRefresh()
+            oldBootstrap.cancel()
+        }
         let replacement = try await fixture.provider.prepareInteractiveSignIn()
         let retainedExpiredSession = replacement.client.auth.currentSession
         XCTAssertNil(retainedExpiredSession, "Explicit login must start from verified empty session storage")
@@ -1312,7 +1325,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         fixture.transport.releaseRefresh(index: 1)
         _ = await bootstrap?.value
         fixture.transport.releaseRefresh(index: 0)
-        await fulfillment(of: [oldRefreshed], timeout: 3)
+        try await assertRetiredRefreshDiscarded(oldBootstrap)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.transport.refreshRequestCount, 1, "Only the retired ordinary bootstrap was allowed to start")
@@ -1351,7 +1364,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let login = try await service.signInWithGoogle()
         XCTAssertEqual(login.info.userID, fixture.newLogin.user.id)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
     }
@@ -1427,7 +1440,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             XCTAssertNotEqual(failure.error, .oauthCancelled)
         }
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
         XCTAssertFalse(fixture.transport.logoutScopes.isEmpty)
@@ -1530,7 +1543,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         do { _ = try await logout.value; XCTFail("Cancelled logout reports its cancellation") }
         catch is SupabaseAuthOperationFailure { }
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
     }
@@ -1578,8 +1591,12 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         _ = try fixture.provider.client.auth.getOAuthSignInURL(provider: .google)
         let currentVerifier = try XCTUnwrap(fixture.storage.retrieve(key: "\(fixture.storageKey)-code-verifier"))
         _ = try oldClient.auth.getOAuthSignInURL(provider: .google)
-        do { _ = try await oldClient.auth.exchangeCodeForSession(authCode: "synthetic-retired-code"); XCTFail("Retired verifier is inaccessible") }
-        catch { }
+        let requestsBeforeExchange = fixture.transport.requestCount
+        do {
+            _ = try await oldClient.auth.exchangeCodeForSession(authCode: "synthetic-retired-code")
+            XCTFail("The retired SDK exchanged a code without its verifier")
+        } catch AuthError.pkceGrantCodeExchange {}
+        XCTAssertEqual(fixture.transport.requestCount, requestsBeforeExchange)
         XCTAssertEqual(try fixture.storage.retrieve(key: "\(fixture.storageKey)-code-verifier"), currentVerifier)
     }
 
