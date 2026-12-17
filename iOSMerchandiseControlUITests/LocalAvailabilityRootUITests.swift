@@ -956,15 +956,18 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(field.exists && field.isHittable && field.value as? String == expected, "native-select-all-target")
         field.press(forDuration: 1.1)
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        let items = [app.menuItems["Select All"].firstMatch, app.buttons["Select All"].firstMatch]
-        var action: XCUIElement?
-        while action == nil && ProcessInfo.processInfo.systemUptime < deadline {
-            // A broad XCTest wait can spend its remaining time rebuilding a
-            // failing hierarchy. Query the actual menu roles without that export.
-            action = items.first { ProcessInfo.processInfo.systemUptime < deadline && $0.exists && $0.isHittable }
+        // The system edit menu can live in its own window. Query both native
+        // roles together so an absent role cannot consume a second AX lookup.
+        let action = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label == %@ AND (elementType == %d OR elementType == %d)",
+            "Select All", XCUIElement.ElementType.menuItem.rawValue, XCUIElement.ElementType.button.rawValue
+        )).firstMatch
+        var actionIsReady = false
+        while !actionIsReady && ProcessInfo.processInfo.systemUptime < deadline {
+            actionIsReady = action.isHittable
         }
-        try t14Require(action != nil && ProcessInfo.processInfo.systemUptime <= deadline, "native-select-all-menu-action")
-        try XCTUnwrap(action).tap()
+        try t14Require(actionIsReady && ProcessInfo.processInfo.systemUptime <= deadline, "native-select-all-menu-action")
+        action.tap()
         let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
         for sample in 0..<4 {
             guard ProcessInfo.processInfo.systemUptime < selectionDeadline else { break }
