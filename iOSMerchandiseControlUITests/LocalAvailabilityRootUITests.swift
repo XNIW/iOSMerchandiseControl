@@ -6411,6 +6411,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     defer { cells[index]["nativeTabSelection"] = timing }
                     let options = selected.matching(NSPredicate(format: "identifier == %@", "gearshape")).element
                     try t18SelectActionOptions(tab, selected: options, timing: &timing)
+                } else if route == "inventory" && language == "it" && maximumFont && theme == "dark" && state == "action" {
+                    var timing: [String: Any] = [:]
+                    defer { cells[index]["nativeTabSelection"] = timing }
+                    let inventory = selected.matching(NSPredicate(format: "identifier == %@", "doc.on.doc")).element
+                    try t18SelectRevokedInventory(tab, selected: inventory, label: titles[index], timing: &timing)
                 } else {
                     tab.tap()
                     let selectedPublication = XCTNSPredicateExpectation(
@@ -6837,6 +6842,37 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         timing["selectionReturnedUptime"] = selectionReturned
         timing["selectionResult"] = result.rawValue
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
+    }
+
+    private func t18SelectRevokedInventory(_ tab: XCUIElement, selected: XCUIElement, label: String,
+                                           timing: inout [String: Any]) throws {
+        try t18Require(app.state == .runningForeground && tab.identifier == "doc.on.doc",
+            "inventory-native-target-not-foreground")
+        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
+        tab.tap()
+        let tapReturned = ProcessInfo.processInfo.systemUptime
+        let deadline = tapReturned + 5
+        timing["tapReturnedUptime"] = tapReturned
+        timing["selectionDeadlineUptime"] = deadline
+        // The hosted failure captured Inventario selected after the waiter
+        // failed. Read the unique native control immediately, with one
+        // snapshot per attempt and the original post-tap deadline.
+        var attempts = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            attempts += 1
+            let snapshot = try? selected.snapshot()
+            let returned = ProcessInfo.processInfo.systemUptime
+            timing["selectionAttempts"] = attempts
+            timing["selectionReturnedUptime"] = returned
+            if let snapshot, snapshot.isSelected, snapshot.label == label,
+               snapshot.identifier == "doc.on.doc", returned <= deadline {
+                try t18Require(app.state == .runningForeground, "inventory-native-selection-lost-foreground")
+                return
+            }
+            let remaining = deadline - returned
+            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
+        }
+        throw T18Stop(stage: "inventory-tab-not-selected")
     }
 
     private func t18ExercisePrivacyDetails(language: String, route: String, attachmentName: String) throws {
