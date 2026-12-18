@@ -135,7 +135,7 @@ struct OptionsView: View {
     @EnvironmentObject private var productImageStore: ProductImageStore
     @AppStorage("appTheme") private var appTheme: String = "system"
     @AppStorage("appLanguage") private var appLanguage: String = "system"
-    @AppStorage(SelectedShopStore.localAuthorizationRevisionKey) private var localAuthorizationRevision = 0
+    @StateObject private var localAuthorizationRevisionState = LocalAuthorizationRevisionState()
     @ObservedObject private var syncStateStore: SyncStateStore
     @StateObject private var syncSummaryProvider: OptionsSyncSummaryProvider
     @State private var isAccountDecisionDialogPresented = false
@@ -227,7 +227,11 @@ struct OptionsView: View {
     }
 
     var body: some View {
-        Form {
+        #if DEBUG
+        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
+        defer { Task146T19TabObservation.finishFirstOptionsWork("options-body", startedAt: startedAt) }
+        #endif
+        return Form {
             Section {
                 cloudAccountAndSyncPublicCard
             } header: {
@@ -290,6 +294,7 @@ struct OptionsView: View {
             }
         }
         .navigationTitle(L("options.title"))
+        .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
         .task {
             // Keep this scoped refresh off the synchronous appearance callback.
             guard !Task.isCancelled else { return }
@@ -308,7 +313,7 @@ struct OptionsView: View {
         .onChange(of: shopContextStore.context) { _, _ in
             refreshOptionsSummaryProvider()
         }
-        .onChange(of: localAuthorizationRevision) { _, _ in
+        .onChange(of: localAuthorizationRevisionState.revision) { _, _ in
             refreshOptionsSummaryProvider()
         }
         .onChange(of: presentedLocalDatabaseStatus) { _, _ in
@@ -713,7 +718,7 @@ struct OptionsView: View {
     }
 
     private var canPresentBusinessSummary: Bool {
-        _ = localAuthorizationRevision
+        _ = localAuthorizationRevisionState.revision
         return modelGenerationIsCurrent()
             && syncSummaryProvider.isBusinessSummaryCurrent(
                 context: modelContext,
@@ -1063,6 +1068,10 @@ struct OptionsView: View {
     }
 
     private func refreshOptionsSummaryProvider() {
+        #if DEBUG
+        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
+        defer { Task146T19TabObservation.finishFirstOptionsWork("options-summary-request", startedAt: startedAt) }
+        #endif
         syncSummaryProvider.refreshAll(
             context: modelContext,
             authViewModel: supabaseAuthViewModel,

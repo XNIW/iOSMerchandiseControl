@@ -3831,8 +3831,15 @@ struct DatabaseView: View {
     @ViewBuilder
     private var productsContent: some View {
         // One @Query read and one filter per render; actions still query current state.
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogRowStage("products-query-entry")
+        #endif
         let currentProducts = products
         let visibleProducts: [Product] = currentProducts.isEmpty ? [] : filteredProducts(from: currentProducts)
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogRowStage(visibleProducts.isEmpty
+            ? "products-query-returned-empty" : "products-query-returned-visible-products")
+        #endif
         if currentProducts.isEmpty {
             databaseEmptyState
                 .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.title")),

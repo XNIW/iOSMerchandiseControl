@@ -118,6 +118,7 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     private var dropped = 0
     private var cachedCatalogRenderedAt: TimeInterval?
     private var cachedCatalogPhases: [String: TimeInterval] = [:]
+    private var cachedCatalogRowStages: [String: TimeInterval] = [:]
     // The existing RAM observation now distinguishes wall time from cumulative
     // process/main CPU at five closed boundaries; no sampling task is added.
     private var cachedCatalogResources: [String: [String: UInt64]] = [:]
@@ -183,6 +184,15 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
         }
     }
 
+    static func recordCachedCatalogRowStage(_ stage: String) {
+        guard observesCachedCatalogCosts else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        shared.lock.lock(); defer { shared.lock.unlock() }
+        guard shared.cachedCatalogRenderedAt == nil, shared.cachedCatalogRowStages.count < 8,
+              shared.cachedCatalogRowStages[stage] == nil else { return }
+        shared.cachedCatalogRowStages[stage] = now
+    }
+
     static func recordCachedCatalogRender() {
         guard ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" else { return }
         shared.lock.lock(); defer { shared.lock.unlock() }
@@ -209,6 +219,7 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
             "debugAssertionsEnabled": _isDebugAssertConfiguration(),
             "optimizedNativeProfile": optimizedNativeProfile,
             "phases": shared.cachedCatalogPhases,
+            "firstRowStages": shared.cachedCatalogRowStages,
             "mainSynchronousCostsInclusive": shared.cachedCatalogSynchronousCosts,
             "cumulativeResourceSnapshots": shared.cachedCatalogResources]
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return "{}" }

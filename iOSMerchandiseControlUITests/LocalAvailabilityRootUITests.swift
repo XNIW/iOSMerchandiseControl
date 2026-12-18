@@ -7172,6 +7172,14 @@ extension LocalAvailabilityRootUITests {
                         let target = t19NativeTabTarget(label: tab, identifier: coordinateIdentifier, in: tabBar)
                         return (target?.button, target?.offset)
                     }
+                    func currentTabIsSelected() -> Bool {
+                        guard let coordinateIdentifier else { return currentTabButton().isSelected }
+                        // The coordinate driver already validates the exact native
+                        // bar subtree. Use a fresh instance of that same proof after
+                        // the tap, without resolving the entire selected Form.
+                        return t19NativeTabTarget(label: tab, identifier: coordinateIdentifier,
+                            in: tabBar)?.button.isSelected == true
+                    }
                     // Presence and the pre-tap selected flag come from one
                     // live observation, before root recreation can change it.
                     diagnostic["preTapSnapshotStarted"] = ProcessInfo.processInfo.systemUptime
@@ -7218,15 +7226,17 @@ extension LocalAvailabilityRootUITests {
                     }
                     // Root recreation may replace the bar after tap returns.
                     // Keep the original fresh selected flag and same total5s.
+                    diagnostic["postTapSelectionDriver"] = coordinateIdentifier == nil
+                        ? "native-element-selected" : "unique-native-tab-bar-snapshot-selected"
                     diagnostic["postTapSelectedQueryStarted"] = ProcessInfo.processInfo.systemUptime
-                    var selected = currentTabButton().isSelected
+                    var selected = currentTabIsSelected()
                     diagnostic["postTapSelectedQueryReturned"] = ProcessInfo.processInfo.systemUptime
                     diagnostic["postTapSelected"] = selected
-                    if !selected {
+                    if !selected && ProcessInfo.processInfo.systemUptime < tabDeadline {
                         var polls: [[String: Any]] = [], droppedPolls = 0
                         let selection = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                             let began = ProcessInfo.processInfo.systemUptime
-                            let value = currentTabButton().isSelected
+                            let value = currentTabIsSelected()
                             let ended = ProcessInfo.processInfo.systemUptime
                             if polls.count < 16 { polls.append(["started": began, "returned": ended, "selected": value]) }
                             else { droppedPolls += 1 }

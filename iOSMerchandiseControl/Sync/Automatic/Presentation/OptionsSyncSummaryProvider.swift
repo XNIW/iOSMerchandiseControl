@@ -354,6 +354,10 @@ final class OptionsSyncSummaryProvider: ObservableObject {
     }
 
     private func refreshBusinessSummary(_ request: SummaryRefreshRequest) throws {
+        #if DEBUG
+        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
+        defer { Task146T19TabObservation.finishFirstOptionsWork("options-summary-read-and-publish", startedAt: startedAt) }
+        #endif
         try requireBusinessRead(request)
         recordBusinessReadForTesting()
         let local = try LocalDatabasePublicSummary.makeReconciliationAware(context: request.context)

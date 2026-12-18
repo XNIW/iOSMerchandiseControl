@@ -151,6 +151,9 @@ struct Task145PerformanceRenderBoundary: UIViewRepresentable {
         let view = Boundary(); view.isUserInteractionEnabled = false; return view
     }
     func updateUIView(_ view: Boundary, context: Context) {
+        if event == "task146.cached-catalog" {
+            Task144RootObservation.recordCachedCatalogRowStage("candidate-row-native-update")
+        }
         view.event = event; view.facts = facts; view.qualifies = qualifies; view.validate = validate
         view.onRendered = onRendered
         view.validateNative = validateNative; view.onNativeRendered = onNativeRendered
@@ -177,6 +180,9 @@ struct Task145PerformanceRenderBoundary: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func layoutSubviews() {
             super.layoutSubviews()
+            if event == "task146.cached-catalog", window != nil, !bounds.isEmpty {
+                Task144RootObservation.recordCachedCatalogRowStage("candidate-row-attached-layout")
+            }
             guard Task145PerformanceConfiguration.measures || onRendered != nil || onNativeRendered != nil else { return }
             guard qualifies, window != nil,
                   !bounds.isEmpty,
@@ -211,6 +217,9 @@ struct Task145PerformanceRenderBoundary: UIViewRepresentable {
             return true
         }
         @objc private func afterLayout() {
+            if event == "task146.cached-catalog" {
+                Task144RootObservation.recordCachedCatalogRowStage("candidate-row-display-callback")
+            }
             guard qualifies, validate(), validateNative?(self) != false, visibleInHierarchy() else {
                 if DispatchTime.now().uptimeNanoseconds >= (visibilityDeadlineNS ?? 0) {
                     link?.invalidate(); link = nil
@@ -339,6 +348,22 @@ enum Task146T19TabObservation {
     private static var repeatedEvents: [String: Int] = [:]
     private static var repeatedEventCountsCapped = false
     private static var lastPublicationMismatch: [String: Any] = [:]
+    private static var firstOptionsRequest: Int?
+    private static var firstOptionsWork: [[String: Any]] = []
+
+    static func beginFirstOptionsWork() -> TimeInterval? {
+        guard enabled, requestedTab == 3, requestOrdinal > 0 else { return nil }
+        if firstOptionsRequest == nil { firstOptionsRequest = requestOrdinal }
+        guard firstOptionsRequest == requestOrdinal, firstOptionsWork.count < 48,
+              !committed.contains(requestOrdinal) else { return nil }
+        return ProcessInfo.processInfo.systemUptime
+    }
+
+    static func finishFirstOptionsWork(_ phase: String, startedAt: TimeInterval?) {
+        guard let startedAt, firstOptionsWork.count < 48 else { return }
+        firstOptionsWork.append(["phase": phase, "request": requestOrdinal,
+            "enteredUptime": startedAt, "returnedUptime": ProcessInfo.processInfo.systemUptime])
+    }
 
     // N4 retains only the current and previous request. Older topology/getter
     // summaries are explicitly evicted; the original 512-mark ledger is intact.
@@ -824,6 +849,7 @@ enum Task146T19TabObservation {
             "transitionRegistrationsDropped": transitionRegistrationsDropped,
             "repeatedEvents": repeatedEvents, "repeatedEventCountsCapped": repeatedEventCountsCapped,
             "lastPublicationMismatch": lastPublicationMismatch,
+            "firstOptionsWork": firstOptionsWork,
             "recentObservation": ["policy": "current-and-previous-request-only",
                 "maximumRequests": 2, "maximumCoordinatorsPerRequest": 2, "maximumQueriedParents": 4,
                 "classPrefixBytes": 24, "identityFormat": "process-local-hex-not-a-lifetime-token",
