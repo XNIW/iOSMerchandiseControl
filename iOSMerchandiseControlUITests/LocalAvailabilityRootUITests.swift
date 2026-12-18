@@ -7376,10 +7376,10 @@ extension LocalAvailabilityRootUITests {
                     var diagnostic: [String: Any] = ["cycle": number, "tab": tab,
                         "appPID": diagnosticAppPID as Any? ?? NSNull(),
                         "startedUptime": tabStart, "deadlineUptime": tabDeadline,
-                        "tapDriver": coordinateIdentifier == nil ? "native-element-tap" : "native-tab-bar-coordinate"]
+                        "tapDriver": coordinateIdentifier == nil ? "native-element-tap" : "native-app-coordinate-from-tab-bar-snapshot"]
                     func snapshotForTap() -> (button: XCUIElementSnapshot?, offset: CGVector?) {
                         guard let coordinateIdentifier else { return (try? button.snapshot(), nil) }
-                        let target = nativeTabTarget(label: tab, identifier: coordinateIdentifier, in: tabBar)
+                        let target = nativeAppTabTarget(label: tab, identifier: coordinateIdentifier)
                         return (target?.button, target?.offset)
                     }
                     func currentTabIsSelected() -> Bool {
@@ -7419,8 +7419,8 @@ extension LocalAvailabilityRootUITests {
                     if !preTapSelected {
                         if coordinateIdentifier != nil {
                             let offset = try XCTUnwrap(preTap.offset)
-                            diagnostic["nativeTabBarTapOffset"] = ["x": offset.dx, "y": offset.dy]
-                            let point = tabBar.coordinate(withNormalizedOffset: offset)
+                            diagnostic["nativeAppTapOffset"] = ["x": offset.dx, "y": offset.dy]
+                            let point = app.coordinate(withNormalizedOffset: offset)
                             let tapStarted = ProcessInfo.processInfo.systemUptime
                             diagnostic["tapStarted"] = tapStarted
                             if tapStarted > tabDeadline {
@@ -7537,7 +7537,43 @@ extension LocalAvailabilityRootUITests {
 
     private func nativeTabTarget(label: String, identifier: String, in tabBar: XCUIElement)
         -> (button: XCUIElementSnapshot, offset: CGVector)? {
-        guard let bar = try? tabBar.snapshot(), bar.elementType == .tabBar else { return nil }
+        guard let bar = try? tabBar.snapshot() else { return nil }
+        return nativeTabTarget(label: label, identifier: identifier, snapshot: bar)
+    }
+
+    private func nativeAppTabTarget(label: String, identifier: String)
+        -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        guard let root = try? app.snapshot(), root.elementType == .application else { return nil }
+        var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
+        var bars: [(XCUIElementSnapshot, CGRect)] = []
+        var visited = 0
+        while let (node, parentWindow) = pending.popLast() {
+            visited += 1
+            guard visited <= 1_024 else { return nil }
+            let window = node.elementType == .window ? node.frame : parentWindow
+            if node.elementType == .tabBar {
+                guard let window else { return nil }
+                bars.append((node, window))
+            }
+            pending.append(contentsOf: node.children.map { ($0, window) })
+        }
+        guard bars.count == 1, let (bar, windowFrame) = bars.first,
+              let target = nativeTabTarget(label: label, identifier: identifier, snapshot: bar) else { return nil }
+        let rootFrame = root.frame
+        let bounds = target.button.frame
+        guard [rootFrame, windowFrame].allSatisfy({ frame in
+            frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+        }), rootFrame.contains(bar.frame), windowFrame.contains(bar.frame),
+              rootFrame.contains(bounds), windowFrame.contains(bounds) else { return nil }
+        // Synthesize the native hit using the same snapshot's application frame.
+        // XCTest no longer needs to re-resolve the TabBar during each coordinate step.
+        return (target.button, CGVector(dx: (bounds.midX - rootFrame.minX) / rootFrame.width,
+                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height))
+    }
+
+    private func nativeTabTarget(label: String, identifier: String, snapshot bar: XCUIElementSnapshot)
+        -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        guard bar.elementType == .tabBar else { return nil }
         let frame = bar.frame
         guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
               frame.width > 0, frame.height > 0 else { return nil }
