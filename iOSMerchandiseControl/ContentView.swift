@@ -679,100 +679,24 @@ struct ContentView: View {
         // A newly opened domain uses its lightweight privacy screen until
         // the first read proof. Keep its stack stable after it has appeared.
         TabView(selection: selectedTabBinding) {
-            Group {
-                if showsInventory {
-                    NavigationStack {
-                        InventoryHomeView(isBusinessContentAvailable: catalogAvailable,
-                            businessContentIsCurrent: { canReadLocalDomain(.catalog) },
-                            unavailableTitleKey: unavailableReason.titleKey, unavailableDetailKey: unavailableReason.detailKey,
-                            openOptions: { selectedTab = 3 }, workbookPreparation: workbookPreparation)
-                            .environmentObject(excelSession)
-                            .environmentObject(shopContextStore)
-                            .id(presentationID)
-                            .toolbar { syncToolbar }
-                    }
-                } else { Color.clear }
-            }
-            .tabItem { Label(L("tab.inventory"), systemImage: "doc.on.doc") }
-            .tag(0)
+            inventoryTab(shown: showsInventory, catalogAvailable: catalogAvailable, presentationID: presentationID)
+                .tabItem { Label(L("tab.inventory"), systemImage: "doc.on.doc") }
+                .tag(0)
 
-            Group {
-                if showsDatabase {
-                    if catalogAvailable || admittedBusinessNavigation.contains(1) {
-                        NavigationStack {
-                            Group {
-                                #if DEBUG
-                                let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
-                                #endif
-                                if catalogAvailable {
-                                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
-                                        ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
-                                        hasRetainedEditor: localPresentation?.hasRetainedEditor(
-                                            presentationID: presentationID) == true)
-                                } else {
-                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                        .navigationTitle(L("tab.database"))
-                                }
-                            }
-                            .id(presentationID)
-                            .toolbar { syncToolbar }
-                        }
-                        .onAppear {
-                            if catalogAvailable && !admittedBusinessNavigation.contains(1) {
-                                admittedBusinessNavigation.insert(1)
-                            }
-                        }
-                    } else {
-                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                    }
-                } else { Color.clear }
-            }
-            .tabItem { Label(L("tab.database"), systemImage: "shippingbox") }
-            .tag(1)
+            databaseTab(shown: showsDatabase, catalogAvailable: catalogAvailable,
+                presentationID: presentationID, syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.database"), systemImage: "shippingbox") }
+                .tag(1)
 
-            Group {
-                if showsHistory {
-                    let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
-                    if sessionsAvailable || admittedBusinessNavigation.contains(2) {
-                        NavigationStack {
-                            Group {
-                                if sessionsAvailable {
-                                    HistoryView(historySessionSyncService: historySessionSyncService)
-                                } else {
-                                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                                        .navigationTitle(L("tab.history"))
-                                }
-                            }
-                            .id(presentationID)
-                            .toolbar { syncToolbar }
-                        }
-                        .onAppear {
-                            if sessionsAvailable && !admittedBusinessNavigation.contains(2) {
-                                admittedBusinessNavigation.insert(2)
-                            }
-                        }
-                    } else {
-                        businessPrivacyGate(syncOrchestrator: syncOrchestrator)
-                    }
-                } else { Color.clear }
-            }
-            .tabItem { Label(L("tab.history"), systemImage: "clock.arrow.circlepath") }
-            .tag(2)
+            historyTab(shown: showsHistory, hidesBusinessData: hidesBusinessData,
+                presentationID: presentationID, syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.history"), systemImage: "clock.arrow.circlepath") }
+                .tag(2)
 
-            Group {
-                if selectedTab == 3 || openedTabs.contains(3) {
-                    NavigationStack {
-                        OptionsView(remoteCountFetcher: remoteCountFetcher,
-                            supabasePullPreviewService: supabasePullPreviewService, syncStateStore: syncStateStore,
-                            syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
-                            deviceAuthorization: shopDeviceRegistrationService,
-                            accountStoreReplacementRuntime: syncOrchestrator)
-                    }
-                } else { Color.clear }
-            }
-            .tabItem { Label(L("tab.options"), systemImage: "gearshape") }
-            .tag(3)
-            .task145PerformanceRender("optionsRender")
+            optionsTab(syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.options"), systemImage: "gearshape") }
+                .tag(3)
+                .task145PerformanceRender("optionsRender")
         }
         // Mount the visible section first. A visited section stays mounted so
         // switching tabs keeps its navigation, workbook and editor state.
@@ -807,6 +731,91 @@ struct ContentView: View {
         #endif
         .task145PerformanceRender("tabsRender")
     }
+
+    // Keep an unopened tab out of SwiftUI's concrete view graph. The native
+    // tab item and tag stay present, and a visited tab retains the same
+    // navigation stack and presentation identity for subsequent selections.
+    private func inventoryTab(shown: Bool, catalogAvailable: Bool, presentationID: String) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        return AnyView(NavigationStack {
+            InventoryHomeView(isBusinessContentAvailable: catalogAvailable,
+                businessContentIsCurrent: { canReadLocalDomain(.catalog) },
+                unavailableTitleKey: unavailableReason.titleKey, unavailableDetailKey: unavailableReason.detailKey,
+                openOptions: { selectedTab = 3 }, workbookPreparation: workbookPreparation)
+                .environmentObject(excelSession)
+                .environmentObject(shopContextStore)
+                .id(presentationID)
+                .toolbar { syncToolbar }
+        })
+    }
+
+    private func databaseTab(shown: Bool, catalogAvailable: Bool, presentationID: String,
+                             syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        guard catalogAvailable || admittedBusinessNavigation.contains(1) else {
+            return AnyView(businessPrivacyGate(syncOrchestrator: syncOrchestrator))
+        }
+        return AnyView(NavigationStack {
+            Group {
+                #if DEBUG
+                let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
+                #endif
+                if catalogAvailable {
+                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                        ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
+                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true)
+                } else {
+                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .navigationTitle(L("tab.database"))
+                }
+            }
+            .id(presentationID)
+            .toolbar { syncToolbar }
+        }
+        .onAppear {
+            if catalogAvailable && !admittedBusinessNavigation.contains(1) {
+                admittedBusinessNavigation.insert(1)
+            }
+        })
+    }
+
+    private func historyTab(shown: Bool, hidesBusinessData: Bool, presentationID: String,
+                            syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
+        guard sessionsAvailable || admittedBusinessNavigation.contains(2) else {
+            return AnyView(businessPrivacyGate(syncOrchestrator: syncOrchestrator))
+        }
+        return AnyView(NavigationStack {
+            Group {
+                if sessionsAvailable {
+                    HistoryView(historySessionSyncService: historySessionSyncService)
+                } else {
+                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .navigationTitle(L("tab.history"))
+                }
+            }
+            .id(presentationID)
+            .toolbar { syncToolbar }
+        }
+        .onAppear {
+            if sessionsAvailable && !admittedBusinessNavigation.contains(2) {
+                admittedBusinessNavigation.insert(2)
+            }
+        })
+    }
+
+    private func optionsTab(syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard selectedTab == 3 || openedTabs.contains(3) else { return AnyView(Color.clear) }
+        return AnyView(NavigationStack {
+            OptionsView(remoteCountFetcher: remoteCountFetcher,
+                supabasePullPreviewService: supabasePullPreviewService, syncStateStore: syncStateStore,
+                syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
+                deviceAuthorization: shopDeviceRegistrationService,
+                accountStoreReplacementRuntime: syncOrchestrator)
+        })
+    }
+
 }
 
 nonisolated enum LocalCatalogUnavailableReason {

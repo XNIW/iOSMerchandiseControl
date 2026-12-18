@@ -328,14 +328,25 @@ struct POSReadEntry: View {
 
 /// The presenter and its one reader survive store opening and generation replacement.
 struct POSReadPresentationHost: ViewModifier {
-    @ObservedObject var auth: SupabaseAuthViewModel
+    let auth: SupabaseAuthViewModel
     let remote: SupabaseTransportClient?
-    @Environment(\.scenePhase) private var scenePhase
     @State private var module: POSReadModule?
     @State private var presented = false
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        observeScope(presentingPOS(content))
+        if remote != nil {
+            presentingPOS(content)
+                .background {
+                    if let module {
+                        POSReadScopeObservation(auth: auth, module: module, presented: presented)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+        } else {
+            content.environment(\.openPOSRead, nil)
+        }
     }
 
     private var entryAction: (@MainActor () -> Void)? {
@@ -360,25 +371,6 @@ struct POSReadPresentationHost: ViewModifier {
         }
     }
 
-    private func observeScope(_ content: some View) -> some View {
-        let defaultsChanges = NotificationCenter.default
-            .publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: RunLoop.main)
-        return content
-            .onChange(of: auth.state) { _, _ in
-                module?.refreshScope()
-            }
-            .onChange(of: auth.sessionInfo) { _, _ in
-                module?.refreshScope()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active, presented { module?.refreshScope(retryDevice: true) }
-            }
-            .onReceive(defaultsChanges) { _ in
-                module?.refreshScope()
-            }
-    }
-
     private func prepareReader() async {
         guard let remote else { return }
         if module == nil {
@@ -392,5 +384,33 @@ struct POSReadPresentationHost: ViewModifier {
     private func open() {
         module?.refreshScope(retryDevice: true)
         presented = true
+    }
+}
+
+/// Scope observation is required only after the reader has been created. The
+/// reader still tracks revocation while dismissed and revalidates on open.
+private struct POSReadScopeObservation: View {
+    @ObservedObject var auth: SupabaseAuthViewModel
+    @Environment(\.scenePhase) private var scenePhase
+    let module: POSReadModule
+    let presented: Bool
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear { module.refreshScope() }
+            .onChange(of: auth.state) { _, _ in
+                module.refreshScope()
+            }
+            .onChange(of: auth.sessionInfo) { _, _ in
+                module.refreshScope()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, presented { module.refreshScope(retryDevice: true) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: RunLoop.main)) { _ in
+                module.refreshScope()
+            }
     }
 }

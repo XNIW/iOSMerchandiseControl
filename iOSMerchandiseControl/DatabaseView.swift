@@ -3421,19 +3421,18 @@ struct DatabaseView: View {
             }
         }
 
+        @ViewBuilder
         private var metricsBlock: some View {
-            let pills = metricPills
-            let history = historyButton
-            return ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 6) {
-                    if hasMetrics {
+            if hasMetrics {
+                let pills = metricPills
+                let history = historyButton
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 6) {
                         pills
+                        history
                     }
-                    history
-                }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    if hasMetrics {
+                    VStack(alignment: .leading, spacing: 6) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
                                 pills
@@ -3443,9 +3442,13 @@ struct DatabaseView: View {
                                 pills
                             }
                         }
+                        history
                     }
-                    history
                 }
+            } else {
+                // With no metric pills both adaptive alternatives contain
+                // the same History button, so there is only one layout to build.
+                historyButton
             }
         }
 
