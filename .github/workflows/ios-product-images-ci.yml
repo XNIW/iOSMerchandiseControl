@@ -1121,7 +1121,10 @@ jobs:
 
   isolated-xctest:
     name: XCTest (${{ matrix.shard }})
-    needs: [isolated-xctest-build, isolated-timing-build]
+    # Give the timing consumers a runner after their producer completes,
+    # while the unit shard is finishing. Then free the unit lane for UI.
+    # The extra admission edge does not make unit success a UI prerequisite.
+    needs: [isolated-xctest-build, isolated-timing-build, product-images]
     if: ${{ !cancelled() && needs.isolated-xctest-build.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 75
@@ -1130,11 +1133,11 @@ jobs:
       max-parallel: 1
       matrix:
         include:
+          - {shard: ui-t18-es, product_shard: ui-core}
           - {shard: ui-core, product_shard: ui-core}
           - {shard: ui-core-continuation, product_shard: ui-core}
           - {shard: ui-t18-it, product_shard: ui-core}
           - {shard: ui-t18-en, product_shard: ui-core}
-          - {shard: ui-t18-es, product_shard: ui-core}
           - {shard: ui-t18-zh, product_shard: ui-core}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
@@ -1142,7 +1145,7 @@ jobs:
 
   isolated-timing-xctest:
     name: ${{ inputs.task146_b2_isolated == true && 'B2 diagnostic (isolated)' || format('XCTest ({0})', matrix.shard) }}
-    needs: [isolated-timing-build, product-images-release]
+    needs: isolated-timing-build
     if: ${{ !cancelled() && needs.isolated-timing-build.result == 'success' }}
     runs-on: macos-26
     timeout-minutes: 75
@@ -1159,7 +1162,9 @@ jobs:
     steps: *native_xctest_steps
 
   product-images-release:
-    needs: [product-images, isolated-timing-build]
+    # Release uses the free UI lane after all core/language consumers finish.
+    # Keep the timing lane independent so B2 can be recovered on the same run.
+    needs: [product-images, isolated-timing-build, isolated-xctest]
     if: *run_complete_native
     runs-on: macos-26
     timeout-minutes: 75
