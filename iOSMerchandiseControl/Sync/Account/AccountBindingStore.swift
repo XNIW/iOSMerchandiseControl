@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -789,8 +788,7 @@ nonisolated final class AccountBindingStore: @unchecked Sendable {
 
     static func redactedAccountHash(for value: String) -> String {
         let canonical = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(canonical.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return ShopSyncRecoveryCanonical.sha256(canonical)
     }
 
     private func repairEmptyBinding(

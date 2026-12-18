@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import ImageIO
 import UIKit
@@ -317,7 +318,13 @@ final class ProductImageCacheTests: XCTestCase {
             ProductImageSessionSnapshot(accountID: accountID, accessToken: "fixture")
         }
         let store = ProductImageStore(service: service)
+        var publications = 0
+        let observation = store.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        let oldRevision = store.revision
         store.activate(scope: scope)
+        XCTAssertEqual(publications, 1, "Empty image collections must not trigger redundant publications")
+        XCTAssertEqual(store.revision, oldRevision + 1, "A real scope activation still invalidates the image generation")
 
         await store.load(
             scope: scope,

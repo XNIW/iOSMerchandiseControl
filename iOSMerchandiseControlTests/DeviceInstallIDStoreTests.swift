@@ -61,6 +61,24 @@ final class DeviceInstallIDStoreTests: XCTestCase {
             fixture.defaults.string(forKey: "shop.device.install.id"),
             legacyIdentity
         )
+
+        // The preexisting v1 bytes use the legacy lowercase hex format.
+        // Include non-ASCII UTF-8 so byte-length framing and case matter.
+        let oldFixture = try makeFixture()
+        defer { oldFixture.cleanup() }
+        let oldIdentity = "Legacy-É-设备-123"
+        let oldRecord = Data(#"{"checksum":"cb744bb0aef6e019def6e1846dd8631050329c0404aa5da564aee9d603d0ec90","deviceIdentifier":"Legacy-É-设备-123","schemaVersion":"device-install-identity-v1"}"#.utf8)
+        try FileManager.default.createDirectory(at: oldFixture.durableURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try oldRecord.write(to: oldFixture.durableURL)
+        XCTAssertEqual(try DeviceInstallIDStore(defaults: oldFixture.defaults,
+                                               durableURL: oldFixture.durableURL).requireDeviceInstallID(), oldIdentity)
+        XCTAssertEqual(try Data(contentsOf: oldFixture.durableURL), oldRecord)
+        XCTAssertEqual(oldFixture.defaults.string(forKey: "shop.device.install.id"), oldIdentity)
+        XCTAssertEqual(DeviceInstallIDStore.identityHash(for: " \(oldIdentity)\n"),
+                       "47abc08befca5799a6cf36c9484ec46318d096011129d2afbdd6aadac44f9f5f")
+        XCTAssertEqual(AccountBindingStore.redactedAccountHash(for: " \(oldIdentity)\n"),
+                       "c6e90a29d42e83040a7889cb3652302cc5310302ea4b3695a6ef7b6f0d60879a")
     }
 
     func testCorruptDurableIdentityFailsClosedWithoutOverwritingIt() throws {
