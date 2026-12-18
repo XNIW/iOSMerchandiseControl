@@ -588,7 +588,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let restoredDraft = name.value as? String == draft
                 if !restoredDraft {
                     let observer = app.otherElements.matching(identifier: "task145.t14.native-observation.editor").firstMatch
-                    let value = (try? observer.snapshot())?.rawValue as? String ?? "NOT_OBSERVED"
+                    let value = (try? observer.snapshot())?.value as? String ?? "NOT_OBSERVED"
                     let attachment = XCTAttachment(string: value.utf8.count <= 8192 ? value : "OBSERVATION_EXCEEDS_BOUND")
                     attachment.name = "T14 native editor after rejected backspace segment \(segment)"
                     attachment.lifetime = .keepAlways; add(attachment)
