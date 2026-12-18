@@ -6096,11 +6096,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     var observed = try isolationReadback()
                     if observed && control.reopening { observed = try control.hasCurrentReopenOutcome() }
                     if observed {
-                        facts.insert("task145.isolation.observed")
+                        publishObservedFactOnce("task145.isolation.observed")
                         if control.reopening {
                             control.localSnapshot["runtimePID"] = String(ProcessInfo.processInfo.processIdentifier)
                             stableReopenSamples += 1
-                            if stableReopenSamples >= 10 { facts.insert("task145.isolation.reopen-observed") }
+                            if stableReopenSamples >= 10 { publishObservedFactOnce("task145.isolation.reopen-observed") }
                         }
                     } else {
                         stableReopenSamples = 0

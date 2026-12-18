@@ -1396,7 +1396,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertTrue(name.waitForExistence(timeout: 5)); positionNameInEditorViewport(name)
         replaceText(in: name, with: "R23 saved before recovery activation")
         let price = app.textFields["task141.product.purchase-price"]
-        r4Reveal(price); replaceText(in: price, with: "37", readinessTarget: .identifier("task141.product.purchase-price"))
+        r4Reveal(price, editorFieldIdentifier: "task141.product.purchase-price")
+        replaceText(in: price, with: "37", readinessTarget: .identifier("task141.product.purchase-price"))
         app.buttons["Save"].tap()
         XCTAssertTrue(app.staticTexts["task145.t10a.save-durable-before-activation"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Saved on this device · Waiting for cloud confirmation"].waitForExistence(timeout: 5))
@@ -3461,51 +3462,64 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         guard field.isHittable else { throw NSError(domain: "Task145DomainUI", code: 1) }
         field.tap()
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(feedbackUI ? historyFeedbackExists(keyboard, timeout: 5) : keyboard.waitForExistence(timeout: 5))
-        let historyInputDeadline = historyTitle ? ProcessInfo.processInfo.systemUptime + 5 : nil
-        if let historyInputDeadline {
-            let root = try app.snapshot()
+        if historyTitle {
+            // Qualify keyboard presence and the same focused native field from
+            // one current snapshot within the original five-second admission.
+            // Re-reading the entire hierarchy after a separate keyboard query
+            // spent the input budget on duplicate native lookup work.
+            let keyboardDeadline = ProcessInfo.processInfo.systemUptime + 5
             guard let identifier = historyIdentifier else { throw NSError(domain: "Task145DomainUI", code: 2) }
-            var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
-            var fields: [(XCUIElementSnapshot, CGRect)] = []
-            var keyboardFrames: [CGRect] = []
-            var assistantFrames: [CGRect] = []
-            var visited = 0
-            while let (node, parentWindow) = pending.popLast() {
-                visited += 1
-                guard visited <= 1_024 else { throw NSError(domain: "Task145DomainUI", code: 2) }
-                let window = node.elementType == .window ? node.frame : parentWindow
-                if let window, node.elementType == .textField,
-                   identifier.isEmpty ? node.placeholderValue == historyPlaceholder : node.identifier == identifier {
-                    fields.append((node, window))
+            var admitted: XCUIElementSnapshot?
+            while ProcessInfo.processInfo.systemUptime < keyboardDeadline {
+                let root = try app.snapshot()
+                var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
+                var fields: [(XCUIElementSnapshot, CGRect)] = []
+                var keyboardFrames: [CGRect] = []
+                var assistantFrames: [CGRect] = []
+                var visited = 0
+                while let (node, parentWindow) = pending.popLast() {
+                    visited += 1
+                    guard visited <= 1_024 else { throw NSError(domain: "Task145DomainUI", code: 2) }
+                    let window = node.elementType == .window ? node.frame : parentWindow
+                    if let window, node.elementType == .textField,
+                       identifier.isEmpty ? node.placeholderValue == historyPlaceholder : node.identifier == identifier {
+                        fields.append((node, window))
+                    }
+                    if node.elementType == .keyboard { keyboardFrames.append(node.frame) }
+                    if node.identifier == "SystemInputAssistantView" { assistantFrames.append(node.frame) }
+                    pending.append(contentsOf: node.children.map { ($0, window) })
                 }
-                if node.elementType == .keyboard { keyboardFrames.append(node.frame) }
-                if node.identifier == "SystemInputAssistantView" { assistantFrames.append(node.frame) }
-                pending.append(contentsOf: node.children.map { ($0, window) })
-            }
-            let applicationFrame = root.frame
-            guard fields.count == 1, let (focused, windowFrame) = fields.first,
-                  keyboardFrames.count == 1, assistantFrames.count <= 1,
-                  focused.isEnabled,
-                  [applicationFrame, windowFrame, focused.frame, keyboardFrames[0]].allSatisfy({ frame in
-                      frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
-                  }), applicationFrame.contains(focused.frame), windowFrame.contains(focused.frame),
-                  focused.frame.maxY <= keyboardFrames[0].minY,
-                  !assistantFrames.contains(where: { $0.intersects(focused.frame) }),
-                  ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
-                throw NSError(domain: "Task145DomainUI", code: 2)
-            }
-            if let current = focused.value as? String, !current.isEmpty, current != focused.placeholderValue {
-                let offset = CGVector(dx: (focused.frame.midX - applicationFrame.minX) / applicationFrame.width,
-                                      dy: (focused.frame.midY - applicationFrame.minY) / applicationFrame.height)
-                let coordinate = app.coordinate(withNormalizedOffset: offset)
-                guard ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                // The old keyboard admission waited for existence. Once present,
+                // the same uniqueness and geometry invariants still decide.
+                if keyboardFrames.isEmpty { continue }
+                let applicationFrame = root.frame
+                guard fields.count == 1, let (focused, windowFrame) = fields.first,
+                      keyboardFrames.count == 1, assistantFrames.count <= 1,
+                      focused.isEnabled,
+                      [applicationFrame, windowFrame, focused.frame, keyboardFrames[0]].allSatisfy({ frame in
+                          frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+                      }), applicationFrame.contains(focused.frame), windowFrame.contains(focused.frame),
+                      focused.frame.maxY <= keyboardFrames[0].minY,
+                      !assistantFrames.contains(where: { $0.intersects(focused.frame) }),
+                      ProcessInfo.processInfo.systemUptime < keyboardDeadline else {
                     throw NSError(domain: "Task145DomainUI", code: 2)
                 }
-                coordinate.press(forDuration: 1.1)
+                admitted = focused
+                break
+            }
+            guard let focused = admitted else { throw NSError(domain: "Task145DomainUI", code: 2) }
+            // Keep the original five-second input window after actual keyboard
+            // admission. The field is unique and geometrically admitted above.
+            let historyInputDeadline = ProcessInfo.processInfo.systemUptime + 5
+            if let current = focused.value as? String, !current.isEmpty, current != focused.placeholderValue {
+                let pressStarted = ProcessInfo.processInfo.systemUptime
+                // The genuine field press avoids repeated root-coordinate
+                // resolutions during native event synthesis and retains one hold.
+                field.press(forDuration: 1.1)
+                let pressReturned = ProcessInfo.processInfo.systemUptime
                 let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: historyInputDeadline)
                 defer {
-                    let diagnostic = XCTAttachment(string: "observations=\(observations); capture=\(captureStart)...\(captureEnd); deadline=\(historyInputDeadline); action=\(String(describing: target?.action))")
+                    let diagnostic = XCTAttachment(string: "press=\(pressStarted)...\(pressReturned); observations=\(observations); capture=\(captureStart)...\(captureEnd); deadline=\(historyInputDeadline); action=\(String(describing: target?.action))")
                     diagnostic.name = "Task145 History native Select All readiness"
                     diagnostic.lifetime = .keepAlways; add(diagnostic)
                 }
@@ -3519,14 +3533,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 selectAll.tap()
                 field.typeText(XCUIKeyboardKey.delete.rawValue)
             }
-        } else if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
-            field.press(forDuration: 1.1)
-            let selectAll = app.menuItems["Select All"].firstMatch
-            let selectAllButton = app.buttons["Select All"].firstMatch
-            if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
-            else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
-            else { throw NSError(domain: "Task145DomainUI", code: 2) }
-            field.typeText(XCUIKeyboardKey.delete.rawValue)
+        } else {
+            XCTAssertTrue(feedbackUI ? historyFeedbackExists(keyboard, timeout: 5) : keyboard.waitForExistence(timeout: 5))
+            if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
+                field.press(forDuration: 1.1)
+                let selectAll = app.menuItems["Select All"].firstMatch
+                let selectAllButton = app.buttons["Select All"].firstMatch
+                if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
+                else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
+                else { throw NSError(domain: "Task145DomainUI", code: 2) }
+                field.typeText(XCUIKeyboardKey.delete.rawValue)
+            }
         }
         let cleared = field.value as? String ?? ""
         guard cleared.isEmpty || cleared == field.placeholderValue else { throw NSError(domain: "Task145DomainUI", code: 3) }
@@ -5963,7 +5980,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             // Reads only bounded aggregates, never XCUIElement/snapshot properties.
             var lines = ["stage=\(stage); ordinal=\(ordinal); clock=systemUptime; unit=seconds",
                 "public-call durations include XCTest internals; not IPC/network latency",
-                "button indexes identify native accessibility bindings only; roles come from each bound element label, never position; the shared post-getter snapshot has no index"]
+                "button indexes identify exact-label native role bindings, never array-position identity; the shared post-getter snapshot has no index"]
             for site in Site.allCases {
                 for opcode in Opcode.allCases {
                     guard let value = aggregates[Key(site: site, opcode: opcode)] else { continue }
@@ -5973,30 +5990,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             }
             return lines.joined(separator: "\n")
         }
-    }
-    private func c3OptionsSnapshotMatch(_ element: XCUIElement, type: XCUIElement.ElementType,
-                                        nodes: [C3OptionsSnapshotNode], stage: String,
-                                        downstream: [String], timing: C3OptionsQueryTiming,
-                                        site: C3OptionsQueryTiming.Site) throws -> C3OptionsSnapshotNode {
-        // This fresh per-element capture supplies type, identifier and label together.
-        // Reuse only this capture, never a prior viewport or the older root label.
-        // Correlate within the same full snapshot subtree, never traversal order.
-        let elementSnapshot: XCUIElementSnapshot
-        do {
-            elementSnapshot = try timing.measure(.elementSnapshot, site: site) {
-                try element.snapshot()
-            }
-        } catch {
-            try scopeRequire(false,
-                stage: stage + "-snapshot-live-capture-NOT_QUALIFIED", downstream: downstream)
-            throw ScopeSwitchUIStop.semanticGate
-        }
-        let identifier = elementSnapshot.identifier
-        let label = elementSnapshot.label
-        let matches = nodes.filter { $0.elementType == type && $0.identifier == identifier && $0.label == label }
-        try scopeRequire(elementSnapshot.elementType == type && matches.count == 1,
-            stage: stage + "-snapshot-live-association-NOT_QUALIFIED", downstream: downstream)
-        return matches[0]
     }
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
@@ -6125,37 +6118,54 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             uniformTypeIdentifier: "public.json")
         preGetterRoot.name = "TASK145 C3 PRE-GETTER eight public OptionRows " + stage + " #\(ordinal)"
         preGetterRoot.lifetime = .keepAlways; add(preGetterRoot)
-        // Bind the complete union to actual accessibility elements, rather
-        // than re-running eight role queries or binding by array position.
-        // Every candidate supplies its own native label and native hit test;
-        // snapshot geometry never prunes it or assigns its source role.
-        let rolePredicates: [NSPredicate] = optionRows.map { role in
+        // A complete current native union count and exact role queries retain
+        // offscreen uniqueness without separately fetching each bound Button label.
+        // The current full hierarchy supplies the candidate labels, never their
+        // hittability; each candidate still resolves a unique native Button and
+        // exercises its real hit test by exact public label.
+        let rolePredicates = optionRows.map { role in
             NSPredicate(format: "label BEGINSWITH %@", role.title + ",")
         }
-        let buttons = queryTiming.measure(.enumeration, site: .button) {
-            form.buttons.matching(NSCompoundPredicate(orPredicateWithSubpredicates: rolePredicates))
-                .allElementsBoundByAccessibilityElement
+        let nativeRoleCount = queryTiming.measure(.count, site: .button) {
+            form.buttons.matching(NSCompoundPredicate(orPredicateWithSubpredicates: rolePredicates)).count
         }
-        try scopeRequire(buttons.count <= optionRows.count,
+        let candidates = formNodes.filter { node in
+            node.elementType == .button && optionRows.contains { node.label.hasPrefix($0.title + ",") }
+        }
+        try scopeRequire(nativeRoleCount == candidates.count && candidates.count <= optionRows.count,
             stage: stage + "-complete-native-option-role-count", downstream: downstream)
         var seenRoles: Set<String> = []
         var liveRoles: Set<String> = []
-        for (index, button) in buttons.enumerated() {
+        for (index, candidate) in candidates.enumerated() {
             try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
                 stage: stage + "-pre-getter-witness-deadline-before", downstream: downstream)
-            let label = queryTiming.measure(.label, site: .button, index: index) { button.label }
-            let roles = optionRows.filter { label.hasPrefix($0.title + ",") }
+            let roles = optionRows.filter { candidate.label.hasPrefix($0.title + ",") }
             try scopeRequire(roles.count == 1,
                 stage: stage + "-native-option-role-routing", downstream: downstream)
             let role = roles[0].role
-            // Include nonhittable/offscreen candidates in native uniqueness.
             try scopeRequire(seenRoles.insert(role).inserted,
                 stage: stage + "-native-option-role-not-unique", downstream: downstream)
-            let hittable = queryTiming.measure(.hittable, site: .button, index: index) { button.isHittable }
+            // Bind the exact public label to one actual native element before
+            // testing its hit point, even when it is offscreen. Combined with
+            // the complete prefix union count, this proves membership and uniqueness.
+            let binding = queryTiming.measure(.enumeration, site: .button, index: index) {
+                form.buttons.matching(NSPredicate(format: "label == %@", candidate.label)).allElementsBoundByAccessibilityElement
+            }
+            try scopeRequire(binding.count == 1,
+                stage: stage + "-native-option-role-exact-membership", downstream: downstream)
+            let hittable = queryTiming.measure(.hittable, site: .button, index: index) { binding[0].isHittable }
             try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
                 stage: stage + "-pre-getter-witness-deadline-after", downstream: downstream)
             if hittable { liveRoles.insert(role) }
         }
+        // Include the administrative Text's actual native hit in the same complete
+        // post-getter Form snapshot below, rather than a separate snapshot call.
+        let administrativeQuery = form.staticTexts.matching(identifier: "options.business-summary-unavailable")
+        let administrativeCount = queryTiming.measure(.count, site: .administrative) { administrativeQuery.count }
+        try scopeRequire(administrativeCount <= 1,
+            stage: stage + "-native-administrative-role-not-unique", downstream: downstream)
+        let administrativeHittable = administrativeCount == 1
+            && queryTiming.measure(.hittable, site: .administrative) { administrativeQuery.element.isHittable }
         // One complete, fresh capture AFTER every live getter supplies all
         // role subtrees at the same instant. No role is pruned by geometry;
         // the native getters above cover every enumerated row, including offscreen rows.
@@ -6208,26 +6218,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         }
         // The only additional content role is the source-unique administrative Text ID
         // inside the Cloud body. A header, footer or arbitrary matching label is not an anchor.
-        let administrative = queryTiming.measure(.enumeration, site: .administrative) {
-            form.staticTexts.matching(identifier: "options.business-summary-unavailable")
-                .allElementsBoundByAccessibilityElement
-        }
-        try scopeRequire(administrative.count <= 1,
-            stage: stage + "-native-administrative-role-not-unique", downstream: downstream)
-        if let element = administrative.first {
-            if queryTiming.measure(.hittable, site: .administrative, { element.isHittable }) {
-                let node = try c3OptionsSnapshotMatch(element, type: .staticText, nodes: formNodes,
-                    stage: stage + "-administrative", downstream: downstream, timing: queryTiming, site: .administrative)
-                let frame = node.frame
-                let visibleFrame = frame.intersection(viewportFrame)
-                if [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
-                   !frame.isNull && !frame.isInfinite && frame.width > 1 && frame.height > 1,
-                   !visibleFrame.isNull && visibleFrame.width > 1 && visibleFrame.height > 1 {
-                    let role = "cloud.administrative-text"
-                    let identity = ["CloudBody.StaticText", role, node.identifier, node.label].joined(separator: "\u{1f}")
-                    anchors[role] = C3OptionsContentAnchor(role: role, identity: identity, frame: frame,
-                        viewport: viewportFrame, visibleContent: visibleFrame.offsetBy(dx: -frame.minX, dy: -frame.minY))
-                }
+        if administrativeHittable {
+            let before = formNodes.filter { $0.elementType == .staticText
+                && $0.identifier == "options.business-summary-unavailable" }
+            let after = postGetterNodes.filter { $0.elementType == .staticText
+                && $0.identifier == "options.business-summary-unavailable" }
+            try scopeRequire(before.count == 1 && after.count == 1 && before[0].label == after[0].label,
+                stage: stage + "-administrative-snapshot-live-association-NOT_QUALIFIED", downstream: downstream)
+            let node = before[0]
+            let frame = node.frame
+            let visibleFrame = frame.intersection(viewportFrame)
+            if [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
+               !frame.isNull && !frame.isInfinite && frame.width > 1 && frame.height > 1,
+               !visibleFrame.isNull && !visibleFrame.isInfinite && visibleFrame.width > 1 && visibleFrame.height > 1 {
+                let role = "cloud.administrative-text"
+                let identity = ["CloudBody.StaticText", role, node.identifier, node.label].joined(separator: "\u{1f}")
+                anchors[role] = C3OptionsContentAnchor(role: role, identity: identity, frame: frame,
+                    viewport: viewportFrame, visibleContent: visibleFrame.offsetBy(dx: -frame.minX, dy: -frame.minY))
             }
         }
         let anchorsFinished = ProcessInfo.processInfo.systemUptime
@@ -6488,7 +6495,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             captureDeferredScreenshot()
             c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin, upward: true,
                 halfStepFraction: distance / observation.viewport.height / 2,
-                velocity: ordinal == 0 ? .slow : XCUIGestureVelocity(rawValue: 400))
+                velocity: XCUIGestureVelocity(rawValue: ordinal == 0 ? 400 : 700))
         }
     }
 

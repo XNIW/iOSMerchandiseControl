@@ -169,18 +169,39 @@ final class CatalogTextImportUITests: XCTestCase {
     }
 
     private func openNewProductAndEnterBarcode(_ value: String) {
-        let admissionDeadline = ProcessInfo.processInfo.systemUptime + 5
-        let newProductButton = app.buttons["New product"].firstMatch
-        let ready = NSPredicate { _, _ in
-            guard ProcessInfo.processInfo.systemUptime < admissionDeadline,
-                  newProductButton.exists,
-                  ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
-            return newProductButton.isHittable && ProcessInfo.processInfo.systemUptime < admissionDeadline
+        let admissionStarted = ProcessInfo.processInfo.systemUptime
+        let admissionDeadline = admissionStarted + 5
+        // The toolbar has one native plus control in the Database navigation bar.
+        // Unlike the entire-app label query, it cannot match the empty-state button.
+        let newProductQuery = app.navigationBars["Database"].buttons.matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "plus", "New product"))
+        let newProductButton = newProductQuery.element
+        var admitted = false
+        var observations: [String] = []
+        defer {
+            let attachment = XCTAttachment(string: observations.joined(separator: "\n"))
+            attachment.name = "Catalog New product native hit admission"
+            attachment.lifetime = .keepAlways
+            add(attachment)
         }
-        let immediatelyReady = ready.evaluate(with: nil)
-        let remaining = admissionDeadline - ProcessInfo.processInfo.systemUptime
-        let admitted = immediatelyReady || (remaining > 0 && XCTWaiter.wait(for: [
-            XCTNSPredicateExpectation(predicate: ready, object: nil)], timeout: remaining) == .completed)
+        while ProcessInfo.processInfo.systemUptime < admissionDeadline {
+            // The real toolbar is absent while the baseline is preparing.
+            // Count only this native role before resolving its unique hit point.
+            let queryStarted = ProcessInfo.processInfo.systemUptime
+            let matches = newProductQuery.count
+            guard matches <= 1 else {
+                XCTFail("New product toolbar control must be unique")
+                return
+            }
+            let hittable = matches == 1 && ProcessInfo.processInfo.systemUptime < admissionDeadline
+                && newProductButton.isHittable
+            let queryFinished = ProcessInfo.processInfo.systemUptime
+            observations.append("start=\(queryStarted - admissionStarted); finish=\(queryFinished - admissionStarted); matches=\(matches); hittable=\(hittable)")
+            if hittable && queryFinished < admissionDeadline {
+                admitted = true
+                break
+            }
+        }
         XCTAssertTrue(admitted && ProcessInfo.processInfo.systemUptime < admissionDeadline,
             "New product must admit its native hit point within the existing five seconds")
         newProductButton.tap()
