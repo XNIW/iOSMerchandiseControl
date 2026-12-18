@@ -4953,15 +4953,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
 
     private func readinessFrames(from root: XCUIElementSnapshot, target: TextFieldReadinessTarget) ->
-        (field: CGRect, keyboard: CGRect, fieldCount: Int, keyboardCount: Int, complete: Bool) {
+        (field: CGRect, keyboard: CGRect, fieldCount: Int, keyboardCount: Int, complete: Bool,
+         nativeField: XCUIElementSnapshot?) {
         var pending = [root]
         var fieldFrames: [CGRect] = []
         var keyboardFrames: [CGRect] = []
+        var nativeField: XCUIElementSnapshot?
         var visited = 0
         while let node = pending.popLast() {
             visited += 1
             guard visited <= 1_024 else {
-                return (.zero, .zero, fieldFrames.count, keyboardFrames.count, false)
+                return (.zero, .zero, fieldFrames.count, keyboardFrames.count, false, nil)
             }
             if node.elementType == .textField {
                 let matchesTarget: Bool
@@ -4969,13 +4971,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 case .identifier(let identifier): matchesTarget = node.identifier == identifier
                 case .label(let label): matchesTarget = node.label == label
                 }
-                if matchesTarget { fieldFrames.append(node.frame) }
+                if matchesTarget {
+                    fieldFrames.append(node.frame)
+                    nativeField = node
+                }
             }
             if node.elementType == .keyboard { keyboardFrames.append(node.frame) }
             pending.append(contentsOf: node.children)
         }
         return (fieldFrames.first ?? .zero, keyboardFrames.first ?? .zero,
-                fieldFrames.count, keyboardFrames.count, true)
+                fieldFrames.count, keyboardFrames.count, true,
+                fieldFrames.count == 1 ? nativeField : nil)
     }
 
     private func replaceText(in field: XCUIElement, with value: String,
@@ -4983,13 +4989,61 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                              positionViewportAfterFocus: Bool = false,
                              focusAlreadyPositioned: Bool = false) {
         if !focusAlreadyPositioned { field.tap() }
-        let current = field.value as? String ?? ""
-        let hasCurrentText = !current.isEmpty && current != field.placeholderValue
+        let admissionStarted = ProcessInfo.processInfo.systemUptime
         let keyboard = app.keyboards.firstMatch
-        if hasCurrentText || positionViewportAfterFocus {
-            XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
-            if positionViewportAfterFocus { positionNameInEditorViewport(field) }
+        // After the same real focus action, a complete public tree can supply
+        // the exact field's value, placeholder and actual keyboard presence.
+        // This is separate from the two fresh timed readiness observations.
+        var admittedField: XCUIElementSnapshot?
+        var keyboardAdmitted = false
+        var admissionSource = "original-getters"
+        let snapshotStarted = ProcessInfo.processInfo.systemUptime
+        if let root = try? app.snapshot() {
+            let frames = readinessFrames(from: root, target: readinessTarget)
+            if frames.complete {
+                guard frames.fieldCount <= 1 else {
+                    XCTFail("Post-focus native hierarchy contains multiple exact target fields")
+                    return
+                }
+                if let exact = frames.nativeField, exact.value is String {
+                    admittedField = exact
+                    admissionSource = "exact-native-snapshot"
+                } else {
+                    admissionSource = frames.fieldCount == 0
+                        ? "original-getters-field-not-present" : "original-getters-value-unavailable"
+                }
+                let keyboardFrame = frames.keyboard
+                keyboardAdmitted = admittedField != nil && frames.keyboardCount == 1
+                    && keyboardFrame.width > 0 && keyboardFrame.height > 0
+                    && [keyboardFrame.minX, keyboardFrame.minY, keyboardFrame.maxX, keyboardFrame.maxY].allSatisfy { $0.isFinite }
+            } else {
+                admissionSource = "original-getters-incomplete-snapshot"
+            }
+        } else {
+            admissionSource = "original-getters-snapshot-error"
         }
+        let snapshotFinished = ProcessInfo.processInfo.systemUptime
+        let current: String
+        let hasCurrentText: Bool
+        if let admittedField, let value = admittedField.value as? String {
+            current = value
+            hasCurrentText = !current.isEmpty && current != admittedField.placeholderValue
+        } else {
+            current = field.value as? String ?? ""
+            hasCurrentText = !current.isEmpty && current != field.placeholderValue
+        }
+        let valueFinished = ProcessInfo.processInfo.systemUptime
+        let keyboardStarted = ProcessInfo.processInfo.systemUptime
+        var keyboardSource = "not-required"
+        if hasCurrentText || positionViewportAfterFocus {
+            keyboardSource = keyboardAdmitted ? "exact-native-snapshot" : "original-keyboard-wait"
+            if !keyboardAdmitted { XCTAssertTrue(keyboard.waitForExistence(timeout: 5)) }
+        }
+        let keyboardFinished = ProcessInfo.processInfo.systemUptime
+        if positionViewportAfterFocus { positionNameInEditorViewport(field) }
+        let admissionFinished = ProcessInfo.processInfo.systemUptime
+        let admissionDiagnostic = "source=\(admissionSource); keyboard-source=\(keyboardSource); snapshot-seconds=\(snapshotFinished - snapshotStarted); value-seconds=\(valueFinished - snapshotFinished); keyboard-seconds=\(keyboardFinished - keyboardStarted); admission-start=\(admissionStarted); admission-end=\(admissionFinished); admission-seconds=\(admissionFinished - admissionStarted)"
+        if !hasCurrentText { print("TASK144_POST_FOCUS_ADMISSION \(admissionDiagnostic)") }
         if hasCurrentText {
             var previousFieldFrame: CGRect?
             var previousKeyboardFrame: CGRect?
@@ -5032,6 +5086,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 readiness.name = "Task144 existing readiness predicate observations before assertion"
                 readiness.lifetime = .keepAlways
                 self.add(readiness)
+                print("TASK144_POST_FOCUS_ADMISSION \(admissionDiagnostic)")
                 print("TASK144_READINESS_OBSERVATIONS \(readinessText)")
             }
             // XCTest still runs teardown blocks when a native getter records a
