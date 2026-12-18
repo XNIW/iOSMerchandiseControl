@@ -970,19 +970,40 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(field.exists && field.isHittable && field.value as? String == expected, "native-select-all-target")
         field.press(forDuration: 1.1)
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        // The system edit menu can live in its own window. Query both native
-        // roles together so an absent role cannot consume a second AX lookup.
-        let action = app.descendants(matching: .any).matching(NSPredicate(
-            format: "label == %@ AND (elementType == %d OR elementType == %d)",
-            "Select All", XCUIElement.ElementType.menuItem.rawValue, XCUIElement.ElementType.button.rawValue
-        )).firstMatch
-        var actionIsReady = false
-        while !actionIsReady && ProcessInfo.processInfo.systemUptime < deadline {
-            actionIsReady = action.isHittable
+        // The native edit menu may occupy a separate window. Resolve its
+        // actual action once from a fresh public hierarchy instead of asking
+        // XCTest to retry a broad descendant query and resolve its hit point.
+        var target: T14NativeMenuTarget?
+        var observations = 0
+        var captureStart = ProcessInfo.processInfo.systemUptime
+        var captureEnd = captureStart
+        while target == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            captureStart = ProcessInfo.processInfo.systemUptime
+            observations += 1
+            let snapshot = try? app.snapshot()
+            captureEnd = ProcessInfo.processInfo.systemUptime
+            guard captureEnd <= deadline else { break }
+            if let snapshot { target = t14NativeSelectAllTarget(in: snapshot) }
         }
-        try t14Require(actionIsReady && ProcessInfo.processInfo.systemUptime <= deadline, "native-select-all-menu-action")
-        action.tap()
-        let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
+        if target == nil || ProcessInfo.processInfo.systemUptime > deadline {
+            let diagnostic = XCTAttachment(string: "observations=\(observations); last-capture=\(captureStart)...\(captureEnd); deadline=\(deadline); unique-target=\(target != nil)")
+            diagnostic.name = "T14 native Select All readiness failure timing"
+            diagnostic.lifetime = .keepAlways
+            add(diagnostic)
+        }
+        try t14Require(target != nil && ProcessInfo.processInfo.systemUptime <= deadline,
+            "native-select-all-menu-action")
+        let confirmedTarget = try XCTUnwrap(target)
+        let coordinate = app.coordinate(withNormalizedOffset: confirmedTarget.offset)
+        let tapStarted = ProcessInfo.processInfo.systemUptime
+        try t14Require(tapStarted <= deadline, "native-select-all-menu-action-deadline-before-tap")
+        coordinate.tap()
+        let tapReturned = ProcessInfo.processInfo.systemUptime
+        let selectionDeadline = tapReturned + 5
+        let evidence = XCTAttachment(string: "role=\(confirmedTarget.role); label=Select All; window=\(confirmedTarget.window); menu=\(confirmedTarget.menu); action=\(confirmedTarget.action); observations=\(observations); capture=\(captureStart)...\(captureEnd); deadline=\(deadline); tap=\(tapStarted)...\(tapReturned)")
+        evidence.name = "T14 unique native Select All target and one tap"
+        evidence.lifetime = .keepAlways
+        add(evidence)
         for sample in 0..<4 {
             guard ProcessInfo.processInfo.systemUptime < selectionDeadline else { break }
             let native = try t14Observe("after-native-select-all-\(sample)")
@@ -994,6 +1015,66 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             }
         }
         try t14Require(false, "native-select-all-full-range")
+    }
+
+    private struct T14NativeMenuTarget {
+        let role: XCUIElement.ElementType
+        let window: CGRect
+        let menu: CGRect
+        let action: CGRect
+        let offset: CGVector
+    }
+
+    private func t14NativeSelectAllTarget(in root: XCUIElementSnapshot) -> T14NativeMenuTarget? {
+        func validFrame(_ frame: CGRect) -> Bool {
+            frame.width > 0 && frame.height > 0
+                && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+        }
+        let rootFrame = root.frame
+        guard root.elementType == .application, validFrame(rootFrame) else { return nil }
+        var windows: [CGRect] = []
+        var menus: [CGRect] = []
+        var actions: [(node: XCUIElementSnapshot, window: Int, menu: Int?)] = []
+        var pending: [(node: XCUIElementSnapshot, window: Int?, menu: Int?)] = [(root, nil, nil)]
+        var visited = 0
+        while let entry = pending.popLast() {
+            visited += 1
+            guard visited <= 1_024 else { return nil }
+            let node = entry.node
+            var window = entry.window
+            var menu = entry.menu
+            if node.elementType == .window {
+                window = windows.count
+                windows.append(node.frame)
+                menu = nil
+            } else if node.elementType == .collectionView || node.elementType == .menu {
+                menu = menus.count
+                menus.append(node.frame)
+            }
+            if let window, node.elementType == .menuItem || node.elementType == .button {
+                actions.append((node, window, menu))
+            }
+            pending.append(contentsOf: node.children.map { ($0, window, menu) })
+        }
+        let matches = actions.filter { $0.node.label == "Select All" }
+        guard matches.count == 1, let match = matches.first, match.node.isEnabled,
+              let menuIndex = match.menu else { return nil }
+        let windowFrame = windows[match.window]
+        let menuFrame = menus[menuIndex]
+        let actionFrame = match.node.frame
+        let center = CGPoint(x: actionFrame.midX, y: actionFrame.midY)
+        let editActions: Set<String> = ["Select", "Copy", "Cut", "Paste", "AutoFill"]
+        guard validFrame(windowFrame), validFrame(menuFrame), validFrame(actionFrame),
+              rootFrame.contains(actionFrame), windowFrame.contains(actionFrame), menuFrame.contains(actionFrame),
+              actions.contains(where: { $0.window == match.window && $0.menu == menuIndex
+                  && editActions.contains($0.node.label) && validFrame($0.node.frame)
+                  && menuFrame.contains($0.node.frame) }),
+              !actions.contains(where: { $0.window == match.window && $0.node.label != "Select All"
+                  && validFrame($0.node.frame) && $0.node.frame.contains(center) }) else { return nil }
+        return T14NativeMenuTarget(role: match.node.elementType, window: windowFrame,
+            menu: menuFrame, action: actionFrame,
+            offset: CGVector(dx: (center.x - rootFrame.minX) / rootFrame.width,
+                             dy: (center.y - rootFrame.minY) / rootFrame.height))
     }
 
     private func t14ScrollRoundTrip(_ field: XCUIElement, expected: String, stage: String) throws -> Bool {
