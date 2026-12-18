@@ -6596,8 +6596,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
                 let measuresOptionsTransition = route == "options" && language == "es"
                     && maximumFont && theme == "dark" && state == "action"
-                let observesInventoryTransition = route == "inventory" && (state == "recovery"
-                    || (language == "it" && maximumFont && theme == "dark" && state == "action"))
+                // Always use the current unique native Inventory control; a rebuilt bar can make
+                // the generic selected predicate wait on an unrelated full hierarchy capture.
+                let observesInventoryTransition = route == "inventory"
                 // Keyboard dismissal may rebuild the bar. Read the selected state
                 // from the current exact-label row rather than the pre-tap element.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
