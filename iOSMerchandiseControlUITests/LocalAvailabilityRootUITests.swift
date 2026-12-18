@@ -1889,7 +1889,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     dragDistance = min(dragDistance, max(36, abs(frame.midY - midpoint) / 2))
                 }
                 observations.append("capture-start=\(captureStarted); capture-end=\(captureFinished); field=\(String(describing: frame)); viewport=\(viewport); upper=\(upper); lower=\(lower); inside=\(inside); hit=\(hit); hit-end=\(ProcessInfo.processInfo.systemUptime); deadline=\(deadline); drags=\(drags); target-above=\(targetIsAbove); distance=\(dragDistance)")
-                if inside, hit, ProcessInfo.processInfo.systemUptime < deadline { return }
+                if inside {
+                    if hit, ProcessInfo.processInfo.systemUptime < deadline { return }
+                    // The field is already in the usable viewport. Re-observe the
+                    // current native hit point within the same deadline before moving it.
+                    continue
+                }
                 guard drags < 5, ProcessInfo.processInfo.systemUptime < deadline else { break }
                 let startY = targetIsAbove ? upper : lower
                 let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
@@ -6721,9 +6726,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 cells[index]["screenshotAttachment"] = screenshotName; cells[index]["axAttachment"] = axName
                 cells[index]["keyboardCount"] = app.keyboards.count
                 cells[index]["lastRowHitTargetLabelJudgment"] = "PENDING_NATIVE_REVIEW"
-                if state == "action", maximumFont, theme == "dark", route == "options" {
+                if state == "action", maximumFont, route == "options" {
                     let themeName = groupID + " " + id + " selected theme badge"
-                    try t18ExerciseSelectedOptionsThemeBadge(language: language, attachmentName: themeName)
+                    try t18ExerciseSelectedOptionsThemeBadge(language: language, theme: theme, attachmentName: themeName)
                     cells[index]["selectedThemeBadgeAttachment"] = themeName
                 }
                 if state == "action", ["es", "it", "zh"].contains(language), maximumFont, theme == "dark",
@@ -7119,20 +7124,33 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         throw T18Stop(stage: "inventory-tab-not-selected")
     }
 
-    private func t18ExerciseSelectedOptionsThemeBadge(language: String, attachmentName: String) throws {
-        let labelsByLanguage: [String: (title: String, badge: String, subtitle: String)] = [
-            "en": ("Dark", "Current", "Dark background, easier on the eyes indoors or at night."),
-            "it": ("Scuro", "Attuale", "Sfondo scuro, più riposante al chiuso o di sera."),
-            "es": ("Oscuro", "Actual", "Fondo oscuro, más cómodo por la noche o en interiores."),
-            "zh": ("深色", "当前", "深色背景，夜间或室内更舒适。")
+    private func t18ExerciseSelectedOptionsThemeBadge(language: String, theme: String, attachmentName: String) throws {
+        let labelsByLanguageAndTheme: [String: (title: String, badge: String, subtitle: String)] = [
+            "en.dark": ("Dark", "Current", "Dark background, easier on the eyes indoors or at night."),
+            "en.light": ("Light", "Current", "Light background, ideal in very bright environments."),
+            "it.dark": ("Scuro", "Attuale", "Sfondo scuro, più riposante al chiuso o di sera."),
+            "it.light": ("Chiaro", "Attuale", "Sfondo chiaro, ideale in ambienti molto illuminati."),
+            "es.dark": ("Oscuro", "Actual", "Fondo oscuro, más cómodo por la noche o en interiores."),
+            "es.light": ("Claro", "Actual", "Fondo claro, ideal en entornos muy iluminados."),
+            "zh.dark": ("深色", "当前", "深色背景，夜间或室内更舒适。"),
+            "zh.light": ("浅色", "当前", "浅色背景，适合光线很强的环境。")
         ]
-        let labels = try XCTUnwrap(labelsByLanguage[language])
+        let labels = try XCTUnwrap(labelsByLanguageAndTheme[language + "." + theme])
         let matchingRows = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS %@",
             labels.title, labels.badge, labels.subtitle))
         let row = matchingRows.element
         try t18Seek(row, stage: "selected-theme-row-not-reachable", requiresFullVisibility: true, pageWhenUnrealized: true)
         try t18Require(matchingRows.count == 1 && row.isSelected && row.isHittable && row.isEnabled,
             "selected-theme-row-not-uniquely-selected-and-reachable")
+        // Native combined accessibility label must announce title, selection badge and explanation
+        // in that order. Localized separator punctuation is owned by the platform.
+        let rowLabel = row.label
+        guard let titleRange = rowLabel.range(of: labels.title, options: .anchored),
+              let badgeRange = rowLabel.range(of: labels.badge, range: titleRange.upperBound..<rowLabel.endIndex),
+              let subtitleRange = rowLabel.range(of: labels.subtitle, range: badgeRange.upperBound..<rowLabel.endIndex),
+              subtitleRange.upperBound == rowLabel.endIndex else {
+            throw T18Stop(stage: "selected-theme-native-label-order")
+        }
         let title = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.title))
         let badge = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.badge))
         let subtitle = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.subtitle))
@@ -7153,7 +7171,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         screenshot.name = attachmentName; screenshot.lifetime = .keepAlways; add(screenshot)
         let ax = XCTAttachment(string: app.debugDescription)
         ax.name = attachmentName + " AX"; ax.lifetime = .keepAlways; add(ax)
-        print("TASK146_T18_THEME_BADGE_LAYOUT \(language) title=\(titleFrame) badge=\(badgeFrame) subtitle=\(subtitleFrame) row=\(rowFrame)")
+        print("TASK146_T18_THEME_BADGE_LAYOUT \(language) \(theme) title=\(titleFrame) badge=\(badgeFrame) subtitle=\(subtitleFrame) row=\(rowFrame)")
     }
 
     private func t18ExercisePrivacyDetails(language: String, route: String, attachmentName: String) throws {
