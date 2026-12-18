@@ -6714,6 +6714,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 cells[index]["screenshotAttachment"] = screenshotName; cells[index]["axAttachment"] = axName
                 cells[index]["keyboardCount"] = app.keyboards.count
                 cells[index]["lastRowHitTargetLabelJudgment"] = "PENDING_NATIVE_REVIEW"
+                if state == "action", maximumFont, theme == "dark", route == "options" {
+                    let themeName = groupID + " " + id + " selected theme badge"
+                    try t18ExerciseSelectedOptionsThemeBadge(language: language, attachmentName: themeName)
+                    cells[index]["selectedThemeBadgeAttachment"] = themeName
+                }
                 if state == "action", ["es", "it", "zh"].contains(language), maximumFont, theme == "dark",
                    route == "history" || route == "database" {
                     let revealedName = groupID + " " + id + " privacy details revealed"
@@ -6924,7 +6929,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
          "zh": ["库存", "历史", "数据库", "选项"]][language]!
     }
     private func t18Seek(_ element: XCUIElement, stage: String, requiresFullVisibility: Bool = false,
-                         allowsVisibleStaticText: Bool = false) throws {
+                         allowsVisibleStaticText: Bool = false, pageWhenUnrealized: Bool = false) throws {
         var observations: [String] = []
         defer {
             let evidence = XCTAttachment(string: observations.joined(separator: "\n"))
@@ -6959,7 +6964,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let top = max(window.minY, app.navigationBars.firstMatch.frame.maxY) + 8
             let bottom = min(window.maxY, app.tabBars.firstMatch.frame.minY) - 8
             try t18Require(bottom > top, stage)
-            var movement: CGFloat = -160
+            // Some lower Settings rows are not realized until the preceding sections are scrolled.
+            // Use one measured viewport-length drag when that caller seeks a distant row.
+            var movement: CGFloat = pageWhenUnrealized ? -(bottom - top) * 0.90 : -160
             if element.exists {
                 // A full-screen swipe can carry the row past the navigation
                 // bar. Reveal it in either direction through bounded gestures.
@@ -7103,6 +7110,43 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
         }
         throw T18Stop(stage: "inventory-tab-not-selected")
+    }
+
+    private func t18ExerciseSelectedOptionsThemeBadge(language: String, attachmentName: String) throws {
+        let labelsByLanguage: [String: (title: String, badge: String, subtitle: String)] = [
+            "en": ("Dark", "Current", "Dark background, easier on the eyes indoors or at night."),
+            "it": ("Scuro", "Attuale", "Sfondo scuro, più riposante al chiuso o di sera."),
+            "es": ("Oscuro", "Actual", "Fondo oscuro, más cómodo por la noche o en interiores."),
+            "zh": ("深色", "当前", "深色背景，夜间或室内更舒适。")
+        ]
+        let labels = try XCTUnwrap(labelsByLanguage[language])
+        let matchingRows = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS %@",
+            labels.title, labels.badge, labels.subtitle))
+        let row = matchingRows.element
+        try t18Seek(row, stage: "selected-theme-row-not-reachable", requiresFullVisibility: true, pageWhenUnrealized: true)
+        try t18Require(matchingRows.count == 1 && row.isSelected && row.isHittable && row.isEnabled,
+            "selected-theme-row-not-uniquely-selected-and-reachable")
+        let title = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.title))
+        let badge = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.badge))
+        let subtitle = row.staticTexts.matching(NSPredicate(format: "label == %@", labels.subtitle))
+        try t18Require(title.count == 1 && badge.count == 1 && subtitle.count == 1,
+            "selected-theme-title-badge-or-subtitle-not-unique")
+        let titleFrame = title.element.frame
+        let badgeFrame = badge.element.frame
+        let subtitleFrame = subtitle.element.frame
+        let rowFrame = row.frame
+        // The selected badge uses a smaller dynamic text style than the title. At the maximum
+        // category it must occupy one line below the title and leave the explanation unobscured.
+        try t18Require(titleFrame.height > 0 && badgeFrame.height > 0
+            && badgeFrame.height <= titleFrame.height && badgeFrame.minY >= titleFrame.maxY
+            && subtitleFrame.minY >= badgeFrame.maxY && rowFrame.contains(badgeFrame)
+            && rowFrame.contains(titleFrame) && rowFrame.contains(subtitleFrame),
+            "selected-theme-badge-wrapped-or-overlapping")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = attachmentName; screenshot.lifetime = .keepAlways; add(screenshot)
+        let ax = XCTAttachment(string: app.debugDescription)
+        ax.name = attachmentName + " AX"; ax.lifetime = .keepAlways; add(ax)
+        print("TASK146_T18_THEME_BADGE_LAYOUT \(language) title=\(titleFrame) badge=\(badgeFrame) subtitle=\(subtitleFrame) row=\(rowFrame)")
     }
 
     private func t18ExercisePrivacyDetails(language: String, route: String, attachmentName: String) throws {

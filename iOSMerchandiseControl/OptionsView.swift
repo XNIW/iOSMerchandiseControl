@@ -2584,16 +2584,25 @@ struct SectionHeader: View {
 // MARK: - Riga singola “radio” con descrizione
 
 struct OptionRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let title: String
     let subtitle: String?
     let isSelected: Bool
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
+        let usesAccessibilityStack = dynamicTypeSize.isAccessibilitySize
+        let rowLayout = usesAccessibilityStack
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        let headingLayout = usesAccessibilityStack
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 6))
+        return Button(action: action) {
+            rowLayout {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    headingLayout {
                         Text(title)
                             .font(.body)
                             .fontWeight(isSelected ? .semibold : .regular)
@@ -2601,6 +2610,7 @@ struct OptionRow: View {
                         if isSelected {
                             Text(L("options.option.current"))
                                 .font(.caption2)
+                                .fixedSize(horizontal: false, vertical: usesAccessibilityStack)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(
@@ -2617,12 +2627,14 @@ struct OptionRow: View {
                     }
                 }
 
-                Spacer()
+                if !usesAccessibilityStack { Spacer() }
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     // Altro fix: usiamo Color.accentColor / Color.secondary
                     .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .frame(maxWidth: usesAccessibilityStack ? .infinity : nil, alignment: .trailing)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
