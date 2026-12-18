@@ -1136,9 +1136,6 @@ jobs:
           - {shard: ui-t18-es, product_shard: ui-core}
           - {shard: ui-core, product_shard: ui-core}
           - {shard: ui-core-continuation, product_shard: ui-core}
-          - {shard: ui-t18-it, product_shard: ui-core}
-          - {shard: ui-t18-en, product_shard: ui-core}
-          - {shard: ui-t18-zh, product_shard: ui-core}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
@@ -1161,10 +1158,31 @@ jobs:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
 
+  isolated-language-xctest:
+    # The timing lane has completed. Reuse that quota for the remaining
+    # languages while the primary UI lane finishes the core scenarios.
+    # A timing test failure leaves independently executable languages eligible.
+    name: XCTest (${{ matrix.shard }})
+    needs: [isolated-xctest-build, isolated-timing-xctest, product-images]
+    if: ${{ !cancelled() && needs.isolated-xctest-build.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {shard: ui-t18-it, product_shard: ui-core}
+          - {shard: ui-t18-en, product_shard: ui-core}
+          - {shard: ui-t18-zh, product_shard: ui-core}
+    env:
+      TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
+    steps: *native_xctest_steps
+
   product-images-release:
-    # Release uses the free UI lane after all core/language consumers finish.
-    # Keep the timing lane independent so B2 can be recovered on the same run.
-    needs: [product-images, isolated-timing-build, isolated-xctest]
+    # Release follows the language lane, which follows the timing consumers.
+    # At most the independent primary UI lane can still be active.
+    needs: [product-images, isolated-timing-build, isolated-timing-xctest, isolated-language-xctest]
     if: *run_complete_native
     runs-on: macos-26
     timeout-minutes: 75
@@ -1189,7 +1207,7 @@ jobs:
       ${{ always() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
           inputs.task146_t17_candidate_release != true &&
           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
-    needs: [product-images, isolated-xctest, isolated-xctest-build, isolated-timing-xctest, isolated-timing-build, product-images-release]
+    needs: [product-images, isolated-xctest, isolated-xctest-build, isolated-timing-xctest, isolated-timing-build, isolated-language-xctest, product-images-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
