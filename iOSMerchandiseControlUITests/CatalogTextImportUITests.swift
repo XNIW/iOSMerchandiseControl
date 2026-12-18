@@ -177,34 +177,59 @@ final class CatalogTextImportUITests: XCTestCase {
             format: "identifier == %@ AND label == %@", "plus", "New product"))
         let newProductButton = newProductQuery.element
         var admitted = false
+        var duplicate = false
         var observations: [String] = []
-        defer {
+
+        // The native toolbar is absent while the controlled baseline prepares.
+        // Sample immediately when it is already visible; otherwise let XCTest
+        // schedule further native reads instead of flooding the app with queries.
+        func observeAdmission() -> Bool {
+            if duplicate || admitted { return true }
+            let countStarted = ProcessInfo.processInfo.systemUptime
+            guard countStarted < admissionDeadline else { return true }
+            let matches = newProductQuery.count
+            let countFinished = ProcessInfo.processInfo.systemUptime
+            let hitStarted = ProcessInfo.processInfo.systemUptime
+            let hitRead = matches == 1 && hitStarted < admissionDeadline
+            let hittable = hitRead && newProductButton.isHittable
+            let finished = ProcessInfo.processInfo.systemUptime
+            observations.append("start=\(countStarted - admissionStarted); finish=\(finished - admissionStarted); matches=\(matches); hittable=\(hittable); countFinish=\(countFinished - admissionStarted); hitRead=\(hitRead); hitStart=\(hitStarted - admissionStarted)")
+            duplicate = matches > 1
+            admitted = hittable && finished < admissionDeadline
+            return duplicate || admitted || finished >= admissionDeadline
+        }
+
+        let immediate = observeAdmission()
+        var waiterResult: XCTWaiter.Result?
+        if !immediate {
+            let predicate = NSPredicate { _, _ in observeAdmission() }
+            let expectation = XCTNSPredicateExpectation(predicate: predicate, object: nil)
+            let remaining = admissionDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                waiterResult = XCTWaiter.wait(for: [expectation], timeout: remaining)
+            }
+        }
+
+        func attachAdmission(result: String) {
+            observations.append("result=\(result); immediate=\(immediate); waiter=\(waiterResult.map { String($0.rawValue) } ?? "not-run")")
             let attachment = XCTAttachment(string: observations.joined(separator: "\n"))
             attachment.name = "Catalog New product native hit admission"
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-        while ProcessInfo.processInfo.systemUptime < admissionDeadline {
-            // The real toolbar is absent while the baseline is preparing.
-            // Count only this native role before resolving its unique hit point.
-            let queryStarted = ProcessInfo.processInfo.systemUptime
-            let matches = newProductQuery.count
-            guard matches <= 1 else {
-                XCTFail("New product toolbar control must be unique")
-                return
-            }
-            let hittable = matches == 1 && ProcessInfo.processInfo.systemUptime < admissionDeadline
-                && newProductButton.isHittable
-            let queryFinished = ProcessInfo.processInfo.systemUptime
-            observations.append("start=\(queryStarted - admissionStarted); finish=\(queryFinished - admissionStarted); matches=\(matches); hittable=\(hittable)")
-            if hittable && queryFinished < admissionDeadline {
-                admitted = true
-                break
-            }
+        if duplicate {
+            attachAdmission(result: "duplicate")
+            XCTFail("New product toolbar control must be unique")
+            return
         }
-        XCTAssertTrue(admitted && ProcessInfo.processInfo.systemUptime < admissionDeadline,
-            "New product must admit its native hit point within the existing five seconds")
+        guard admitted && (immediate || waiterResult == .completed)
+            && ProcessInfo.processInfo.systemUptime < admissionDeadline else {
+            attachAdmission(result: "not-admitted")
+            XCTFail("New product must admit its native hit point within the existing five seconds")
+            return
+        }
         newProductButton.tap()
+        attachAdmission(result: "admitted")
 
         let barcode = app.textFields["task141.product.barcode"]
         XCTAssertTrue(barcode.waitForExistence(timeout: 5))
