@@ -6554,8 +6554,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 try t18Require(releaseReady && ProcessInfo.processInfo.systemUptime < releaseDeadline,
                     "release-input-not-qualified-within-ready-window")
                 // The fixture still requires one full second of recognized
-                // pressing. Keep margin for native delivery of this one gesture.
-                release.press(forDuration: 1.5)
+                // pressing. The hosted input trace showed up to 0.72s before
+                // touch-down recognition, so allow that delivery latency in
+                // the duration of this one native press.
+                release.press(forDuration: 2.2)
                 do {
                     try t18Await("task145.seq6.safety-terminal", timeout: 30)
                 } catch {
