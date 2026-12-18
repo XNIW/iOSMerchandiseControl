@@ -6587,8 +6587,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 // Keyboard dismissal may rebuild the bar. Read the selected state
                 // from the current exact-label row rather than the pre-tap element.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
-                let tab = observesInventoryTransition
-                    ? selected.matching(identifier: "doc.on.doc").element : app.tabBars.buttons[titles[index]]
+                let tab: XCUIElement
+                if observesInventoryTransition {
+                    tab = selected.matching(identifier: "doc.on.doc").element
+                } else if route == "options" && !measuresOptionsTransition {
+                    tab = selected.matching(identifier: "gearshape").element
+                } else {
+                    tab = app.tabBars.buttons[titles[index]]
+                }
                 try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 if measuresOptionsTransition {
                     var timing: [String: Any] = [:]
@@ -6599,6 +6605,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectInventory(tab, label: titles[index], timing: &timing)
+                } else if route == "options" {
+                    var timing: [String: Any] = [:]
+                    defer { cells[index]["nativeTabSelection"] = timing }
+                    try t18SelectCurrentOptions(tab, label: titles[index], timing: &timing)
                 } else {
                     tab.tap()
                     let selectedPublication = XCTNSPredicateExpectation(
@@ -7013,6 +7023,34 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(keep.exists && keep.isHittable, "unexpected-modal-in-action-producer")
         keep.tap()
     }
+    private func t18SelectCurrentOptions(_ tab: XCUIElement, label: String,
+                                         timing: inout [String: Any]) throws {
+        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
+        tab.tap()
+        let tapReturned = ProcessInfo.processInfo.systemUptime
+        let deadline = tapReturned + 5
+        timing["tapReturnedUptime"] = tapReturned
+        timing["selectionDeadlineUptime"] = deadline
+        // The tab bar may be rebuilt after keyboard dismissal or selection.
+        // Re-read the unique exact native button in a fresh bar snapshot.
+        let tabBar = app.tabBars.element
+        var attempts = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            attempts += 1
+            let target = nativeTabTarget(label: label, identifier: "gearshape", in: tabBar)
+            let returned = ProcessInfo.processInfo.systemUptime
+            timing["selectionAttempts"] = attempts
+            timing["selectionReturnedUptime"] = returned
+            if target?.button.isSelected == true, returned <= deadline {
+                timing["selectionDriver"] = "unique-native-tab-bar-snapshot-selected"
+                return
+            }
+            let remaining = deadline - returned
+            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
+        }
+        throw T18Stop(stage: "options-tab-not-selected")
+    }
+
     private func t18SelectActionOptions(_ tab: XCUIElement, selected: XCUIElement,
                                         timing: inout [String: Any]) throws {
         // The native tap was delivered before the stall. Suppress only the
@@ -7341,7 +7379,7 @@ extension LocalAvailabilityRootUITests {
                         "tapDriver": coordinateIdentifier == nil ? "native-element-tap" : "native-tab-bar-coordinate"]
                     func snapshotForTap() -> (button: XCUIElementSnapshot?, offset: CGVector?) {
                         guard let coordinateIdentifier else { return (try? button.snapshot(), nil) }
-                        let target = t19NativeTabTarget(label: tab, identifier: coordinateIdentifier, in: tabBar)
+                        let target = nativeTabTarget(label: tab, identifier: coordinateIdentifier, in: tabBar)
                         return (target?.button, target?.offset)
                     }
                     func currentTabIsSelected() -> Bool {
@@ -7349,7 +7387,7 @@ extension LocalAvailabilityRootUITests {
                         // The coordinate driver already validates the exact native
                         // bar subtree. Use a fresh instance of that same proof after
                         // the tap, without resolving the entire selected Form.
-                        return t19NativeTabTarget(label: tab, identifier: coordinateIdentifier,
+                        return nativeTabTarget(label: tab, identifier: coordinateIdentifier,
                             in: tabBar)?.button.isSelected == true
                     }
                     // Presence and the pre-tap selected flag come from one
@@ -7497,7 +7535,7 @@ extension LocalAvailabilityRootUITests {
         }
     }
 
-    private func t19NativeTabTarget(label: String, identifier: String, in tabBar: XCUIElement)
+    private func nativeTabTarget(label: String, identifier: String, in tabBar: XCUIElement)
         -> (button: XCUIElementSnapshot, offset: CGVector)? {
         guard let bar = try? tabBar.snapshot(), bar.elementType == .tabBar else { return nil }
         let frame = bar.frame
