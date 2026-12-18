@@ -578,8 +578,22 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 try t14Require(name.exists && name.value as? String == draft, "segment-\(segment)-draft-before-input")
                 app.typeText("x")
                 try t14Require(name.value as? String == draft + "x", "segment-\(segment)-native-input-without-retap")
-                app.typeText(XCUIKeyboardKey.delete.rawValue)
-                try t14Require(name.value as? String == draft, "segment-\(segment)-native-delete-restores-draft")
+                // Use the focused editor's real on-screen backspace. The hosted
+                // raw delete character returned without changing the native field.
+                // One native key tap, with no refocus or second delete attempt.
+                let deleteKey = app.keyboards.descendants(matching: .key).matching(NSPredicate(
+                    format: "identifier == %@ AND label == %@", "delete", "delete")).element
+                try t14Require(deleteKey.isHittable, "segment-\(segment)-native-delete-key-reachable")
+                deleteKey.tap()
+                let restoredDraft = name.value as? String == draft
+                if !restoredDraft {
+                    let observer = app.otherElements.matching(identifier: "task145.t14.native-observation.editor").firstMatch
+                    let value = (try? observer.snapshot())?.rawValue as? String ?? "NOT_OBSERVED"
+                    let attachment = XCTAttachment(string: value.utf8.count <= 8192 ? value : "OBSERVATION_EXCEEDS_BOUND")
+                    attachment.name = "T14 native editor after rejected backspace segment \(segment)"
+                    attachment.lifetime = .keepAlways; add(attachment)
+                }
+                try t14Require(restoredDraft, "segment-\(segment)-native-delete-restores-draft")
                 if segment == 6 || segment == 16 || segment == 26 {
                     scrollMoved = try t14ScrollRoundTrip(name, expected: draft, stage: "segment-\(segment)") || scrollMoved
                 }
