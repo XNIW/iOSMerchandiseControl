@@ -330,6 +330,8 @@ struct EditProductView: View {
             }
         }
         .navigationTitle(existingProduct == nil ? L("product.title.new") : L("product.title.edit"))
+        // A rebuilt editor sheet must keep the same navigation geometry during a store cutover.
+        .navigationBarTitleDisplayMode(.inline)
         #if DEBUG
         .task144ControlledRootControls(inEditor: true)
         #endif
