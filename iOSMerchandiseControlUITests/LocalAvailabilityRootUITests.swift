@@ -970,21 +970,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(field.exists && field.isHittable && field.value as? String == expected, "native-select-all-target")
         field.press(forDuration: 1.1)
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        // The native edit menu may occupy a separate window. Resolve its
-        // actual action once from a fresh public hierarchy instead of asking
-        // XCTest to retry a broad descendant query and resolve its hit point.
-        var target: T14NativeMenuTarget?
-        var observations = 0
-        var captureStart = ProcessInfo.processInfo.systemUptime
-        var captureEnd = captureStart
-        while target == nil && ProcessInfo.processInfo.systemUptime < deadline {
-            captureStart = ProcessInfo.processInfo.systemUptime
-            observations += 1
-            let snapshot = try? app.snapshot()
-            captureEnd = ProcessInfo.processInfo.systemUptime
-            guard captureEnd <= deadline else { break }
-            if let snapshot { target = t14NativeSelectAllTarget(in: snapshot) }
-        }
+        let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: deadline)
         if target == nil || ProcessInfo.processInfo.systemUptime > deadline {
             let diagnostic = XCTAttachment(string: "observations=\(observations); last-capture=\(captureStart)...\(captureEnd); deadline=\(deadline); unique-target=\(target != nil)")
             diagnostic.name = "T14 native Select All readiness failure timing"
@@ -1017,7 +1003,26 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(false, "native-select-all-full-range")
     }
 
-    private struct T14NativeMenuTarget {
+    // The edit menu can occupy a separate window. Resolve the real action from
+    // a fresh public hierarchy within the caller's original absolute deadline.
+    private func observeNativeSelectAll(until deadline: TimeInterval)
+        -> (NativeSelectAllTarget?, Int, TimeInterval, TimeInterval) {
+        var target: NativeSelectAllTarget?
+        var observations = 0
+        var captureStart = ProcessInfo.processInfo.systemUptime
+        var captureEnd = captureStart
+        while target == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            captureStart = ProcessInfo.processInfo.systemUptime
+            observations += 1
+            let snapshot = try? app.snapshot()
+            captureEnd = ProcessInfo.processInfo.systemUptime
+            guard captureEnd <= deadline else { break }
+            if let snapshot { target = nativeSelectAllTarget(in: snapshot) }
+        }
+        return (target, observations, captureStart, captureEnd)
+    }
+
+    private struct NativeSelectAllTarget {
         let role: XCUIElement.ElementType
         let window: CGRect
         let menu: CGRect
@@ -1025,7 +1030,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let offset: CGVector
     }
 
-    private func t14NativeSelectAllTarget(in root: XCUIElementSnapshot) -> T14NativeMenuTarget? {
+    private func nativeSelectAllTarget(in root: XCUIElementSnapshot) -> NativeSelectAllTarget? {
         func validFrame(_ frame: CGRect) -> Bool {
             frame.width > 0 && frame.height > 0
                 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
@@ -1071,7 +1076,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                   && menuFrame.contains($0.node.frame) }),
               !actions.contains(where: { $0.window == match.window && $0.node.label != "Select All"
                   && validFrame($0.node.frame) && $0.node.frame.contains(center) }) else { return nil }
-        return T14NativeMenuTarget(role: match.node.elementType, window: windowFrame,
+        return NativeSelectAllTarget(role: match.node.elementType, window: windowFrame,
             menu: menuFrame, action: actionFrame,
             offset: CGVector(dx: (center.x - rootFrame.minX) / rootFrame.width,
                              dy: (center.y - rootFrame.minY) / rootFrame.height))
@@ -3384,6 +3389,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // The same four gestures also materialize a virtualized price row before
         // its existing five-second existence gate. No extra scroll loop is added.
         // No Name-only observation is reused for a price or history field.
+        var historyIdentifier: String?
+        var historyPlaceholder: String?
         for _ in 0..<4 {
             if !field.exists {
                 guard !historyTitle else { break }
@@ -3436,6 +3443,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let upper = max(viewport.minY + 24, controls.first.map { $0.maxY + 16 } ?? viewport.minY + 24)
             let lower = min(viewport.maxY - 24, applicationFrame.midY)
             guard lower > upper + frame.height else { throw NSError(domain: "Task145DomainUI", code: 4) }
+            if historyTitle {
+                historyIdentifier = targetIdentifier
+                historyPlaceholder = targetPlaceholder
+            }
             if field.isHittable, frame.minY >= upper, frame.maxY <= lower { break }
             let displacement = frame.midY - (upper + lower) / 2
             let travel = min(viewport.height * 0.5, max(-viewport.height * 0.5, displacement))
@@ -3452,26 +3463,69 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(feedbackUI ? historyFeedbackExists(keyboard, timeout: 5) : keyboard.waitForExistence(timeout: 5))
         let historyInputDeadline = historyTitle ? ProcessInfo.processInfo.systemUptime + 5 : nil
-        if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
-            field.press(forDuration: 1.1)
-            if let historyInputDeadline {
-                // Native focus can be active while the SwiftUI keyboard
-                // toolbar is between updates. Use the actual field menu.
-                let selectAll = app.descendants(matching: .any).matching(NSPredicate(format:
-                    "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
-                    XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
-                guard directNativeExists(selectAll, timeout: historyInputDeadline - ProcessInfo.processInfo.systemUptime),
-                      ProcessInfo.processInfo.systemUptime <= historyInputDeadline else {
+        if let historyInputDeadline {
+            let root = try app.snapshot()
+            guard let identifier = historyIdentifier else { throw NSError(domain: "Task145DomainUI", code: 2) }
+            var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
+            var fields: [(XCUIElementSnapshot, CGRect)] = []
+            var keyboardFrames: [CGRect] = []
+            var assistantFrames: [CGRect] = []
+            var visited = 0
+            while let (node, parentWindow) = pending.popLast() {
+                visited += 1
+                guard visited <= 1_024 else { throw NSError(domain: "Task145DomainUI", code: 2) }
+                let window = node.elementType == .window ? node.frame : parentWindow
+                if let window, node.elementType == .textField,
+                   identifier.isEmpty ? node.placeholderValue == historyPlaceholder : node.identifier == identifier {
+                    fields.append((node, window))
+                }
+                if node.elementType == .keyboard { keyboardFrames.append(node.frame) }
+                if node.identifier == "SystemInputAssistantView" { assistantFrames.append(node.frame) }
+                pending.append(contentsOf: node.children.map { ($0, window) })
+            }
+            let applicationFrame = root.frame
+            guard fields.count == 1, let (focused, windowFrame) = fields.first,
+                  keyboardFrames.count == 1, assistantFrames.count <= 1,
+                  focused.isEnabled,
+                  [applicationFrame, windowFrame, focused.frame, keyboardFrames[0]].allSatisfy({ frame in
+                      frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+                  }), applicationFrame.contains(focused.frame), windowFrame.contains(focused.frame),
+                  focused.frame.maxY <= keyboardFrames[0].minY,
+                  !assistantFrames.contains(where: { $0.intersects(focused.frame) }),
+                  ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                throw NSError(domain: "Task145DomainUI", code: 2)
+            }
+            if let current = focused.value as? String, !current.isEmpty, current != focused.placeholderValue {
+                let offset = CGVector(dx: (focused.frame.midX - applicationFrame.minX) / applicationFrame.width,
+                                      dy: (focused.frame.midY - applicationFrame.minY) / applicationFrame.height)
+                let coordinate = app.coordinate(withNormalizedOffset: offset)
+                guard ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                    throw NSError(domain: "Task145DomainUI", code: 2)
+                }
+                coordinate.press(forDuration: 1.1)
+                let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: historyInputDeadline)
+                defer {
+                    let diagnostic = XCTAttachment(string: "observations=\(observations); capture=\(captureStart)...\(captureEnd); deadline=\(historyInputDeadline); action=\(String(describing: target?.action))")
+                    diagnostic.name = "Task145 History native Select All readiness"
+                    diagnostic.lifetime = .keepAlways; add(diagnostic)
+                }
+                guard let target, ProcessInfo.processInfo.systemUptime <= historyInputDeadline else {
+                    throw NSError(domain: "Task145DomainUI", code: 2)
+                }
+                let selectAll = app.coordinate(withNormalizedOffset: target.offset)
+                guard ProcessInfo.processInfo.systemUptime <= historyInputDeadline else {
                     throw NSError(domain: "Task145DomainUI", code: 2)
                 }
                 selectAll.tap()
-            } else {
-                let selectAll = app.menuItems["Select All"].firstMatch
-                let selectAllButton = app.buttons["Select All"].firstMatch
-                if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
-                else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
-                else { throw NSError(domain: "Task145DomainUI", code: 2) }
+                field.typeText(XCUIKeyboardKey.delete.rawValue)
             }
+        } else if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
+            field.press(forDuration: 1.1)
+            let selectAll = app.menuItems["Select All"].firstMatch
+            let selectAllButton = app.buttons["Select All"].firstMatch
+            if selectAll.waitForExistence(timeout: 2) { selectAll.tap() }
+            else if selectAllButton.waitForExistence(timeout: 2) { selectAllButton.tap() }
+            else { throw NSError(domain: "Task145DomainUI", code: 2) }
             field.typeText(XCUIKeyboardKey.delete.rawValue)
         }
         let cleared = field.value as? String ?? ""
@@ -5562,8 +5616,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             stage: "C3-actual-qualified-A-cloud-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         let admittedSyncAX = sync.debugDescription
         // Search the admitted Form during the drag. The app-wide query still qualifies the revealed row.
-        try c3OptionsReveal(form.staticTexts.matching(summaryPredicate).firstMatch, form: form,
-            stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"], velocity: .slow, halfStepFraction: 0.45)
+        try c3OptionsRevealLocalProduct(form.staticTexts.matching(summaryPredicate).firstMatch, form: form,
+            stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         try scopeRequire(summary.waitForExistence(timeout: 10) && summaryRows.count == 1 && summary.isHittable,
             stage: "C3-actual-qualified-A-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         try c3RequireLocalSummaryValues(form,
@@ -5639,8 +5693,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try c3OptionsReveal(sync, form: returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"], velocity: .fast)
         try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable && !unavailable.exists,
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
-        try c3OptionsReveal(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
-            stage: "C3-return-A-local", downstream: ["qualified-summary-return"], velocity: .slow, halfStepFraction: 0.45)
+        try c3OptionsRevealLocalProduct(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
+            stage: "C3-return-A-local", downstream: ["qualified-summary-return"])
         let summaryDeadline = ProcessInfo.processInfo.systemUptime + 10
         let summaryReturned = summary.waitForExistence(timeout: max(0, summaryDeadline - ProcessInfo.processInfo.systemUptime))
         let returnedViewport = try c3OptionsViewport(returnedForm, stage: "C3-return-A-summary-viewport",
@@ -6327,6 +6381,29 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin, upward: true,
                 halfStepFraction: halfStepFraction, velocity: velocity)
         }
+    }
+    private func c3OptionsRevealLocalProduct(_ target: XCUIElement, form: XCUIElement,
+                                            stage: String, downstream: [String]) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        var drags = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let observation = try c3OptionsViewport(form, stage: stage, ordinal: drags,
+                deadline: deadline, collectContentAnchors: false, downstream: downstream)
+            if observation.localProductIsVisible {
+                if target.isHittable {
+                    try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
+                        stage: stage + "-traversal-deadline-at-target", downstream: downstream)
+                    return
+                }
+                continue
+            }
+            try scopeRequire(drags < 5 && ProcessInfo.processInfo.systemUptime < deadline,
+                stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
+            c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin, upward: true,
+                halfStepFraction: 0.45, velocity: .slow)
+            drags += 1
+        }
+        try scopeRequire(false, stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
     }
     private func c3OptionsTraverseAdministrativeForm(_ form: XCUIElement) throws {
         let downstream = ["explicit-return-A"]
