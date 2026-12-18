@@ -134,7 +134,7 @@ struct iOSMerchandiseControlApp: App {
                 Task144RootObservation.recordCachedCatalogPhase("early-cache-start")
                 #endif
                 controller.preferLocalReadDomain(initialTab == 2 ? .sessions : .catalog)
-                controller.startLocalBodyQualification(ownerUserID: owner)
+                controller.startLocalBodyQualification(ownerUserID: owner, allowsCachedStartupRead: true)
             }
             #if DEBUG
             Task144RootObservation.recordCachedCatalogPhase("early-cache-return")

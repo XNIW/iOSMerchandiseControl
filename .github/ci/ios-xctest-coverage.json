@@ -143,6 +143,7 @@
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testBackendCannotShrinkPageLimitIntoUnboundedRecoveryCalls",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testBatchOwnerHashMemoStillRejectsForeignAndDuplicateBaselineRecords",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testBeginningRecoveryProgressCannotResurrectTerminalRunFromSynchronousObserver",
+        "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testCachedReadPublicationIsRevocableScopedAndNeverGrantsWriterAuthority",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testCancellationDuringPagesPreservesOldStoreAndDurableRecoveryJournal",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testCanonicalNumericPrefixProductsRecoverAcrossPersistedVerificationBatch",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testChangedRemoteBodyPreservesLocalIntentAsConflictAndKeepsUntouchedRemoteFields",
@@ -2399,7 +2400,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2117 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard.",
+  "source": "Runtime discovery must match all 2118 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",

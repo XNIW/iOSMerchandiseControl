@@ -676,6 +676,13 @@ struct ContentView: View {
         let showsDatabase = selectedTab == 1 || openedTabs.contains(1)
         let showsHistory = selectedTab == 2 || openedTabs.contains(2)
         let catalogAvailable = !hidesBusinessData || ((showsInventory || showsDatabase) && canReadLocalDomain(.catalog))
+        #if DEBUG
+        let _ = {
+            if catalogAvailable, showsDatabase {
+                Task144RootObservation.recordCachedCatalogRowStage("content-catalog-authorized")
+            }
+        }()
+        #endif
         // A newly opened domain uses its lightweight privacy screen until
         // the first read proof. Keep its stack stable after it has appeared.
         TabView(selection: selectedTabBinding) {

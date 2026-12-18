@@ -1650,6 +1650,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     private let defaults: UserDefaults
     private var presentationBoundaryObserver: ((String) -> Void)?
     private var localBodyQualificationTask: Task<Bool, Never>?
+    private var cachedReadPublication: Task126CachedReadPublication?
     private var durableQualificationRefreshTask: Task<Void, Never>?
     private var manifestQualificationID: UUID?
     private var manifestQualificationRequested = false
@@ -1659,9 +1660,21 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     #if DEBUG
     private var rootQualificationObservationTicket: UInt64 = 0
     // Tests hold the real detached readback before its existing publication guards.
-    var localBodyQualificationBeforePublicationForTesting: (@MainActor () async -> Void)?
+    var localBodyQualificationBeforePublicationForTesting: (@MainActor () async -> Void)? {
+        didSet {
+            if localBodyQualificationBeforePublicationForTesting != nil, revokeCachedReadPublication() {
+                localBodyQualificationRevision &+= 1
+            }
+        }
+    }
     var localBodyQualificationDidEnterForTesting: (@MainActor () -> Void)?
-    var localBodyQualificationBeforeDomainForTesting: (@MainActor @Sendable (Task126LocalReadDomain) async throws -> Void)?
+    var localBodyQualificationBeforeDomainForTesting: (@MainActor @Sendable (Task126LocalReadDomain) async throws -> Void)? {
+        didSet {
+            if localBodyQualificationBeforeDomainForTesting != nil, revokeCachedReadPublication() {
+                localBodyQualificationRevision &+= 1
+            }
+        }
+    }
     private(set) var localBodyFullReadbackCountForTesting = 0
     private(set) var localBodyPhysicalReuseCountForTesting = 0
     private(set) var localBodyPhysicalSealCountForTesting = 0
@@ -1831,8 +1844,18 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         }
     }
 
+    @discardableResult
+    private func revokeCachedReadPublication() -> Bool {
+        let withdrewProof = cachedReadPublication?.revoke() ?? false
+        cachedReadPublication = nil
+        return withdrewProof
+    }
+
+    isolated deinit { cachedReadPublication?.revoke() }
+
     private func finishManifestQualification(_ identity: UUID, published: Bool, cancelled: Bool) {
         guard manifestQualificationID == identity else { return }
+        revokeCachedReadPublication()
         manifestQualificationID = nil
         manifestQualificationStartedOwner = nil
         localBodyQualificationRevision &+= 1
@@ -1884,7 +1907,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         }
     }
 
-    func startLocalBodyQualification(ownerUserID: UUID? = nil, refreshingDurableProof: Bool = false) {
+    func startLocalBodyQualification(ownerUserID: UUID? = nil, refreshingDurableProof: Bool = false,
+                                     allowsCachedStartupRead: Bool = false) {
         guard let repository else {
             #if DEBUG
             Task144RootObservation.record("body-start", "branch.repository-absent", callsite: "SyncStoreGeneration.startLocalBodyQualification")
@@ -1927,6 +1951,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         let retiringQualificationNotStarted = manifestQualificationLaunch.map {
             $0.id == manifestQualificationID && !$0.started && !$0.drainsPredecessor
         } ?? false
+        let withdrewCachedReads = revokeCachedReadPublication()
         retiringQualification?.cancel()
         let captured = active
         let container = captured.container
@@ -1962,7 +1987,22 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         manifestQualificationOwner = ownerUserID
         #if DEBUG
         if Task144RootObservation.enabled { rootQualificationObservationTicket &+= 1 }
+        let earlyMemoPublicationAllowed = localBodyQualificationBeforePublicationForTesting == nil
+            && localBodyQualificationBeforeDomainForTesting == nil
+        #else
+        let earlyMemoPublicationAllowed = true
         #endif
+        // The worker can admit only local read capabilities, tied to this
+        // attempt and the existing lease. The complete writer proof stays on
+        // the original MainActor publication path.
+        let earlyMemoPublication: Task126CachedReadPublication?
+        if allowsCachedStartupRead, !hasCurrentBodyProof, earlyMemoPublicationAllowed, let ownerUserID {
+            earlyMemoPublication = Task126CachedReadPublication(ownerUserID: ownerUserID, defaults: defaults,
+                admissionGeneration: Task126OwnerStoreGate.localBodyProofAdmissionGeneration())
+        } else {
+            earlyMemoPublication = nil
+        }
+        cachedReadPublication = earlyMemoPublication
         // Initial local reads depend on this qualification. Preserve the caller's
         // priority for maintenance of a store whose body proof is already current.
         let foregroundQualificationPriority: TaskPriority? = hasCurrentBodyProof ? nil : .userInitiated
@@ -2019,6 +2059,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                 SyncStoreGenerationController.qualificationLogger.notice("populated-qualification-cost kind.qualification start_ns.\(qualificationCostStartNS, privacy: .public) elapsed_ns.\(elapsed, privacy: .public) attempts.\(qualificationCostAttempts, privacy: .public) cancelled.\(Task.isCancelled, privacy: .public)")
 #endif
 // TASK145_COST39_END qualification-terminal
+                earlyMemoPublication?.revoke()
                 self?.finishManifestQualification(identity, published: published, cancelled: Task.isCancelled)
             }
             // Publish the new owner's task immediately, but wait for the old
@@ -2128,6 +2169,27 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         if reused, physicalBefore != physicalAfter {
                             throw ShopSyncRecoveryContractError.checkpointChanged
                         }
+                        if let earlyMemoPublication, earlyMemoPublication.isCurrent,
+                           let reuseToken, let verified = physicalAfter {
+                            // Both complete authenticated snapshots agreed. Check
+                            // the latest protected binding and physical bytes a
+                            // final time under the same current read lease.
+                            // Contention or a revoked permit simply leaves the
+                            // original MainActor publication to decide admission.
+                            let accepted = LocalCatalogPhysicalProofStore.withLatestBinding(reuseToken) {
+                                Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
+                                    publication: earlyMemoPublication, fence: after) {
+                                    (try? repository.capturePhysicalBodyProof(for: captured, fence: after)) == verified
+                                        && LocalCatalogPhysicalProofStore.capsuleStillMatches(reuseToken,
+                                            capsuleURL: repository.physicalBodyProofURL)
+                                }
+                            }
+                            #if DEBUG
+                            if accepted { Task144RootObservation.recordCachedCatalogRowStage("memo-read-authority") }
+                            #else
+                            _ = accepted
+                            #endif
+                        }
                         let sealCandidate = !reused && physicalBefore == physicalAfter ? physicalAfter : nil
 // TASK145_PHYSICAL_FRONTIER_BEGIN eligibility
 #if DEBUG
@@ -2176,7 +2238,14 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                     }
                 }
                 do {
-                    let readback = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                    let readback = try await withTaskCancellationHandler { try await work.value } onCancel: {
+                        earlyMemoPublication?.revoke()
+                        work.cancel()
+                    }
+                    // The provisional read capability belongs only to the
+                    // pending worker result. Withdraw it before the complete
+                    // publication decision, including every possible retry.
+                    let withdrewProvisionalReads = earlyMemoPublication?.revoke() ?? false
                     #if DEBUG
                     Task144RootObservation.recordCachedCatalogPhase("readback-resumed")
                     #endif
@@ -2297,6 +2366,11 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         ? "registered-container-or-current-physical-fence"
                         : firstPublicationFailure)
                     if cachedReadsPublished { return false }
+                    if withdrewProvisionalReads, self.manifestQualificationID == identity {
+                        // The failed complete publication may retry asynchronously.
+                        // Withdraw the stale read presentation before that await.
+                        self.localBodyQualificationRevision &+= 1
+                    }
                 } catch {
                     let failure = error as? LocalBodyQualificationReadbackFailure
                     let underlying = failure?.underlying ?? error
@@ -2323,6 +2397,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         // An immediate body may complete and synchronously request a successor.
         // Never overwrite that successor's handle with this older result.
         if manifestQualificationLaunch?.id == identity { localBodyQualificationTask = task }
+        if withdrewCachedReads { localBodyQualificationRevision &+= 1 }
     }
 
     /// Presentation-only admission for a physically empty first bootstrap.
@@ -2491,6 +2566,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
             accepted = true; branch = "existing-empty-proof-admitted"
             return
         }
+        revokeCachedReadPublication()
         localBodyQualificationTask?.cancel()
         emptyRootProof = nil
         let captured = active
@@ -2604,6 +2680,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
             return
         }
         if permitsScopedEmptyRoot(ownerUserID: ownerUserID) { return }
+        revokeCachedReadPublication()
         localBodyQualificationTask?.cancel()
         emptyRootProof = nil
         let captured = active
@@ -2824,6 +2901,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
             manifestQualificationRequested = false
             manifestQualificationOwner = nil
             emptyPublicationSuccessorBudget = 0
+            revokeCachedReadPublication()
             localBodyQualificationTask?.cancel()
             localBodyQualificationTask = nil
             // Never roll back to the retired container after the durable

@@ -767,6 +767,27 @@ nonisolated enum Task126OwnerStoreGate {
         }
     }
 
+    /// Opportunistically admit read-only capabilities from an authenticated
+    /// cache hit. The worker already holds the latest-binding key lock. Never
+    /// wait for the lease here: finalization can hold the lease while sealing
+    /// that same key. The regular MainActor publication remains the fallback.
+    static func acceptCachedLocalReadProofs(container: ModelContainer,
+                                            manifest: SyncStoreGenerationManifest,
+                                            publication: Task126CachedReadPublication,
+                                            fence: SyncStoreActiveMutationFence,
+                                            validatingCurrentPhysicalProof: () -> Bool) -> Bool {
+        leaseStore.tryWithCurrentLease { generation in
+            guard generation == publication.admissionGeneration,
+                  !Task.isCancelled,
+                  leaseStore.activeManifestWithLeaseHeld(container) == manifest,
+                  validatingCurrentPhysicalProof(),
+                  permitsSameScopeLocalAuthorityWithLeaseHeld(modelContainer: container,
+                    ownerUserID: publication.ownerUserID, defaults: publication.defaults) else { return false }
+            return leaseStore.acceptCachedLocalReadProofsWithLeaseHeld(container,
+                generation: generation, fence: fence, publication: publication)
+        } ?? false
+    }
+
     /// An unchanged local domain readback may outlive a same-scope resolver
     /// refresh. Recheck its current authority and physical fence under the
     /// current lease; this grants neither a complete body proof nor a writer.
@@ -975,6 +996,46 @@ nonisolated enum Task126LocalReadDomain: Hashable, Sendable {
     case catalog, sessions, priceHistory
 }
 
+/// A short-lived read-only publication for one running cached qualification.
+/// UserDefaults supports concurrent reads; the mutable permit has its own lock.
+/// Revocation never acquires the store lease or the physical-proof key lock.
+nonisolated final class Task126CachedReadPublication: @unchecked Sendable {
+    let ownerUserID: UUID
+    let defaults: UserDefaults
+    let admissionGeneration: UInt64
+    private let lock = NSLock()
+    private var current = true
+    private var published = false
+
+    init(ownerUserID: UUID, defaults: UserDefaults, admissionGeneration: UInt64) {
+        self.ownerUserID = ownerUserID
+        self.defaults = defaults
+        self.admissionGeneration = admissionGeneration
+    }
+
+    var isCurrent: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return current
+    }
+
+    @discardableResult
+    func revoke() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let withdrewProof = current && published
+        current = false
+        return withdrewProof
+    }
+
+    /// Called only under the store lease; cancellation never takes that lease.
+    func publishIfCurrent(_ publish: () -> Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard current, !Task.isCancelled else { return false }
+        let accepted = publish()
+        if accepted { published = true }
+        return accepted
+    }
+}
+
 private nonisolated final class Task126AutomaticScopeLeaseStore: @unchecked Sendable {
     enum LocalMutationContainerState {
         case active
@@ -990,7 +1051,8 @@ private nonisolated final class Task126AutomaticScopeLeaseStore: @unchecked Send
         var localBodyFenceProvider: (@Sendable () -> SyncStoreActiveMutationFence?)?
         var invalidateDurableProof: (@Sendable () throws -> Void)?
         var didCommit: (@Sendable (UUID?) -> Void)?
-        var localReadProofs: [Task126LocalReadDomain: (generation: UInt64, fence: SyncStoreActiveMutationFence)] = [:]
+        var localReadProofs: [Task126LocalReadDomain: (generation: UInt64, fence: SyncStoreActiveMutationFence,
+            publication: Task126CachedReadPublication?)] = [:]
 
         init(container: ModelContainer, isRetired: Bool, manifest: SyncStoreGenerationManifest? = nil) {
             self.container = container
@@ -1009,6 +1071,12 @@ private nonisolated final class Task126AutomaticScopeLeaseStore: @unchecked Send
         lock.lock()
         defer { lock.unlock() }
         return try operation(generation)
+    }
+
+    func tryWithCurrentLease<Result>(_ operation: (UInt64) -> Result) -> Result? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        return operation(generation)
     }
 
     func invalidate() {
@@ -1117,7 +1185,8 @@ private nonisolated final class Task126AutomaticScopeLeaseStore: @unchecked Send
         guard required.allSatisfy({ registration.localReadProofs[$0]?.generation == generation }),
               let fence = registration.localBodyFenceProvider?() else { return false }
         return required.allSatisfy { requiredDomain in
-            registration.localReadProofs[requiredDomain]?.fence == fence
+            guard let proof = registration.localReadProofs[requiredDomain], proof.fence == fence else { return false }
+            return proof.publication?.isCurrent ?? true
         }
     }
 
@@ -1125,8 +1194,28 @@ private nonisolated final class Task126AutomaticScopeLeaseStore: @unchecked Send
                                            generation: UInt64, fence: SyncStoreActiveMutationFence) -> Bool {
         guard let registration = containerRegistrations[ObjectIdentifier(container)], !registration.isRetired,
               registration.localBodyFenceProvider?() == fence else { return false }
-        registration.localReadProofs[domain] = (generation, fence)
+        registration.localReadProofs[domain] = (generation, fence, nil)
         return true
+    }
+
+    func acceptCachedLocalReadProofsWithLeaseHeld(_ container: ModelContainer, generation: UInt64,
+                                                  fence: SyncStoreActiveMutationFence,
+                                                  publication: Task126CachedReadPublication) -> Bool {
+        guard let registration = containerRegistrations[ObjectIdentifier(container)], !registration.isRetired,
+              registration.localBodyFenceProvider?() == fence else { return false }
+        return publication.publishIfCurrent {
+            let domains: [Task126LocalReadDomain] = [.catalog, .sessions, .priceHistory]
+            var inserted = false
+            for domain in domains {
+                // Preserve a current independent proof already obtained by
+                // full validation. Only tentative capabilities belong to this permit.
+                if let existing = registration.localReadProofs[domain],
+                   existing.generation == generation, existing.fence == fence, existing.publication == nil { continue }
+                registration.localReadProofs[domain] = (generation, fence, publication)
+                inserted = true
+            }
+            return inserted
+        }
     }
 
     func clearLocalReadProofsWithLeaseHeld(_ container: ModelContainer) {

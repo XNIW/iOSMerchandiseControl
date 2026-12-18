@@ -6634,6 +6634,120 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             name: "Committed with pending intent")
     }
 
+    func testCachedReadPublicationIsRevocableScopedAndNeverGrantsWriterAuthority() async throws {
+        let fixture = try makeFixture()
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "physical-proof-early-read", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let qualified = try reopenFixture(fixture)
+        let qualifiedBody = await qualified.controller.awaitLocalBodyQualification()
+        XCTAssertTrue(qualifiedBody)
+
+        let repository = try physicalProofRepository(qualified)
+        let controller = try SyncStoreGenerationController(repository: repository, defaults: qualified.defaults,
+            startInitialQualification: false)
+        let active = controller.active
+        let container = active.container
+        let manifest = try XCTUnwrap(active.manifest)
+        Task126OwnerStoreGate.configureLocalBodyFence(container: container, proven: false, provider: {
+            try? repository.captureActiveMutationFence(for: active)
+        })
+        let fence = try repository.captureActiveMutationFence(for: active)
+        let snapshot = try repository.capturePhysicalBodyProof(for: active, fence: fence)
+        let token = try XCTUnwrap(repository.physicalBodyProofReuseToken(snapshot))
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: qualified.ownerUserID,
+            defaults: qualified.defaults)
+        func permit(owner: UUID = qualified.ownerUserID) -> Task126CachedReadPublication {
+            Task126CachedReadPublication(ownerUserID: owner, defaults: qualified.defaults,
+                admissionGeneration: scope.leaseGeneration)
+        }
+        func admit(_ publication: Task126CachedReadPublication) -> Bool {
+            LocalCatalogPhysicalProofStore.withLatestBinding(token) {
+                Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
+                    publication: publication, fence: fence) {
+                    (try? repository.capturePhysicalBodyProof(for: active, fence: fence)) == snapshot
+                        && LocalCatalogPhysicalProofStore.capsuleStillMatches(token,
+                            capsuleURL: repository.physicalBodyProofURL)
+                }
+            }
+        }
+        func mayRead(_ domain: Task126LocalReadDomain) -> Bool {
+            Task126OwnerStoreGate.permitsSameScopeLocalRead(domain, modelContainer: container,
+                ownerUserID: qualified.ownerUserID, defaults: qualified.defaults)
+        }
+
+        let foreign = permit(owner: UUID())
+        XCTAssertFalse(admit(foreign))
+        let revokedBeforePublication = permit()
+        revokedBeforePublication.revoke()
+        XCTAssertFalse(admit(revokedBeforePublication))
+        let contended = permit()
+        try Task126OwnerStoreGate.withValidatedAutomaticScopeLease(scope, defaults: qualified.defaults) {
+            // A lease-held finalization must never wait for the worker's key.
+            // This opportunistic worker admission therefore returns immediately.
+            XCTAssertFalse(Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container,
+                manifest: manifest, publication: contended, fence: fence) { XCTFail("Contended proof evaluated"); return false })
+        }
+
+        let publication = permit()
+        XCTAssertTrue(admit(publication))
+        let domains: [Task126LocalReadDomain] = [.catalog, .sessions, .priceHistory]
+        for domain in domains {
+            XCTAssertTrue(mayRead(domain))
+        }
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: container,
+            ownerUserID: qualified.ownerUserID, defaults: qualified.defaults))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: qualified.ownerUserID, defaults: qualified.defaults) { _ in XCTFail("Cached read enabled writer") })
+        publication.revoke()
+        XCTAssertFalse(mayRead(.catalog))
+        XCTAssertFalse(mayRead(.sessions))
+        XCTAssertFalse(mayRead(.priceHistory))
+
+        // A separately read-back domain remains valid even when a temporary
+        // memo publication grants another domain and is subsequently revoked.
+        XCTAssertTrue(Task126OwnerStoreGate.acceptLocalReadProof(container: container, domain: .catalog,
+            ownerUserID: qualified.ownerUserID, defaults: qualified.defaults,
+            admissionGeneration: scope.leaseGeneration, fence: fence))
+        let second = permit()
+        XCTAssertTrue(admit(second))
+        second.revoke()
+        XCTAssertTrue(mayRead(.catalog))
+        XCTAssertFalse(mayRead(.sessions))
+        XCTAssertFalse(mayRead(.priceHistory))
+        Task126OwnerStoreGate.clearLocalReadProofs(container)
+        let liveRead = permit()
+        XCTAssertTrue(admit(liveRead))
+        XCTAssertTrue(mayRead(.catalog))
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Product>()).map(\.remoteID), [product.id])
+        liveRead.revoke()
+        XCTAssertFalse(mayRead(.catalog))
+
+        Task126OwnerStoreGate.invalidateAutomaticScopeLease()
+        XCTAssertFalse(mayRead(.catalog))
+        XCTAssertFalse(admit(permit()), "A new attempt cannot reuse the retired admission generation")
+        controller.startLocalBodyQualification(ownerUserID: qualified.ownerUserID, allowsCachedStartupRead: true)
+        let full = await controller.awaitLocalBodyQualification()
+        XCTAssertTrue(full)
+        XCTAssertTrue(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: container,
+            ownerUserID: qualified.ownerUserID, defaults: qualified.defaults))
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: qualified.ownerUserID, defaults: qualified.defaults) { context in
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            XCTAssertEqual(row.remoteID, product.id)
+            row.productName = "Saved after complete qualification"
+            try context.save()
+        }
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Product>()).first?.productName,
+            "Saved after complete qualification")
+    }
+
     func testAuthenticatedPhysicalProofAdmitsOnlyReadsWhileShopDiscoveryIsPending() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)

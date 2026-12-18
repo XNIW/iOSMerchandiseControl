@@ -4140,7 +4140,9 @@ struct DatabaseView: View {
         .background {
             if hasRetainedEditor,
                editorRestorationAttemptedPresentationID != generationController.presentationID,
-               !showAddSheet, productToEdit == nil {
+               !showAddSheet, productToEdit == nil,
+               Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container,
+                   ownerUserID: currentPendingOwnerUserID) {
                 DatabaseEditorRestorationHost(presentationID: generationController.presentationID) { presentationID in
                     restoreLocalPresentation(editorPresentationID: presentationID)
                 }
@@ -4224,45 +4226,47 @@ struct DatabaseView: View {
                 }
             }
         }
-        // Sheet per NUOVO prodotto
+        // Keep the modal content types out of the initial catalog graph.
+        // Each existing presentation binding and dismissal callback remains
+        // on the stable database surface; the editor is built when requested.
         .sheet(isPresented: $showAddSheet, onDismiss: clearRetainedEditor) {
-            NavigationStack {
+            AnyView(NavigationStack {
                 EditProductView(
                     initialBarcode: pendingBarcodeForNewProduct,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
-        // Sheet per MODIFICA prodotto esistente
         .sheet(item: $productToEdit, onDismiss: clearRetainedEditor) { (product: Product) in
-            NavigationStack {
+            AnyView(NavigationStack {
                 EditProductView(
                     product: product,
                     pendingOwnerUserID: currentPendingOwnerUserID,
                     persistedConflictChangeID: persistedConflictChangeID
                 )
-            }
+            })
         }
         .sheet(isPresented: $showsUnresolvedProductDraft) {
-            if let draft = unresolvedProductDraft {
-                UnresolvedProductDraftView(draft: draft) {
-                    guard isCurrentModelGeneration else { return }
-                    localPresentation?.update(presentationID: mountedPresentationID) { $0.editor = nil }
-                    unresolvedProductDraft = nil
+            AnyView(Group {
+                if let draft = unresolvedProductDraft {
+                    UnresolvedProductDraftView(draft: draft) {
+                        guard isCurrentModelGeneration else { return }
+                        localPresentation?.update(presentationID: mountedPresentationID) { $0.editor = nil }
+                        unresolvedProductDraft = nil
+                    }
                 }
-            }
+            })
         }
-        // Sheet per storico prezzi
         .sheet(item: $productForHistory) { (product: Product) in
-            NavigationStack {
+            AnyView(NavigationStack {
                 ProductPriceHistoryView(
                     product: product,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
         .sheet(item: $namedEntityEditor) { presentation in
-            NavigationStack {
+            AnyView(NavigationStack {
                 DatabaseNamedEntityEditorView(
                     kind: presentation.kind,
                     supplier: presentation.supplier,
@@ -4272,21 +4276,20 @@ struct DatabaseView: View {
                     products: products,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
-        // Sheet per condividere il CSV/XLSX export
         .sheet(isPresented: $showingExportSheet) {
-            if let exportURL {
-                ShareSheet(items: [exportURL])
-            } else {
-                Text(L("database.no_file_to_share"))
-                    .padding()
-            }
+            AnyView(Group {
+                if let exportURL {
+                    ShareSheet(items: [exportURL])
+                } else {
+                    Text(L("database.no_file_to_share"))
+                        .padding()
+                }
+            })
         }
-
-        // Sheet per l’analisi di import da Excel
         .sheet(item: $importAnalysisSession, onDismiss: handleImportAnalysisDismissed) { session in
-            NavigationStack {
+            AnyView(NavigationStack {
                 ImportAnalysisView(
                     session: session,
                     hasWorkToApply: {
@@ -4299,11 +4302,10 @@ struct DatabaseView: View {
                         try await applyConfirmedImportAnalysis()
                     }
                 )
-            }
+            })
         }
-        // Sheet per scanner barcode
         .sheet(isPresented: $showScanner) {
-            ScannerView(
+            AnyView(ScannerView(
                 title: L("database.scanner_title"),
                 fallbackActionTitle: L("scanner.action.enter_manually"),
                 onFallbackRequested: {
@@ -4312,10 +4314,10 @@ struct DatabaseView: View {
                 }
             ) { code in
                 handleDatabaseScan(code)
-            }
+            })
         }
         .sheet(item: $fullImportResultPayload) { payload in
-            FullImportResultView(
+            AnyView(FullImportResultView(
                 payload: payload,
                 onClose: clearPresentedFullImportResult,
                 onVerify: {
@@ -4326,7 +4328,7 @@ struct DatabaseView: View {
             )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
-            .interactiveDismissDisabled()
+            .interactiveDismissDisabled())
         }
 
         .confirmationDialog(
