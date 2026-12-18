@@ -1674,7 +1674,7 @@
 "options.accountDecision.action.switchStore" = "Cambia store";
 "options.accountDecision.action.createStore" = "Crea store e scarica cloud";
 "options.accountDecision.action.verifyFirst" = "Verifica prima il cloud";
-"options.accountDecision.banner.detail" = "La sync resta bloccata finche scegli come questo store locale si collega all'account connesso.";
+"options.accountDecision.banner.detail" = "La sync resta bloccata finché scegli come questo store locale si collega all'account connesso.";
 "options.accountDecision.review" = "Rivedi";
 "product.image.section" = "Immagine prodotto";
 "product.image.placeholder" = "Nessuna immagine prodotto";
