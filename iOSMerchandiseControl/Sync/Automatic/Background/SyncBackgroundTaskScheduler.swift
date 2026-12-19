@@ -224,6 +224,13 @@ nonisolated enum SyncBackgroundTaskRunner {
                 ownerUserID: session.userID,
                 isSyncBusy: await engine.isRunning()
             )
+            // The snapshot may have observed a foreground journal after the
+            // earlier store-open gate. Its recovery decision stays foreground-only
+            // even if the journal finishes before background admission.
+            guard snapshot.pendingRecoveryJournal == nil, !AccountBindingStore().hasPendingReplacementJournal else {
+                UserDefaults.standard.set("recovery_required", forKey: "sync.runtime.background.lastOutcome")
+                return false
+            }
             let action = SyncDecisionEngine.decide(snapshot.input)
             let result = await engine.run(
                 action: action,

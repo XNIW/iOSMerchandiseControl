@@ -679,7 +679,7 @@ final class SyncOrchestrator: ObservableObject {
             Task144RootObservation.recordScopeReplacementPhase("foreground.decision.enter")
 #endif
 // TASK145_C2_ADMISSION_END foreground.decision.enter
-            let (decidedAction, hasPendingLocalChanges) = await decideAction(
+            let (decidedAction, hasPendingLocalChanges, decidedBootstrapJournal) = await decideAction(
                 source: source,
                 forceLightReconcile: forceIncremental
             )
@@ -837,6 +837,7 @@ final class SyncOrchestrator: ObservableObject {
                 stateStore.updatePhase(action.runningPhase, presentationInvocationID: invocationID)
             }
             recordRuntimeDiagnostic("foreground.outcome", action.diagnosticsScheduleName)
+            let bootstrapJournal = action == .bootstrap ? decidedBootstrapJournal : nil
             let progressInvocationID = stateStore.beginRecoveryProgressReporting(presentationInvocationID: invocationID)
             let recoveryInvocation = ForegroundRecoveryInvocation(progressInvocationID: progressInvocationID,
                 recoveryIdentity: automaticRecoveryIdentity)
@@ -918,7 +919,9 @@ final class SyncOrchestrator: ObservableObject {
                                     defer { Task144RootObservation.recordScopeReplacementPhase("foreground.runtime.exit") }
 #endif
 // TASK145_C2_ADMISSION_END runtime-exit
-                                    return await automaticRuntime.run(action: action, source: source)
+                                    return await AutomaticSyncAttemptContext.$bootstrapJournal.withValue(bootstrapJournal) {
+                                        await automaticRuntime.run(action: action, source: source)
+                                    }
                                 }
                             }
                         }
@@ -1007,6 +1010,27 @@ final class SyncOrchestrator: ObservableObject {
                 return
             }
             guard foregroundInvocationID == invocationID else { return }
+            if let retiredJournal = result.retiredBootstrapJournal {
+                // The old action has no recovery authority. Release the flight
+                // and re-enter the ordinary decision once, on a fresh and
+                // physically finalized scope with the same mounted lease.
+                guard !isDeferredReplay, result.status == .scheduledRetry, !result.didWork,
+                      retiredJournal == bootstrapJournal, let ownerScope,
+                      retiredJournal.replacement.accountHash == ownerScope.accountHash,
+                      retiredJournal.replacement.storeIdentity == ownerScope.storeIdentity,
+                      retiredJournal.deviceIdentityHash == ownerScope.deviceIdentityHash,
+                      permitsFreshRequestAfterScopeRenewal(ownerScope),
+                      let fresh = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: ownerScope.ownerUserID,
+                        defaults: defaults), isCompletedRecoveryForegroundScopeCurrent(fresh) else {
+                    completeForegroundTask(invocationID: invocationID, runDeferred: false)
+                    return
+                }
+                deferForegroundCheck(source: source == .releaseCard ? .rootForeground : source,
+                    forceIncremental: forceIncremental)
+                recordRuntimeDiagnostic("foreground.outcome", "retired_bootstrap_replan")
+                completeForegroundTask(invocationID: invocationID)
+                return
+            }
             if let deferral = result.localWorkReplan {
                 // Observers of recordRunResult may synchronously retire scope.
                 // A replan carries no continuation or recovery authority.
@@ -1649,7 +1673,7 @@ final class SyncOrchestrator: ObservableObject {
     private func decideAction(
         source: SyncAutomaticTriggerSource,
         forceLightReconcile: Bool
-    ) async -> (action: SyncAction, hasPendingLocalChanges: Bool) {
+    ) async -> (action: SyncAction, hasPendingLocalChanges: Bool, bootstrapJournal: AccountRecoveryJournalSnapshot?) {
         let snapshot = await decisionInputProvider.makeSnapshot(
             triggerSource: source,
             isAuthenticated: authViewModel.isSignedIn,
@@ -1662,9 +1686,11 @@ final class SyncOrchestrator: ObservableObject {
         // bootstrap and pending work retain precedence; only a local no-op is
         // upgraded to the bounded reconciliation path.
         if forceLightReconcile, action == .noOp {
-            return (.lightReconcile, snapshot.hasPendingLocalChanges)
+            return (.lightReconcile, snapshot.hasPendingLocalChanges, nil)
         }
-        return (action, snapshot.hasPendingLocalChanges)
+        let bootstrapJournal = action == .bootstrap && snapshot.pendingRecoveryJournal?.mode == .sameScopeRecovery
+            ? snapshot.pendingRecoveryJournal : nil
+        return (action, snapshot.hasPendingLocalChanges, bootstrapJournal)
     }
 
     private func acceptsLocalWorkReplan(_ deferral: SyncIncrementalLocalWorkDeferral,

@@ -4,6 +4,9 @@ nonisolated enum AutomaticSyncAttemptContext {
     /// The existing engine invokes this only after facade/admission gates and
     /// acquiring single-flight, before entering its remote action plan.
     @TaskLocal static var begin: (@Sendable () async -> Bool)?
+    /// A single bootstrap selected for an existing same-scope journal must
+    /// retain that origin across runtime/facade and engine admission awaits.
+    @TaskLocal static var bootstrapJournal: AccountRecoveryJournalSnapshot?
     @TaskLocal static var legacyContinuation: SyncLegacyRecoveryContinuation?
     @TaskLocal static var reconciliation: SyncRecoveryReconciliation?
     @TaskLocal static var publishedFinalization: SyncPublishedRecoveryFinalization?
@@ -264,6 +267,9 @@ nonisolated struct SyncAutomaticRunResult: Equatable, Sendable {
     var continuationReceipt: SyncIncrementalContinuationReceipt?
     // Transient authority to replan local work, never a durable readiness proof.
     var localWorkReplan: SyncIncrementalLocalWorkDeferral?
+    // Transient intent only. The orchestrator must requalify the current scope
+    // before making a fresh ordinary decision for a retired bootstrap journal.
+    var retiredBootstrapJournal: AccountRecoveryJournalSnapshot?
     var verifiedFinalization: SyncStoreRecoveryFinalization?
     var failure: AutomaticSyncFailure?
     var observation: SyncAutomaticRunObservation?
@@ -288,6 +294,7 @@ nonisolated struct SyncAutomaticRunResult: Equatable, Sendable {
         // Generic results never manufacture ordinary continuation authority.
         self.continuationReceipt = nil
         self.localWorkReplan = nil
+        self.retiredBootstrapJournal = nil
         self.verifiedFinalization = nil
         self.observation = nil
     }

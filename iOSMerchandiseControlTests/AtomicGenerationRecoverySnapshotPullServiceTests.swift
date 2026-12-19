@@ -5209,6 +5209,212 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             print("TASK144_COMPLETED_JOURNAL_PLAN source.\(source.rawValue).controls.true.actual-ack.true.outbox-sent.true.prior-journal-completed.true.snapshot-checkpoints.\(staleTransport.counts().checkpoints).snapshot-pages.\(staleTransport.counts().pages).same-generation.\(fixture.controller.activeManifest?.generationID == manifest.generationID).runtime-success.\(observed.results.first?.status == .success)")
             XCTAssertTrue(noExtraRecovery, "A completed same-scope journal must not make its stale automatic plan download another snapshot or replace the saved Catalog generation")
         }
+
+        // The editor retains a value draft without making a durable pending
+        // change. Consequently the recovery decision is a single bootstrap,
+        // not the covered push-then-bootstrap sequence above.
+        @MainActor final class CompletionWitness {
+            var summary: SyncRecoverySnapshotPullSummary?
+            var attempts = 0
+        }
+        for completesDuringAdmission in [false, true] {
+            let phase = completesDuringAdmission ? "during-admission" : "before-admission"
+            let proof = try await makeRealContinuationProof()
+            let fixture = proof.fixture
+            let controller = fixture.controller
+            let firstGeneration = try XCTUnwrap(controller.activeManifest?.generationID)
+            let product = ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)
+            let heldTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+                checkpoints: [proof.checkpoint, proof.checkpoint, proof.checkpoint], productRows: [product])
+            let heldRecovery = try await makeService(fixture: fixture, transport: heldTransport)
+                .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+            let container = controller.modelContainer
+            let manifest = try XCTUnwrap(controller.activeManifest)
+            XCTAssertTrue(heldRecovery.completedRecoveryJournal)
+            XCTAssertEqual(heldRecovery.activatedGenerationID, manifest.generationID)
+            XCTAssertNotEqual(manifest.generationID, firstGeneration)
+            let binding = AccountBindingStore(defaults: fixture.defaults)
+            let originalBinding = try XCTUnwrap(binding.currentBinding)
+            let draftState = LocalRootPresentationState()
+            draftState.advanceStoreGeneration(presentationID: controller.presentationID)
+            XCTAssertNotNil(draftState.admit(manifest: manifest, ownerUserID: fixture.ownerUserID,
+                presentationID: controller.presentationID, localAccessPermitted: true))
+            let draft = LocalRootPresentationState.EditorDraft(remoteID: product.id,
+                originalBarcode: product.barcode, baseline: nil, barcode: product.barcode,
+                name: "Unsaved R23 draft", secondName: "", itemNumber: "ri08", purchasePrice: "",
+                retailPrice: "", stockQuantity: "0", supplierName: "", categoryName: "",
+                focusedField: "name", selectionLowerBound: 7, selectionUpperBound: 7)
+            draftState.update(presentationID: controller.presentationID) { $0.editor = draft }
+            let directory = fixture.temporaryRoot.appendingPathComponent("generation-root/generations")
+            let generationIDs: @MainActor @Sendable () throws -> Set<UUID> = {
+                Set(try FileManager.default.contentsOfDirectory(at: directory,
+                    includingPropertiesForKeys: nil).compactMap { UUID(uuidString: $0.lastPathComponent) })
+            }
+            let originalDirectories = try generationIDs()
+            XCTAssertEqual(originalDirectories, Set([firstGeneration, manifest.generationID]),
+                "R23 must start with two real retained generations; directory retention remains unchanged")
+            let originalContext = ModelContext(container); originalContext.autosaveEnabled = false
+            XCTAssertEqual(try originalContext.fetchCount(FetchDescriptor<LocalPendingChange>()), 0)
+            XCTAssertEqual(try originalContext.fetchCount(FetchDescriptor<SyncEventOutboxEntry>()), 0)
+            XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
+                storeIdentity: manifest.storeIdentity, reason: "completed-journal-unsaved-draft",
+                deviceIdentityHash: proof.scope.deviceIdentityHash))
+            var journalScope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+            XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: journalScope.accountHash,
+                storeIdentity: manifest.storeIdentity, deviceIdentityHash: journalScope.deviceIdentityHash,
+                generationID: manifest.generationID, scope: journalScope))
+            journalScope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+            XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: journalScope.accountHash,
+                storeIdentity: manifest.storeIdentity, deviceIdentityHash: journalScope.deviceIdentityHash,
+                generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
+                watermark: try XCTUnwrap(manifest.checkpoint.maxEventID), baselineRunID: manifest.baselineRunID,
+                scope: journalScope))
+            proof.stateStore.recordRunResult(.recoveryRequired())
+            controller.startLocalBodyQualification(ownerUserID: fixture.ownerUserID)
+            let bodyQualified = await controller.awaitLocalBodyQualification()
+            XCTAssertTrue(bodyQualified)
+            guard bodyQualified else { return XCTFail("NOT_TRAVERSED: current body is not physically qualified") }
+            let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
+            defer { auth.close() }
+            let decisionProvider = completedRecoveryDecisionProvider(fixture)
+            let decision = await decisionProvider.makeSnapshot(triggerSource: .rootForeground,
+                isAuthenticated: auth.viewModel.isSignedIn, ownerUserID: fixture.ownerUserID, isSyncBusy: false)
+            XCTAssertTrue(decision.requiresBootstrap && decision.preservesPendingBeforeRecovery)
+            XCTAssertEqual(decision.pendingLocalChanges.pendingCatalogChangeCount, 0)
+            XCTAssertEqual(decision.pendingOutboxCount, 0)
+            XCTAssertEqual(SyncDecisionEngine.decide(decision.input), .bootstrap)
+
+            let finalizerTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+                checkpoints: [proof.checkpoint])
+            let finalizer = makeService(fixture: fixture, transport: finalizerTransport)
+            let witness = CompletionWitness()
+            let finalized = expectation(description: "\(phase): exact G2 journal finalized")
+            let completeJournal: @MainActor @Sendable () async throws -> Void = {
+                guard witness.summary == nil else { return }
+                witness.attempts += 1
+                XCTAssertEqual(binding.pendingRecoveryJournal?.generationID, manifest.generationID)
+                let result = try await finalizer.recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+                witness.summary = result
+                XCTAssertTrue(result.completedRecoveryJournal)
+                XCTAssertFalse(result.hasPendingLocalWork)
+                XCTAssertEqual(result.activatedGenerationID, manifest.generationID)
+                XCTAssertNil(binding.pendingRecoveryJournal)
+                XCTAssertEqual(try generationIDs(), originalDirectories)
+                finalized.fulfill()
+            }
+            let staleTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+                checkpoints: [proof.checkpoint, proof.checkpoint, proof.checkpoint], productRows: [product])
+            let lease = try XCTUnwrap(controller.captureLease(for: container))
+            let facade = AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+                catalogPushProvider: CatalogPushService(modelContainer: container, remote: proof.remote,
+                    defaults: fixture.defaults), productPriceProvider: nil, historySessionProvider: nil,
+                incrementalPullProvider: SyncEventIncrementalPullService(modelContainer: container,
+                    remote: proof.remote, defaults: fixture.defaults, storeGenerationController: controller),
+                recoverySnapshotPullProvider: makeService(fixture: fixture, transport: staleTransport),
+                activityRegistrationProvider: SyncActivityRegistrationService(modelContainer: container,
+                    recorder: proof.remote, defaults: fixture.defaults),
+                deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
+                defaults: fixture.defaults, runAdmissionValidator: {
+                    if completesDuringAdmission { try await completeJournal() }
+                    try await MainActor.run { try controller.validateLease(lease) }
+                })
+            let observed = RI08ObservedRealRuntime(facade: facade)
+            let finished = expectation(description: "\(phase): ordinary current generation plan finishes")
+            let firstResult = expectation(description: "\(phase): first runtime result")
+            let runtime = CompletingRuntime(underlying: observed, finished: finished, firstResult: firstResult,
+                isTerminal: { $0.status != .scheduledRetry }) {
+                    if !completesDuringAdmission { try await completeJournal() }
+                }
+            let orchestrator = SyncOrchestrator(automaticRuntime: runtime, authViewModel: auth.viewModel,
+                activityCenter: ForegroundCloudWorkflowActivityCenter(), syncEventSignalWatcher: nil,
+                stateStore: proof.stateStore, storeGenerationController: controller, storeGenerationLease: lease,
+                defaults: fixture.defaults, decisionInputProvider: decisionProvider,
+                backgroundScheduler: SyncNoopBackgroundTaskScheduler())
+            defer { orchestrator.stop() }
+            orchestrator.handleScenePhaseChanged(.active)
+            orchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
+            await fulfillment(of: [finalized, firstResult, finished], timeout: 5)
+            let first = try XCTUnwrap(runtime.firstResultValue, phase)
+            orchestrator.stop()
+            XCTAssertEqual(witness.attempts, 1, phase)
+            XCTAssertEqual(observed.actions.first, .bootstrap, "\(phase): the original single bootstrap decision must be traversed")
+            let terminal = try XCTUnwrap(observed.results.last, phase)
+            XCTAssertTrue(terminal.status == .success || terminal.status == .noWork,
+                "\(phase): \(terminal.errorCode ?? "none")")
+            if first.status == .scheduledRetry {
+                XCTAssertEqual(first.scheduledRetryAfter, 0)
+                XCTAssertEqual(observed.actions, [.bootstrap, .lightReconcile],
+                    "\(phase): exactly one fresh ordinary decision on the finalized generation")
+            } else {
+                XCTAssertEqual(observed.actions, [.bootstrap])
+            }
+            XCTAssertEqual(finalizerTransport.counts().checkpoints, 0, phase)
+            XCTAssertEqual(finalizerTransport.counts().pages, 0, phase)
+            let afterDirectories = try generationIDs()
+            let noExtraRecovery = staleTransport.counts().checkpoints == 0 && staleTransport.counts().pages == 0
+                && controller.modelContainer === container && controller.activeManifest?.generationID == manifest.generationID
+                && afterDirectories == originalDirectories
+            print("R23_STALE_BOOTSTRAP phase=\(phase) result=\(first.status.rawValue) checkpoints=\(staleTransport.counts().checkpoints) pages=\(staleTransport.counts().pages) generationUnchanged=\(controller.activeManifest?.generationID == manifest.generationID) directoryCount=\(try generationIDs().count) originalCount=\(originalDirectories.count)")
+            XCTAssertTrue(noExtraRecovery, "\(phase): a retired zero-pending recovery plan must not request a snapshot or create another generation")
+            if !noExtraRecovery, afterDirectories.count == 3, binding.pendingRecoveryJournal == nil {
+                // On the uncorrected product the extra G3 consumes the real
+                // retention budget. The user's explicit rebind can no longer
+                // allocate its own generation, exactly as observed in R23.
+                let active = try XCTUnwrap(controller.activeManifest)
+                XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: active.accountHash,
+                    storeIdentity: active.storeIdentity, reason: "explicit-deleted-draft-rebind",
+                    deviceIdentityHash: active.deviceIdentityHash))
+                let missing = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 42,
+                    seed: "explicit-missing-target", products: [], prices: [])
+                let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+                    checkpoints: [missing, missing, missing])
+                do {
+                    _ = try await makeService(fixture: fixture, transport: transport)
+                        .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+                    XCTFail("\(phase): unintended G3 must not make a fourth directory admissible")
+                } catch {
+                    XCTAssertEqual(error as? SyncStoreGenerationError, .cleanupRequiresRelaunch)
+                    XCTAssertEqual(try generationIDs(), afterDirectories)
+                    print("R23_RED_REBIND_CAP phase=\(phase) category=\(Task144RootObservation.errorCategory(error)) directories=\(afterDirectories.count)")
+                }
+            }
+            guard noExtraRecovery else { continue }
+            XCTAssertEqual(binding.currentBinding, originalBinding)
+            XCTAssertEqual(draftState.editor(presentationID: controller.presentationID,
+                remoteID: product.id, barcode: product.barcode), draft)
+            XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<LocalPendingChange>()), 0)
+            XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
+                storeIdentity: manifest.storeIdentity, reason: "explicit-deleted-draft-rebind",
+                deviceIdentityHash: proof.scope.deviceIdentityHash))
+            let missingCheckpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 42,
+                seed: "explicit-missing-target", products: [], prices: [])
+            let rebindTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+                checkpoints: [missingCheckpoint, missingCheckpoint, missingCheckpoint])
+            let rebind = try await makeService(fixture: fixture, transport: rebindTransport)
+                .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+            let rebound = try XCTUnwrap(controller.activeManifest)
+            XCTAssertTrue(rebind.completedRecoveryJournal)
+            XCTAssertEqual(rebind.activatedGenerationID, rebound.generationID)
+            XCTAssertEqual(rebind.watermarkAfter, 42)
+            XCTAssertNotEqual(rebound.generationID, manifest.generationID)
+            XCTAssertEqual(try generationIDs(), originalDirectories.union([rebound.generationID]))
+            XCTAssertNil(binding.pendingRecoveryJournal)
+            let reboundContext = ModelContext(controller.modelContainer); reboundContext.autosaveEnabled = false
+            XCTAssertEqual(try reboundContext.fetchCount(FetchDescriptor<Product>()), 0)
+            XCTAssertEqual(try reboundContext.fetchCount(FetchDescriptor<LocalPendingChange>()), 0)
+            draftState.advanceStoreGeneration(presentationID: controller.presentationID)
+            XCTAssertNotNil(draftState.admit(manifest: rebound, ownerUserID: fixture.ownerUserID,
+                presentationID: controller.presentationID, localAccessPermitted: true))
+            XCTAssertEqual(draftState.editor(presentationID: controller.presentationID,
+                remoteID: product.id, barcode: product.barcode), draft)
+            draftState.update(presentationID: controller.presentationID) { $0.editor = nil }
+            XCTAssertNil(draftState.editor(presentationID: controller.presentationID,
+                remoteID: product.id, barcode: product.barcode))
+            XCTAssertEqual(try reboundContext.fetchCount(FetchDescriptor<LocalPendingChange>()), 0)
+            print("R23_EXPLICIT_REBIND phase=\(phase) watermark=42 newGeneration=true pending=0 draftDiscarded=true")
+        }
     }
 
     func testAtomicProviderRejectsAlreadyAdmittedPendingScopeAfterRealJournalCompletion() async throws {

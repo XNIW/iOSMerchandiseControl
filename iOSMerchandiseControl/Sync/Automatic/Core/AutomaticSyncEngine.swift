@@ -61,6 +61,7 @@ actor AutomaticSyncEngine {
         source: SyncAutomaticTriggerSource,
         ownerUserID: UUID
     ) async -> SyncAutomaticRunResult {
+        let bootstrapJournal = AutomaticSyncAttemptContext.bootstrapJournal
         let inheritedScope = Task126OwnerStoreGate.currentAutomaticScope
         let inheritedObservationSource = inheritedScope.flatMap {
             SyncAutomaticRunObservationSource.capture(scope: $0, defaults: defaults)
@@ -98,6 +99,7 @@ actor AutomaticSyncEngine {
             if let observationSource, !observationSource.origin.isCurrent(defaults: defaults, ownerUserID: ownerUserID) {
                 throw Task126OwnerStoreGateError.scopeChanged
             }
+            try validateBootstrapJournal(bootstrapJournal)
             try await runAdmissionValidator?()
             if let admissionScope {
                 try Task126OwnerStoreGate.revalidateAutomaticScope(admissionScope, defaults: defaults)
@@ -105,6 +107,7 @@ actor AutomaticSyncEngine {
             if let observationSource, !observationSource.origin.isCurrent(defaults: defaults, ownerUserID: ownerUserID) {
                 throw Task126OwnerStoreGateError.scopeChanged
             }
+            try validateBootstrapJournal(bootstrapJournal)
             let replacementTarget = try replacementRecoveryTarget(ownerUserID: ownerUserID)
             let shouldRecoverReplacement = replacementTarget?.mode == .accountOrShopReplacement
                 && action.allowsReplacementRecoveryOverride
@@ -155,6 +158,7 @@ actor AutomaticSyncEngine {
                 return await complete(.failed(errorCode: "automatic_recovery_attempt_budget_unavailable"),
                     observationSource: observationSource)
             }
+            try validateBootstrapJournal(bootstrapJournal)
             syncPlan: for (stepIndex, step) in steps.enumerated() {
                 try await cancellationPolicy.checkCancellation(token: cancellationToken)
                 let remaining = Array(steps.dropFirst(stepIndex + 1))
@@ -264,7 +268,7 @@ actor AutomaticSyncEngine {
                         source: source,
                         cancellationToken: cancellationToken,
                         replacementTarget: replacementTarget,
-                        requiresPendingSameScopeRecovery: isAutomaticRecoveryResumePlan && step == .bootstrap
+                        requiresPendingSameScopeRecovery: (isAutomaticRecoveryResumePlan || bootstrapJournal != nil) && step == .bootstrap
                     )
                     didRun = recovery.didWork || didRun
                     verifiedConvergence = recovery.verifiedConvergence
@@ -334,6 +338,13 @@ actor AutomaticSyncEngine {
             recordDiagnostic("lastOutcome", "cancelled")
             return await complete(.cancelled(), observationSource: observationSource)
         } catch {
+            if let bootstrapJournal, error as? Task126OwnerStoreGateError == .scopeChanged,
+               canReplanRetiredBootstrap(bootstrapJournal, ownerUserID: ownerUserID) {
+                recordDiagnostic("lastOutcome", "retired_bootstrap_replan")
+                var result = SyncAutomaticRunResult.scheduledRetry(after: 0)
+                result.retiredBootstrapJournal = bootstrapJournal
+                return await complete(result, observationSource: observationSource, cancellationToken: cancellationToken)
+            }
             // A completed journal retires this resume plan. Re-enter the
             // existing bounded scheduler so the next decision uses current
             // pending work and continuation proof; never start a fresh full.
@@ -375,11 +386,14 @@ actor AutomaticSyncEngine {
         let completedAt = now()
         await singleFlight.finish()
         var finalResult = result
-        if result.localWorkReplan != nil {
+        if result.localWorkReplan != nil || result.retiredBootstrapJournal != nil {
             if let cancellationToken {
                 do { try await cancellationPolicy.checkCancellation(token: cancellationToken) }
                 catch { finalResult = .cancelled() }
-            } else { finalResult.localWorkReplan = nil }
+            } else {
+                finalResult.localWorkReplan = nil
+                finalResult.retiredBootstrapJournal = nil
+            }
         }
         if let receipt = result.continuationReceipt {
             if let cancellationToken {
@@ -561,6 +575,26 @@ actor AutomaticSyncEngine {
         return (summary.eventsFetched > 0 || summary.totalApplied > 0, false, receipt, false, nil, nil)
     }
 
+    private func validateBootstrapJournal(_ origin: AccountRecoveryJournalSnapshot?) throws {
+        guard let origin else { return }
+        // Phase and generation may advance under the very same journal; a
+        // different replacement identity or a missing journal retires the plan.
+        guard origin.mode == .sameScopeRecovery, let current = bindingStore.pendingRecoveryJournal,
+              current.mode == origin.mode, current.replacement == origin.replacement,
+              current.deviceIdentityHash == origin.deviceIdentityHash else {
+            throw Task126OwnerStoreGateError.scopeChanged
+        }
+    }
+
+    private func canReplanRetiredBootstrap(_ origin: AccountRecoveryJournalSnapshot, ownerUserID: UUID) -> Bool {
+        guard origin.mode == .sameScopeRecovery, !bindingStore.hasPendingReplacementJournal,
+              let fresh = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: ownerUserID, defaults: defaults),
+              fresh.pendingReplacement == nil, fresh.accountHash == origin.replacement.accountHash,
+              fresh.storeIdentity == origin.replacement.storeIdentity,
+              fresh.deviceIdentityHash == origin.deviceIdentityHash else { return false }
+        return true
+    }
+
     private func recoverRemoteSnapshot(
         ownerUserID: UUID,
         source _: SyncAutomaticTriggerSource,
@@ -594,6 +628,7 @@ actor AutomaticSyncEngine {
         )
         try await cancellationPolicy.checkCancellation(token: cancellationToken)
         try Task126OwnerStoreGate.revalidateAutomaticScope(recoveryScope, defaults: defaults)
+        try validateBootstrapJournal(AutomaticSyncAttemptContext.bootstrapJournal)
         let summary = try await Task126OwnerStoreGate.withAutomaticScope(recoveryScope) {
             try await recoverySnapshotPullProvider.recoverFromRemoteSnapshot(ownerUserID: ownerUserID)
         }
