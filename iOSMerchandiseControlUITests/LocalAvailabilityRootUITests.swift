@@ -7459,6 +7459,11 @@ extension LocalAvailabilityRootUITests {
             let baseline = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 45)) { value in
                 value["baseline"] as? String != nil && value["qualifiedPID"] as? Int == value["pid"] as? Int
             }
+            if mode == "repeated-material" {
+                // Use the same admitted native driver as the long navigation case,
+                // after the normal restart and own-ACK precondition has completed.
+                try task146ConfigureAnimationIdleDriver()
+            }
             let originalPID = try XCTUnwrap(baseline["pid"] as? Int)
             diagnosticAppPID = originalPID
             var previousPID = originalPID
