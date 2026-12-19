@@ -97,6 +97,62 @@ final class SupabaseClientProvider: @unchecked Sendable {
         authGroup.publishCurrentSnapshot()
     }
 
+    /// Internal manual-write boundary: use the same SDK session and HTTP session,
+    /// but place the exact-body CAS after the final auth await. No SDK fetch wrapper
+    /// is called here, so it cannot perform a second auth await after this fence.
+    func performManualRequest(
+        _ request: URLRequest,
+        snapshot: SupabaseAuthClientSnapshot,
+        scope: Task126VerifiedOwnerStoreScope,
+        validateScope: @MainActor @Sendable () throws -> Void,
+        beforeDispatch: @MainActor @Sendable (URLRequest) throws -> Void
+    ) async throws -> (Data, URLResponse) {
+        guard Task126OwnerStoreGate.currentAutomaticScope == scope,
+              acceptsAuthGeneration(snapshot.generation),
+              let url = request.url,
+              url.scheme == config.projectURL.scheme,
+              url.host == config.projectURL.host, url.port == config.projectURL.port,
+              url.path.hasPrefix(config.projectURL.appendingPathComponent("rest/v1").path + "/"),
+              request.httpBodyStream == nil else {
+            throw LocalPendingManualDispatchError.staleBatch
+        }
+        try validateScope()
+        let session: Session
+        do {
+            session = try await snapshot.client.auth.session
+        } catch {
+            guard acceptsAuthReadFailure(error, generation: snapshot.generation) else { throw CancellationError() }
+            recordSessionReadFailure(error, generation: snapshot.generation)
+            if let authError = error as? AuthError {
+                switch authError {
+                case .sessionMissing: throw SupabaseTransportClientError.sessionMissing
+                case .api(_, _, _, let response):
+                    throw AutomaticSyncFailure.http(status: response.statusCode,
+                        retryAfterUntil: SupabaseTransportClient.retryAfterUntil(
+                            response.value(forHTTPHeaderField: "Retry-After"), now: Date()))
+                default: break
+                }
+            }
+            throw AutomaticSyncFailure.classify(error)
+        }
+        try Task.checkCancellation()
+        guard acceptsAuthGeneration(snapshot.generation),
+              Task126OwnerStoreGate.currentAutomaticScope == scope,
+              session.user.id == scope.ownerUserID,
+              !session.accessToken.isEmpty,
+              !session.accessToken.contains("\n"), !session.accessToken.contains("\r") else {
+            throw LocalPendingManualDispatchError.staleBatch
+        }
+        try validateScope()
+        var wire = request
+        wire.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        // The synchronous callback persists only method/path/query/body in the
+        // existing outbox. Credentials remain RAM-only and are never a receipt.
+        try beforeDispatch(wire)
+        // No further auth lookup, retry, encoder or callback precedes this HTTP call.
+        return try await authGroup.httpSession.data(for: wire)
+    }
+
     func authClientChanges() -> AsyncStream<SupabaseAuthClientSnapshot> {
         authGroup.changes()
     }

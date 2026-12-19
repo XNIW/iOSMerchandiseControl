@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import OSLog
 import Supabase
@@ -36,6 +35,9 @@ nonisolated final class DeviceInstallIDStore: @unchecked Sendable {
         self.durableURL = durableURL?.standardizedFileURL
             ?? (defaults === UserDefaults.standard ? Self.defaultDurableURL() : nil)
     }
+
+    // This mirror may invalidate an already verified identity. It grants no identity by itself.
+    var lastKnownDeviceInstallID: String? { Self.validIdentity(defaults.string(forKey: Self.key)) }
 
     var deviceInstallID: String {
         if let durable = try? requireDeviceInstallID() {
@@ -103,18 +105,14 @@ nonisolated final class DeviceInstallIDStore: @unchecked Sendable {
 
     static func identityHash(for raw: String) -> String {
         let canonical = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SHA256.hash(data: Data(canonical.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        return ShopSyncRecoveryCanonical.sha256(canonical)
     }
 
     private static func checksum(for identity: String) -> String {
         let material = [DurableIdentity.schemaVersion, identity]
             .map { "\($0.utf8.count):\($0)" }
             .joined(separator: "\u{001F}")
-        return SHA256.hash(data: Data(material.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        return ShopSyncRecoveryCanonical.sha256(material)
     }
 
     private static func boundedData(at url: URL) throws -> Data {

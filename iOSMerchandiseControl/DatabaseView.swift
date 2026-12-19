@@ -1632,6 +1632,7 @@ nonisolated private enum DatabaseImportPipeline {
                 operation: {
                     try Task126OwnerStoreGate
                         .validateLocalMutationContainerWithLeaseHeld(modelContainer)
+                    try Task126OwnerStoreGate.markDurableProofDirtyWithLeaseHeld(modelContainer)
                     let context = ModelContext(modelContainer)
                     context.autosaveEnabled = false
                     return try operation(context)
@@ -1829,10 +1830,13 @@ private func importSurfaceCardWidth(for geometry: GeometryProxy) -> CGFloat {
 struct DatabaseView: View {
     // Root admission for a proven physically empty first bootstrap is
     // presentation-only; it cannot imply a trustworthy empty catalog.
-    var isFirstSnapshotPreparing = false
+    let isFirstSnapshotPreparing: Bool
+    let hasRetainedEditor: Bool
     @Environment(\.modelContext) private var context
     @Environment(\.localRootPresentationState) private var localPresentation
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
+    @Environment(\.localBusinessReadIsAllowed) private var localReadIsAllowed
+    @Environment(\.localBusinessWriteIsAllowed) private var localWriteIsAllowed
     @EnvironmentObject private var generationController: SyncStoreGenerationController
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
     @EnvironmentObject private var shopContextStore: ShopContextStore
@@ -1859,6 +1863,10 @@ struct DatabaseView: View {
     @State private var showAddSheet = false
     @State private var namedEntityEditor: DatabaseNamedEntityEditorPresentation?
     @State private var productToEdit: Product?
+    @State private var persistedConflictChangeID: String?
+    @State private var conflictNavigationMessage: String?
+    @State private var unresolvedProductDraft: LocalRootPresentationState.EditorDraft?
+    @State private var showsUnresolvedProductDraft = false
     @State private var productForHistory: Product?
     @State private var mountedPresentationID: String?
     @State private var editorRestorationAttemptedPresentationID: String?
@@ -3328,6 +3336,7 @@ struct DatabaseView: View {
         let onEdit: () -> Void
         let onHistory: () -> Void
         let saveFeedback: String?
+        var b6LocalAccess: @MainActor () -> Bool = { false }
 
         private var hasMetrics: Bool {
             product.purchasePrice != nil || product.retailPrice != nil || product.stockQuantity != nil
@@ -3376,6 +3385,22 @@ struct DatabaseView: View {
                 onEdit()
             }
             .onTapGesture(perform: onEdit)
+            .task145B6Render(.entity(id: product.remoteID, kinds: ["create", "update"],
+                route: "database.products", visibleFields: b6VisibleFields), validate: b6LocalAccess)
+        }
+
+        // Same strings supplied to this row's Text/labels; no model fetch or body proof.
+        private var b6VisibleFields: [String: String] {
+            var fields = ["barcode": product.barcode,
+                "productName": product.productName ?? L("product.no_name")]
+            if let item = product.itemNumber, !item.isEmpty { fields["itemNumber"] = item }
+            if let second = product.secondProductName, !second.isEmpty { fields["secondProductName"] = second }
+            if let value = product.purchasePrice { fields["purchasePrice"] = formatCLPMoney(value) }
+            if let value = product.retailPrice { fields["retailPrice"] = formatCLPMoney(value) }
+            if let value = product.stockQuantity { fields["stockQuantity"] = Self.formatQuantity(value) }
+            if let value = product.supplier?.name, !value.isEmpty { fields["supplierName"] = value }
+            if let value = product.category?.name, !value.isEmpty { fields["categoryName"] = value }
+            return fields
         }
 
         private var titleBlock: some View {
@@ -3396,29 +3421,34 @@ struct DatabaseView: View {
             }
         }
 
+        @ViewBuilder
         private var metricsBlock: some View {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 6) {
-                    if hasMetrics {
-                        metricPills
+            if hasMetrics {
+                let pills = metricPills
+                let history = historyButton
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 6) {
+                        pills
+                        history
                     }
-                    historyButton
-                }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    if hasMetrics {
+                    VStack(alignment: .leading, spacing: 6) {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
-                                metricPills
+                                pills
                             }
 
                             VStack(alignment: .leading, spacing: 6) {
-                                metricPills
+                                pills
                             }
                         }
+                        history
                     }
-                    historyButton
                 }
+            } else {
+                // With no metric pills both adaptive alternatives contain
+                // the same History button, so there is only one layout to build.
+                historyButton
             }
         }
 
@@ -3541,6 +3571,10 @@ struct DatabaseView: View {
 
     // filtro in memoria sui prodotti, come facevi in Compose
     private var filteredProducts: [Product] {
+        filteredProducts(from: products)
+    }
+
+    private func filteredProducts(from products: [Product]) -> [Product] {
         let trimmed = barcodeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         let textFiltered: [Product]
         if trimmed.isEmpty {
@@ -3555,6 +3589,9 @@ struct DatabaseView: View {
             return false
             }
         }
+        #if DEBUG
+        if storefrontFilter == .all { Task144RootObservation.performanceQueryResult(query: trimmed, count: textFiltered.count) }
+        #endif
         guard storefrontFilter != .all else { return textFiltered }
         let allowed = storefrontFilter == .conflict
             ? storefrontAuthoringStore.conflictedProductIDs
@@ -3605,6 +3642,14 @@ struct DatabaseView: View {
             },
             set: { newValue in
                 if selectedDatabaseSection == .products {
+                    #if DEBUG
+                    if newValue == Task145PerformanceConfiguration.targetBarcode {
+                        Task144RootObservation.performanceMark("searchInputComplete", facts: "actual-binding-complete")
+                    }
+                    if newValue == "T20-000" {
+                        Task144RootObservation.performanceMark("searchBroadInputComplete", facts: "actual-binding-complete;broad-fixed-prefix")
+                    }
+                    #endif
                     barcodeFilter = newValue
                 } else {
                     namedEntityFilter = newValue
@@ -3656,6 +3701,11 @@ struct DatabaseView: View {
                         .focused($isSearchFocused)
                         .accessibilityLabel(activeSearchPlaceholder)
                         .accessibilityIdentifier("task144.database.search")
+                        .task145B6DeletionQueryControl(barcodeFilter, validate: {
+                            selectedDatabaseSection == .products && storefrontFilter == .all
+                                && isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                                    modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                        })
 
                     if !activeSearchIsEmpty {
                         Button {
@@ -3783,25 +3833,75 @@ struct DatabaseView: View {
 
     @ViewBuilder
     private var productsContent: some View {
-        if products.isEmpty {
+        // One @Query read and one filter per render; actions still query current state.
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogRowStage("products-query-entry")
+        #endif
+        let currentProducts = products
+        let visibleProducts: [Product] = currentProducts.isEmpty ? [] : filteredProducts(from: currentProducts)
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogRowStage(visibleProducts.isEmpty
+            ? "products-query-returned-empty" : "products-query-returned-visible-products")
+        #endif
+        if currentProducts.isEmpty {
             databaseEmptyState
-        } else if filteredProducts.isEmpty {
+                .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.title")),
+                    validate: b6ExactEmptyQueryIsCurrent)
+        } else if visibleProducts.isEmpty {
             filteredProductsEmptyState
+                .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.filtered_title")),
+                    validate: b6ExactEmptyQueryIsCurrent)
         } else {
+            let rowImageScope = imageScope
+            let rowStorefrontScope = storefrontScope
             List {
-                ForEach(filteredProducts) { (product: Product) in
-                    DatabaseProductRow(
-                        product: product,
-                        imageScope: imageScope,
-                        storefrontScope: storefrontScope,
-                        onEdit: {
-                            productToEdit = product
-                        },
-                        onHistory: {
-                            productForHistory = product
-                        },
-                        saveFeedback: savedProductFeedback(for: product)
-                    )
+                ForEach(visibleProducts) { (product: Product) in
+                    VStack(alignment: .leading, spacing: 0) {
+                        DatabaseProductRow(
+                            product: product,
+                            imageScope: rowImageScope,
+                            storefrontScope: rowStorefrontScope,
+                            onEdit: {
+                                #if DEBUG
+                                Task144RootObservation.performanceAction("editor")
+                                #endif
+                                productToEdit = product
+                            },
+                            onHistory: {
+                                productForHistory = product
+                            },
+                            saveFeedback: savedProductFeedback(for: product),
+                            b6LocalAccess: {
+                                isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                                    modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                            }
+                        )
+                        .task145PerformanceRender("dataRender", qualifies: product.barcode == "T20-000001", validate: {
+                            Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                        })
+                        #if DEBUG
+                        .background {
+                            if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache",
+                               product.barcode == "LOCAL-ROOT" {
+                                Task145PerformanceRenderBoundary(event: "task146.cached-catalog", qualifies: true,
+                                    validate: {
+                                        isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalRead(
+                                            .catalog, modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                                    }, onRendered: {
+                                        Task144RootObservation.recordCachedCatalogRender()
+                                        Task144LocalAvailabilityRootFixture.current?.showCachedCatalogDiagnosticsAfterRender()
+                                    })
+                            }
+                        }
+                        #endif
+                        .task145PerformanceRender("searchBroadRender", qualifies: barcodeFilter == "T20-000" && product.barcode == "T20-000001",
+                            facts: product.productName ?? "")
+                        .task145PerformanceRender("searchRender", qualifies: barcodeFilter == "T20-020000" && product.barcode == "T20-020000",
+                            facts: product.productName ?? "")
+                        .task145PerformanceRender("saveRender", qualifies: product.barcode == "T20-020000"
+                            && task145PerformanceSaveMatches(product.productName) && savedProductFeedback(for: product) != nil,
+                            facts: product.productName ?? "", validate: { productToEdit == nil })
+                    }
                     .id(product.barcode)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 }
@@ -3827,6 +3927,14 @@ struct DatabaseView: View {
             .contentMargins(.bottom, 12, for: .scrollContent)
             .scrollPosition(id: $productScrollAnchor)
         }
+    }
+
+    private func b6ExactEmptyQueryIsCurrent() -> Bool {
+        // Existing @Query/filter output only. Never fetch or refresh to manufacture absence.
+        !isFirstSnapshotPreparing && selectedDatabaseSection == .products && storefrontFilter == .all
+            && !barcodeFilter.isEmpty && filteredProducts.isEmpty && isCurrentModelGeneration
+            && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
     }
 
     @ViewBuilder
@@ -3960,9 +4068,15 @@ struct DatabaseView: View {
     }
 
     var body: some View {
-        Group {
+        #if DEBUG
+        let cost = Task144RootObservation.beginCachedCatalogBodyObservation("database-body-inclusive")
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("database-body-inclusive", startedAt: cost) }
+        #endif
+        return Group {
             if isCurrentModelGeneration {
-                activeDatabase
+                // Keep the large toolbar/sheet composition's metadata behind
+                // this stable boundary; Database state and navigation stay owned here.
+                AnyView(activeDatabase)
             }
         }
     }
@@ -3971,6 +4085,15 @@ struct DatabaseView: View {
         ZStack {
             VStack(spacing: 0) {
                 databaseHeader
+                if let conflictNavigationMessage {
+                    Label(conflictNavigationMessage, systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                        .accessibilityIdentifier("task145.product.resolution.navigation-message")
+                }
+                if unresolvedProductDraft != nil {
+                    Button(L("product.review.action")) { showsUnresolvedProductDraft = true }
+                        .accessibilityIdentifier("task145.product.unresolved.open")
+                }
                 databaseContent
             }
             .background(Color(.systemGroupedBackground))
@@ -3984,31 +4107,48 @@ struct DatabaseView: View {
         .accessibilityIdentifier("task140.database.root")
         .background {
             if let receipt = savedProductReceipt, receipt.matches(generationController.activeManifest) {
-                SavedProductReceiptReadback(receipt: receipt) { readback in
+                SavedProductReceiptReadback(receipt: receipt, container: context.container) {
                     guard !Task.isCancelled, isCurrentModelGeneration, savedProductReceipt == receipt,
                           receipt.matches(generationController.activeManifest),
                           currentPendingOwnerUserID.map(AccountBindingStore.accountHash(for:)) == receipt.accountHash,
                           Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container,
                             ownerUserID: currentPendingOwnerUserID) else { return }
-                    savedProductReadback = readback
+                    let ids = Array(receipt.intents.prefix(5).map(\.changeID))
+                    var request = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) })
+                    request.fetchLimit = 6 // Duplicate/extra IDs fail the exact readback.
+                    let readContext = ModelContext(context.container)
+                    guard let changes = try? readContext.fetch(request) else { return }
+                    let readback = receipt.readback(by: changes)
+                    if savedProductReadback != readback { savedProductReadback = readback }
                 }
             }
         }
         .onReceive(localPresentation?.objectWillChange ?? ObservableObjectPublisher()) { _ in
             restoreSavedProductReceipt()
+            routePersistedCatalogConflictReview()
         }
     }
 
     private var activeDatabase: some View {
-        databaseRootSurface
+        #if DEBUG
+        Task144RootObservation.recordCachedCatalogPhase("database-construction-entry")
+        defer { Task144RootObservation.recordCachedCatalogPhase("database-construction-return") }
+        #endif
+        return databaseRootSurface
         .navigationTitle(L("database.title"))
-        .onAppear { restoreLocalPresentation() }
+        .onAppear { restoreLocalPresentation(); routePersistedCatalogConflictReview() }
         .background {
-            DatabaseEditorRestorationHost(presentationID: generationController.presentationID) { presentationID in
-                restoreLocalPresentation(editorPresentationID: presentationID)
+            if hasRetainedEditor,
+               editorRestorationAttemptedPresentationID != generationController.presentationID,
+               !showAddSheet, productToEdit == nil,
+               Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container,
+                   ownerUserID: currentPendingOwnerUserID) {
+                DatabaseEditorRestorationHost(presentationID: generationController.presentationID) { presentationID in
+                    restoreLocalPresentation(editorPresentationID: presentationID)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
         }
         .onChange(of: barcodeFilter) { _, value in
             localPresentation?.update(presentationID: mountedPresentationID) { $0.barcodeFilter = value }
@@ -4052,6 +4192,8 @@ struct DatabaseView: View {
         .toolbar {
             // import / export + nuovo prodotto
             ToolbarItem(placement: .navigationBarTrailing) {
+                let canUseToolbar = !importProgress.isRunning && !isFirstSnapshotPreparing
+                let canWrite = canUseToolbar && localWriteIsAllowed()
                 HStack {
                     Button {
                         // Mostra dialog per scegliere Excel vs CSV
@@ -4060,7 +4202,7 @@ struct DatabaseView: View {
                         Label(L("database.import.title"), systemImage: "tray.and.arrow.down")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing)
+                    .disabled(!canWrite)
                     .accessibilityLabel(L("database.import.title"))
                     .accessibilityIdentifier("task140.database.import")
 
@@ -4070,7 +4212,7 @@ struct DatabaseView: View {
                         Label(L("database.export.title"), systemImage: "square.and.arrow.up")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing)
+                    .disabled(!canUseToolbar || !localReadIsAllowed(.priceHistory))
                     .accessibilityLabel(L("database.export.title"))
 
                     Button {
@@ -4079,40 +4221,52 @@ struct DatabaseView: View {
                         Label(selectedDatabaseSection.addTitle, systemImage: "plus")
                             .labelStyle(.iconOnly)
                     }
-                    .disabled(importProgress.isRunning || isFirstSnapshotPreparing)
+                    .disabled(!canWrite)
                     .accessibilityLabel(selectedDatabaseSection.addTitle)
                 }
             }
         }
-        // Sheet per NUOVO prodotto
+        // Keep the modal content types out of the initial catalog graph.
+        // Each existing presentation binding and dismissal callback remains
+        // on the stable database surface; the editor is built when requested.
         .sheet(isPresented: $showAddSheet, onDismiss: clearRetainedEditor) {
-            NavigationStack {
+            AnyView(NavigationStack {
                 EditProductView(
                     initialBarcode: pendingBarcodeForNewProduct,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
-        // Sheet per MODIFICA prodotto esistente
         .sheet(item: $productToEdit, onDismiss: clearRetainedEditor) { (product: Product) in
-            NavigationStack {
+            AnyView(NavigationStack {
                 EditProductView(
                     product: product,
-                    pendingOwnerUserID: currentPendingOwnerUserID
+                    pendingOwnerUserID: currentPendingOwnerUserID,
+                    persistedConflictChangeID: persistedConflictChangeID
                 )
-            }
+            })
         }
-        // Sheet per storico prezzi
+        .sheet(isPresented: $showsUnresolvedProductDraft) {
+            AnyView(Group {
+                if let draft = unresolvedProductDraft {
+                    UnresolvedProductDraftView(draft: draft) {
+                        guard isCurrentModelGeneration else { return }
+                        localPresentation?.update(presentationID: mountedPresentationID) { $0.editor = nil }
+                        unresolvedProductDraft = nil
+                    }
+                }
+            })
+        }
         .sheet(item: $productForHistory) { (product: Product) in
-            NavigationStack {
+            AnyView(NavigationStack {
                 ProductPriceHistoryView(
                     product: product,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
         .sheet(item: $namedEntityEditor) { presentation in
-            NavigationStack {
+            AnyView(NavigationStack {
                 DatabaseNamedEntityEditorView(
                     kind: presentation.kind,
                     supplier: presentation.supplier,
@@ -4122,21 +4276,20 @@ struct DatabaseView: View {
                     products: products,
                     pendingOwnerUserID: currentPendingOwnerUserID
                 )
-            }
+            })
         }
-        // Sheet per condividere il CSV/XLSX export
         .sheet(isPresented: $showingExportSheet) {
-            if let exportURL {
-                ShareSheet(items: [exportURL])
-            } else {
-                Text(L("database.no_file_to_share"))
-                    .padding()
-            }
+            AnyView(Group {
+                if let exportURL {
+                    ShareSheet(items: [exportURL])
+                } else {
+                    Text(L("database.no_file_to_share"))
+                        .padding()
+                }
+            })
         }
-
-        // Sheet per l’analisi di import da Excel
         .sheet(item: $importAnalysisSession, onDismiss: handleImportAnalysisDismissed) { session in
-            NavigationStack {
+            AnyView(NavigationStack {
                 ImportAnalysisView(
                     session: session,
                     hasWorkToApply: {
@@ -4149,11 +4302,10 @@ struct DatabaseView: View {
                         try await applyConfirmedImportAnalysis()
                     }
                 )
-            }
+            })
         }
-        // Sheet per scanner barcode
         .sheet(isPresented: $showScanner) {
-            ScannerView(
+            AnyView(ScannerView(
                 title: L("database.scanner_title"),
                 fallbackActionTitle: L("scanner.action.enter_manually"),
                 onFallbackRequested: {
@@ -4162,10 +4314,10 @@ struct DatabaseView: View {
                 }
             ) { code in
                 handleDatabaseScan(code)
-            }
+            })
         }
         .sheet(item: $fullImportResultPayload) { payload in
-            FullImportResultView(
+            AnyView(FullImportResultView(
                 payload: payload,
                 onClose: clearPresentedFullImportResult,
                 onVerify: {
@@ -4176,7 +4328,7 @@ struct DatabaseView: View {
             )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
-            .interactiveDismissDisabled()
+            .interactiveDismissDisabled())
         }
 
         .confirmationDialog(
@@ -4389,6 +4541,11 @@ struct DatabaseView: View {
                 modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
         ) else { return }
         if editorPresentationID == nil {
+            // A fully admitted root with an empty draft has no editor to attach.
+            // If admission was deferred, a later retained draft can still attach.
+            if values.editor == nil {
+                editorRestorationAttemptedPresentationID = generationController.presentationID
+            }
             savedProductReceipt = values.savedProduct
             savedProductReadback = nil
             selectedDatabaseSection = DatabaseSection.allCases.first {
@@ -4423,18 +4580,64 @@ struct DatabaseView: View {
                     Task144RootObservation.recordEditorCutover("cutover-editor-restored", "current.\(mountedPresentationID == generationController.presentationID)",
                         callsite: "DatabaseView.restoreLocalPresentation")
                     #endif
+                } else {
+                    unresolvedProductDraft = editor
+                    showsUnresolvedProductDraft = true
                 }
             } catch {
-                // A vanished/ambiguous target cannot rebind an old model or
-                // authorize a Save in a different generation.
+                // Preserve values only; no old-generation model and no implicit create.
+                unresolvedProductDraft = editor
+                showsUnresolvedProductDraft = true
             }
+        }
+    }
+
+    private func routePersistedCatalogConflictReview() {
+        guard isCurrentModelGeneration,
+              let request = localPresentation?.catalogConflictReviewRequest(presentationID: mountedPresentationID),
+              Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+        else { return }
+        if let editing = productToEdit {
+            guard editing.remoteID == request.remoteID else {
+                conflictNavigationMessage = L("product.resolution.navigation_busy")
+                return
+            }
+            // Reuse this editor and its retained input; only open its saved revision review.
+            persistedConflictChangeID = request.changeID
+            localPresentation?.clearCatalogConflictReviewRequest(id: request.id, presentationID: mountedPresentationID)
+            conflictNavigationMessage = nil
+            return
+        }
+        guard !showAddSheet, !showsUnresolvedProductDraft, unresolvedProductDraft == nil,
+              productForHistory == nil, namedEntityEditor == nil, !importProgress.isRunning, importAnalysisSession == nil else {
+            conflictNavigationMessage = L("product.resolution.navigation_busy")
+            return
+        }
+        do {
+            let remoteID = request.remoteID
+            var descriptor = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID })
+            descriptor.fetchLimit = 2
+            let matches = try context.fetch(descriptor)
+            guard matches.count == 1 else {
+                conflictNavigationMessage = L("product.review.unavailable")
+                return
+            }
+            persistedConflictChangeID = request.changeID
+            productToEdit = matches[0]
+            localPresentation?.clearCatalogConflictReviewRequest(id: request.id, presentationID: mountedPresentationID)
+            conflictNavigationMessage = nil
+        } catch {
+            conflictNavigationMessage = L("product.resolution.invalidated")
         }
     }
 
     private func clearRetainedEditor() {
         guard isCurrentModelGeneration else { return }
         localPresentation?.update(presentationID: mountedPresentationID) { $0.editor = nil }
+        persistedConflictChangeID = nil
         restoreSavedProductReceipt()
+        routePersistedCatalogConflictReview()
     }
 
     private func restoreSavedProductReceipt() {
@@ -4452,34 +4655,26 @@ struct DatabaseView: View {
         return L(savedProductReadback?.isCloudConfirmed == true ? "product.save.cloud_confirmed" : "product.save.local_pending")
     }
 
-    /// One bounded exact-ID query for the current Save, outside list rows.
-    /// SwiftData pointers stay in this mounted generation; the receipt is values.
+    /// The ACK commits from a separate context. Re-read the current Save
+    /// after that store commits instead of relying on the view's cached models.
     private struct SavedProductReceiptReadback: View {
         let receipt: LocalProductSaveReceipt
-        let publish: (LocalProductSaveReadback) -> Void
-        @Query private var changes: [LocalPendingChange]
+        let container: ModelContainer
+        let refresh: () -> Void
 
-        init(receipt: LocalProductSaveReceipt, publish: @escaping (LocalProductSaveReadback) -> Void) {
-            self.receipt = receipt
-            self.publish = publish
-            let ids = Array(receipt.intents.prefix(5).map(\.changeID))
-            var request = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) })
-            request.fetchLimit = 6 // Duplicate/extra IDs fail the exact readback.
-            _changes = Query(request)
-        }
         var body: some View {
-            let readback = receipt.readback(by: changes)
-            let scopeID = [receipt.accountHash, receipt.storeIdentity.storeId,
-                receipt.storeIdentity.localStoreId, receipt.shopID.uuidString,
-                receipt.deviceIdentityHash].joined(separator: "|")
-            let readbackID = scopeID + "|" + receipt.productFingerprint + "|"
-                + receipt.intents.map(\.eventFingerprint).joined(separator: "|") + ":\(readback.isCloudConfirmed)"
-                + ":\(readback.supplierRemoteID?.uuidString ?? "none"):\(readback.categoryRemoteID?.uuidString ?? "none")"
             Color.clear.frame(width: 0, height: 0)
-                .task(id: readbackID) {
-                    guard !Task.isCancelled else { return }
-                    publish(readback)
+                .task(id: receipt) { refresh() }
+                .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+                    .compactMap(Self.savedContainerID)
+                    .receive(on: DispatchQueue.main)) { savedContainerID in
+                    guard savedContainerID == ObjectIdentifier(container) else { return }
+                    refresh()
                 }
+        }
+
+        nonisolated private static func savedContainerID(_ notification: Notification) -> ObjectIdentifier? {
+            (notification.object as? ModelContext).map { ObjectIdentifier($0.container) }
         }
     }
 
@@ -4586,6 +4781,9 @@ struct DatabaseView: View {
     }
 
     private func confirmDeleteProducts() {
+        #if DEBUG
+        PilotCommitTrace.b6SourceMutationBegin(categories: ["delete"])
+        #endif
         defer { productsPendingDeletion = [] }
         let deletionTargets = productsPendingDeletion.map {
             (
@@ -4594,11 +4792,32 @@ struct DatabaseView: View {
             )
         }
 
+        #if DEBUG
+        // Observation only: capture outside the local mutation lease. The
+        // helper compares the lease carried by that fence without reacquiring it.
+        let b6Scope = PilotCommitTrace.b6ObservationEnabled
+            ? currentPendingOwnerUserID.flatMap {
+                try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: $0)
+            }
+            : nil
+        #endif
         do {
             try Task126OwnerStoreGate.withLocalMutationFence(
                 modelContainer: context.container,
                 ownerUserID: currentPendingOwnerUserID
             ) { freshContext in
+                #if DEBUG
+                var b6Tickets: [String] = []
+                var b6CommitReturned = false
+                defer {
+                    if !b6CommitReturned, !b6Tickets.isEmpty {
+                        let b6End = PilotCommitTrace.b6Now()
+                        for ticket in b6Tickets {
+                            PilotCommitTrace.b6LocalEnd(ticket, returned: false, ns: b6End)
+                        }
+                    }
+                }
+                #endif
                 let accumulator = LocalPendingChangeAccumulator(
                     context: freshContext,
                     ownerUserID: currentPendingOwnerUserID
@@ -4614,7 +4833,7 @@ struct DatabaseView: View {
                             == target.fingerprint else {
                         throw Task126OwnerStoreGateError.localRemoteConflictRequiresReview
                     }
-                    try accumulator.recordProductChange(
+                    let pendingChange = try accumulator.recordProductChange(
                         product: product,
                         operation: .delete,
                         origin: .manualCatalogSave,
@@ -4622,9 +4841,31 @@ struct DatabaseView: View {
                         baselineFingerprintHash: LocalPendingChangeLogicalKey.productFingerprintHash(product)
                     )
                     try accumulator.supersedeProductPriceChanges(for: product)
+                    #if DEBUG
+                    if PilotCommitTrace.b6ObservationEnabled,
+                       let pendingChange,
+                       let ticket = PilotCommitTrace.b6LocalDeleteBegin(
+                        product: product,
+                        intents: [LocalPendingChangeCASToken(pendingChange)],
+                        scope: b6Scope
+                       ) {
+                        b6Tickets.append(ticket)
+                    }
+                    #else
+                    _ = pendingChange
+                    #endif
                     freshContext.delete(product)
                 }
                 try freshContext.save()
+                #if DEBUG
+                if !b6Tickets.isEmpty {
+                    let b6End = PilotCommitTrace.b6Now()
+                    b6CommitReturned = true
+                    for ticket in b6Tickets {
+                        PilotCommitTrace.b6LocalEnd(ticket, returned: true, ns: b6End)
+                    }
+                }
+                #endif
             }
         } catch {
             #if DEBUG
@@ -4636,6 +4877,7 @@ struct DatabaseView: View {
     // MARK: - Export prodotti (XLSX di default)
 
     private func exportProducts() {
+        guard localReadIsAllowed(.priceHistory) else { return }
         do {
             // Ora esportiamo direttamente in XLSX
             let url = try makeProductsXLSX()
@@ -4647,6 +4889,7 @@ struct DatabaseView: View {
     }
 
     private func exportFullDatabase() {
+        guard localReadIsAllowed(.priceHistory) else { return }
         do {
             let url = try makeFullDatabaseXLSX()
             exportURL = url

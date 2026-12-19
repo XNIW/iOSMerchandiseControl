@@ -37,6 +37,14 @@ final class Task115RealRootLifecycleTests: XCTestCase {
 
         XCTAssertTrue(methodSource.contains("SyncBootstrapReadiness.shouldStart("))
         XCTAssertTrue(methodSource.contains("await syncOrchestrator.bootstrap(scenePhase: scenePhase)"))
+
+        let orchestrator = try String(contentsOf: repositoryRoot.appendingPathComponent(
+            "iOSMerchandiseControl/Sync/SyncOrchestrator.swift"), encoding: .utf8)
+        let bootstrap = try XCTUnwrap(orchestrator.range(of: "func bootstrap(scenePhase: ScenePhase) async"))
+        let sceneChange = try XCTUnwrap(orchestrator.range(of: "func handleScenePhaseChanged(", range: bootstrap.upperBound..<orchestrator.endIndex))
+        let bootstrapSource = orchestrator[bootstrap.upperBound..<sceneChange.lowerBound]
+        XCTAssertTrue(bootstrapSource.contains("reconnectScheduler?.setForeground(currentScenePhase == .active)"))
+        XCTAssertFalse(bootstrapSource.contains("reconnectScheduler?.setForeground(scenePhase == .active)"))
     }
 
     func testRealContentRootStartsWithFakeDependenciesWithoutSupabaseLive() throws {
