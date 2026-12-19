@@ -6680,11 +6680,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectCurrentOptions(tab, label: titles[index], timing: &timing)
                 } else {
+                    var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
+                    defer { cells[index]["nativeTabSelection"] = timing }
                     tab.tap()
+                    timing["tapReturnedUptime"] = ProcessInfo.processInfo.systemUptime
                     let selectedPublication = XCTNSPredicateExpectation(
                         predicate: NSPredicate(format: "isSelected == true"), object: selected.element(boundBy: 0))
-                    try t18Require(XCTWaiter.wait(for: [selectedPublication], timeout: 5) == .completed,
-                        route + "-tab-not-selected")
+                    timing["selectionWaitStartedUptime"] = ProcessInfo.processInfo.systemUptime
+                    let selectionResult = XCTWaiter.wait(for: [selectedPublication], timeout: 5)
+                    timing["selectionWaitReturnedUptime"] = ProcessInfo.processInfo.systemUptime
+                    timing["result"] = selectionResult.rawValue
+                    try t18Require(selectionResult == .completed, route + "-tab-not-selected")
                 }
                 try t18Require(app.alerts.count == 0, route + "-unexpected-modal")
                 if route == "options" {
@@ -6803,6 +6809,15 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             do { try t18EmitResult(groupID: groupID, failure: failure, cells: cells) }
             catch { print("TASK145_T18_RESULT_ENCODING_FAILURE " + groupID) }
             if app.state != .notRunning {
+                if (state == "idle" && failure?.hasSuffix("-tab-not-selected") == true)
+                    || (state == "recovery" && failure == "inventory-tab-not-selected") {
+                    let native = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
+                    if let raw = native.value as? String, raw.utf8.count <= 8192 {
+                        let input = XCTAttachment(string: raw)
+                        input.name = "T18 FIRST_FAIL tab transitions " + groupID
+                        input.lifetime = .keepAlways; add(input)
+                    }
+                }
                 if failure == "database-keyboard-input-not-retained" {
                     // The original FAIL is already persisted. Read this existing
                     // native getter directly; hierarchy snapshots may truncate it.
@@ -6818,14 +6833,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 screenshot.name = "T18 FIRST_FAIL " + groupID; screenshot.lifetime = .keepAlways; add(screenshot)
                 let ax = XCTAttachment(string: app.debugDescription)
                 ax.name = "T18 FIRST_FAIL AX " + groupID; ax.lifetime = .keepAlways; add(ax)
-                if failure == "inventory-tab-not-selected", state == "recovery" {
-                    let native = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
-                    if let raw = native.value as? String, raw.utf8.count <= 8192 {
-                        let input = XCTAttachment(string: raw)
-                        input.name = "T18 FIRST_FAIL tab transitions " + groupID
-                        input.lifetime = .keepAlways; add(input)
-                    }
-                }
             }
             XCTFail("T18 \(groupID): \(failure!); dependent cells NOT_TRAVERSED")
         }

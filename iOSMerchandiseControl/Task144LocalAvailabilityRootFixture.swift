@@ -655,11 +655,13 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     let shopContextStore: ShopContextStore
     let stateStore: SyncStateStore
     private let usesT18AutomaticHeldRecovery: Bool
+    private let observesT18IdleTabTransitions: Bool
     private let observesT18OSOffline: Bool
     private var t18OSPathObserver: AutomaticSyncNetworkReachabilityObserver?
     private var t18OSPathSequence = 0
     private var t18OSPathObservedUptime: TimeInterval?
     private var t18TabTransitions: [[String: Any]] = []
+    private var t18DroppedTabTransitions = 0
     private var usesT19InitialCanonicalRecovery: Bool {
         t19Control?.collecting == false && restartControl?.reopening == false
             && !facts.contains("task145.restart.admission-held")
@@ -821,6 +823,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         namespace = runID
         emptyBootstrap = ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_EMPTY_BOOTSTRAP"] == "1"
         let t18Environment = ProcessInfo.processInfo.environment
+        observesT18IdleTabTransitions = t18Environment["TASK145_T18_OBSERVATION"] == "1"
+            && t18Environment["TASK145_SCOPE_INCREMENTAL_UI"] == "healthy-incremental"
         // This requests observation only; it never supplies a connectivity result.
         observesT18OSOffline = t18Environment["TASK145_T18_OBSERVATION"] == "1"
             && t18Environment["TASK146_T18_OS_OFFLINE"] == "1"
@@ -1398,9 +1402,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     }
 
     // TASK145_T18_INSERT_BEGIN passive-snapshot
-    func recordT18TabTransition(_ stage: String, tab: Int) {
-        guard usesT18AutomaticHeldRecovery, t18TabTransitions.count < 24 else { return }
-        t18TabTransitions.append(["stage": stage, "tab": tab, "uptime": ProcessInfo.processInfo.systemUptime])
+    func recordT18TabTransition(_ stage: String, tab: Int, currentTab: Int, presentationID: String) {
+        guard usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions else { return }
+        guard t18TabTransitions.count < 24 else {
+            t18DroppedTabTransitions += 1
+            return
+        }
+        t18TabTransitions.append(["stage": stage, "tab": tab, "currentTab": currentTab,
+            "presentationID": presentationID, "uptime": ProcessInfo.processInfo.systemUptime])
     }
 
     /// Closed, on-demand reads for the existing UIKit AX observation control.
@@ -1468,7 +1477,10 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         result["journalPresent"] = journalPresent
         result["journalPhase"] = journal?.phase.rawValue ?? "none"
         result["heldPage"] = facts.contains("task144.controlled.held") && transport.holdsProducts && !transport.isReleased
-        if usesT18AutomaticHeldRecovery { result["tabTransitions"] = t18TabTransitions }
+        if usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions {
+            result["tabTransitions"] = t18TabTransitions
+            result["droppedTabTransitions"] = t18DroppedTabTransitions
+        }
         result["fixtureFailure"] = facts.contains("task144.controlled.failure")
         result["healthyTerminal"] = facts.contains("task145.seq6.automatic-terminal")
         result["membershipRefused"] = seq6Control?.state.facts["server-membership"] == "revoked"
