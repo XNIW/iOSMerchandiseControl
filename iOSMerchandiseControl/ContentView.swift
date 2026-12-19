@@ -671,6 +671,9 @@ struct ContentView: View {
 
     @ViewBuilder
     private func tabContent(syncOrchestrator: SyncOrchestrator?, hidesBusinessData: Bool) -> some View {
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogStartupBoundary("tab-content-entry")
+        #endif
         let presentationID = syncStoreGenerationController.presentationID
         let showsInventory = selectedTab == 0 || openedTabs.contains(0)
         let showsDatabase = selectedTab == 1 || openedTabs.contains(1)
@@ -680,6 +683,7 @@ struct ContentView: View {
         let _ = {
             if catalogAvailable, showsDatabase {
                 Task144RootObservation.recordCachedCatalogRowStage("content-catalog-authorized")
+                Task144RootObservation.recordCachedCatalogStartupBoundary("tab-content-authorized")
             }
         }()
         #endif

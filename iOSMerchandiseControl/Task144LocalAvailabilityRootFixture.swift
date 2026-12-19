@@ -122,6 +122,22 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     // The existing RAM observation now distinguishes wall time from cumulative
     // process/main CPU at five closed boundaries; no sampling task is added.
     private var cachedCatalogResources: [String: [String: UInt64]] = [:]
+    private var cachedCatalogStartupBoundaries: [String: [String: UInt64]] = [:]
+
+    static func recordCachedCatalogStartupBoundary(_ phase: String) {
+        guard observesCachedCatalogCosts else { return }
+        shared.lock.lock(); defer { shared.lock.unlock() }
+        guard shared.cachedCatalogRenderedAt == nil,
+              shared.cachedCatalogStartupBoundaries[phase] == nil else { return }
+        var values = Task145PerformanceResourceSnapshot.captureCurrentMainThreadCPU(prefix: "")
+        values["uptime_ns"] = DispatchTime.now().uptimeNanoseconds
+        var usage = rusage()
+        if getrusage(0, &usage) == 0 {
+            values["process_user_us"] = UInt64(usage.ru_utime.tv_sec) * 1_000_000 + UInt64(usage.ru_utime.tv_usec)
+            values["process_system_us"] = UInt64(usage.ru_stime.tv_sec) * 1_000_000 + UInt64(usage.ru_stime.tv_usec)
+        }
+        shared.cachedCatalogStartupBoundaries[phase] = values
+    }
     private static let cachedCatalogResourcePhases: Set<String> = [
         "app-init-entry", "app-init-return", "readback-resumed", "publication-authority-return"
     ]
@@ -221,7 +237,8 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
             "phases": shared.cachedCatalogPhases,
             "firstRowStages": shared.cachedCatalogRowStages,
             "mainSynchronousCostsInclusive": shared.cachedCatalogSynchronousCosts,
-            "cumulativeResourceSnapshots": shared.cachedCatalogResources]
+            "cumulativeResourceSnapshots": shared.cachedCatalogResources,
+            "startupBoundaries": shared.cachedCatalogStartupBoundaries]
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
@@ -1099,7 +1116,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             Task144RootObservation.recordCachedCatalogPhase("auth-setup-entry")
             NSLog("TASK146_B2_COST39 phase.auth-setup-entry uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
         }
+        Task144RootObservation.recordCachedCatalogStartupBoundary("auth-setup-start")
         let storage = Task144ControlledAuthStorage()
+        Task144RootObservation.recordCachedCatalogStartupBoundary("auth-storage-created")
         let host = "task144-\(runID.uuidString.lowercased()).example.invalid"
         let user = User(id: owner, appMetadata: [:], userMetadata: [:], aud: "authenticated",
             email: "local-availability-fixture@long-account-domain.example.invalid", createdAt: Date(timeIntervalSince1970: 1_700_000_000), updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
@@ -1108,16 +1127,22 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             refreshToken: "task144-controlled-refresh", user: user)
         try storage.store(key: "sb-\(host.split(separator: ".")[0])-auth-token",
             value: JSONEncoder().encode(authSession))
+        Task144RootObservation.recordCachedCatalogStartupBoundary("auth-session-serialized")
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [Task144ControlledNetworkBlocker.self]
+        Task144RootObservation.recordCachedCatalogStartupBoundary("urlsession-configured")
         session = URLSession(configuration: configuration)
+        Task144RootObservation.recordCachedCatalogStartupBoundary("urlsession-created")
         let provider = SupabaseClientProvider(config: .init(projectURL: URL(string: "https://\(host)")!,
             publishableKey: "task144-controlled-public", productImageAPIBaseURL: nil),
             authStorage: storage, session: session, autoRefreshToken: false,
             authRegistry: SupabaseAuthClientRegistry())
+        Task144RootObservation.recordCachedCatalogStartupBoundary("provider-created")
         b2InitStage = "auth-service-create"
         let authService = SupabaseAuthService(provider: provider)
+        Task144RootObservation.recordCachedCatalogStartupBoundary("auth-service-created")
         authViewModel = SupabaseAuthViewModel(authService: authService)
+        Task144RootObservation.recordCachedCatalogStartupBoundary("auth-viewmodel-created")
         b2InitStage = "post-auth-fixture-controls"
         if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
             Task144RootObservation.recordCachedCatalogPhase("auth-setup-return")
