@@ -5772,17 +5772,40 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
         try c3OptionsRevealLocalProduct(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
             stage: "C3-return-A-local", downstream: ["qualified-summary-return"])
-        let summaryDeadline = ProcessInfo.processInfo.systemUptime + 10
-        let summaryReturned = summary.waitForExistence(timeout: max(0, summaryDeadline - ProcessInfo.processInfo.systemUptime))
-        let returnedViewport = try c3OptionsViewport(returnedForm, stage: "C3-return-A-summary-viewport",
-            ordinal: 0, deadline: summaryDeadline, collectContentAnchors: false,
+        let summaryStarted = ProcessInfo.processInfo.systemUptime
+        let summaryDeadline = summaryStarted + 10
+        var decisions: [[String: Any]] = []
+        var returnedProductIsVisible = false
+        do {
+            defer {
+                let observation: [String: Any] = ["startedUptime": summaryStarted,
+                    "deadlineUptime": summaryDeadline, "decisions": decisions,
+                    "returnedProductIsVisible": returnedProductIsVisible]
+                let data = (try? JSONSerialization.data(withJSONObject: observation, options: [.sortedKeys])) ?? Data()
+                let result = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+                result.name = "TASK145 C3 current A native summary decision"
+                result.lifetime = .keepAlways; add(result)
+            }
+            // Every attempt uses a new native hierarchy. The exact product,
+            // its enclosing cell, viewport and absence of the unavailable
+            // marker must all hold in the same original ten-second window.
+            while ProcessInfo.processInfo.systemUptime < summaryDeadline {
+                let viewport = try c3OptionsViewport(returnedForm, stage: "C3-return-A-summary-viewport",
+                    ordinal: decisions.count, deadline: summaryDeadline, collectContentAnchors: false,
+                    downstream: ["qualified-summary-return"])
+                let now = ProcessInfo.processInfo.systemUptime
+                let evidence = viewport.localSummaryObservation
+                let visible = viewport.localProductIsVisible && evidence.globalProductRows == 1
+                    && evidence.unavailableRows == 0 && now < summaryDeadline
+                decisions.append(evidence.diagnostic(evaluated: now, deadline: summaryDeadline, qualified: visible))
+                if visible { returnedProductIsVisible = true; break }
+            }
+        }
+        try scopeRequire(returnedProductIsVisible, stage: "C3-current-A-summary-return",
             downstream: ["qualified-summary-return"])
-        try scopeRequire(summaryReturned && returnedViewport.localProductIsVisible && !unavailable.exists
-            && ProcessInfo.processInfo.systemUptime < summaryDeadline,
-            stage: "C3-current-A-summary-return", downstream: ["qualified-summary-return"])
         try c3RequireLocalSummaryValues(returnedForm,
             stage: "C3-real-A-values-return-without-injection", downstream: [],
-            passiveCardVisible: returnedViewport.localProductIsVisible)
+            passiveCardVisible: returnedProductIsVisible)
         let returned = try scopeObserveAndRead("C3 explicit A return qualifies original preserved body")
         let returnedBody = try scopeLastValues(returned, kind: "native-ui-checkpoint")
         try scopeRequire(returnedBody["fingerprint"] == original["initial-fingerprint"]
@@ -6051,12 +6074,36 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             return lines.joined(separator: "\n")
         }
     }
+    private struct C3LocalSummaryObservation {
+        let globalProductRows: Int
+        let formProductRows: Int
+        let containingCells: Int
+        let unavailableRows: Int
+        let productFrame: CGRect?
+        let cellFrame: CGRect?
+        let viewport: CGRect
+        let captureStarted: TimeInterval
+        let captureFinished: TimeInterval
+        let productVisible: Bool
+
+        func diagnostic(evaluated: TimeInterval, deadline: TimeInterval, qualified: Bool) -> [String: Any] {
+            ["globalProductRows": globalProductRows, "formProductRows": formProductRows,
+             "containingCells": containingCells, "unavailableRows": unavailableRows,
+             "productFrame": productFrame.map { NSCoder.string(for: $0) } ?? "absent",
+             "cellFrame": cellFrame.map { NSCoder.string(for: $0) } ?? "absent",
+             "viewport": NSCoder.string(for: viewport), "productVisible": productVisible,
+             "captureStartedUptime": captureStarted, "captureFinishedUptime": captureFinished,
+             "evaluatedUptime": evaluated, "remainingSeconds": deadline - evaluated, "qualified": qualified]
+        }
+    }
+
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
                                    deadline: TimeInterval, collectContentAnchors: Bool = true,
                                    footerLabelForBottomWitness: String? = nil, downstream: [String]) throws -> (
                                     anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint,
                                     decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool,
+                                    localSummaryObservation: C3LocalSummaryObservation,
                                     bottomFooterExists: Bool, deferredScreenshot: String?) {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-before-viewport", downstream: downstream)
@@ -6123,13 +6170,26 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             && $0.identifier == "options.local-database-summary" && $0.label == "Products, 1" }
         // The text is passive, and the larger cell may extend below the tab bar.
         // Require the exact row inside the viewport and its unique native cell.
-        let localProductIsVisible = localProducts.count == 1 && localProducts.allSatisfy { product in
+        let product = localProducts.count == 1 ? localProducts.first : nil
+        let containingCells = product.map { product in
+            formNodes.filter { cell in
+                cell.elementType == .cell && cell.path.count < product.path.count
+                    && product.path.starts(with: cell.path) && cell.frame.contains(product.frame)
+            }
+        } ?? []
+        let localProductIsVisible = product.map { product in
             product.frame.width > 0 && product.frame.height > 0 && viewportFrame.contains(product.frame)
-                && formNodes.filter { cell in
-                    cell.elementType == .cell && cell.path.count < product.path.count
-                        && product.path.starts(with: cell.path) && cell.frame.contains(product.frame)
-                }.count == 1
-        }
+                && containingCells.count == 1
+        } ?? false
+        let summaryObservation = C3LocalSummaryObservation(
+            globalProductRows: nodes.filter { $0.elementType == .staticText
+                && $0.identifier == "options.local-database-summary" && $0.label == "Products, 1" }.count,
+            formProductRows: localProducts.count, containingCells: containingCells.count,
+            unavailableRows: nodes.filter { $0.elementType == .staticText
+                && $0.identifier == "options.business-summary-unavailable" }.count,
+            productFrame: product?.frame, cellFrame: containingCells.count == 1 ? containingCells.first?.frame : nil,
+            viewport: viewportFrame, captureStarted: captureStarted, captureFinished: captureFinished,
+            productVisible: localProductIsVisible)
         if !collectContentAnchors {
             // Use this same fresh hierarchy for Review geometry; the caller
             // still requires its actual live hit point before the sole tap.
@@ -6142,7 +6202,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 .map { $0.value ?? "UNAVAILABLE" }
             return (anchors: [:], viewport: viewportFrame, applicationOrigin: root.frame.origin,
                 decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible,
-                bottomFooterExists: false, deferredScreenshot: nil)
+                localSummaryObservation: summaryObservation, bottomFooterExists: false, deferredScreenshot: nil)
         }
         // These eight source-unique OptionRow roles are Buttons in Section bodies,
         // never Theme/Language/Cloud headers. Titles and subtitles are the pinned English UI.
@@ -6351,7 +6411,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         screenshotHandedOff = true
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
             decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible,
-            bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
+            localSummaryObservation: summaryObservation, bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
     }
     private func c3OptionsDrag(_ form: XCUIElement, viewport: CGRect, applicationOrigin: CGPoint, upward: Bool,
                                halfStepFraction: CGFloat = 0.29, velocity: XCUIGestureVelocity = .slow) {
