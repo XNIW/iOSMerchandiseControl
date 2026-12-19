@@ -968,6 +968,16 @@ private struct AppSyncRootHost<Content: View>: View {
 
         let published = showsRootBanner && significantWorkVisible ? rootBannerState : .hidden
         content(syncOrchestrator)
+            #if DEBUG
+            .background {
+                if ProcessInfo.processInfo.environment["TASK145_ROOT_PRESENTATION_OBSERVATION"] == "1" {
+                    Task145PerformanceReadback(identifier: "task145.root-presentation.startup-readiness",
+                        readValue: { syncOrchestrator.rootPresentationStartupReadiness })
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            #endif
             .onChange(of: published, initial: true) { _, state in publishPresentation(syncOrchestrator, state) }
             .task(id: syncOrchestrator.visibleWorkInvocationID) {
                 significantWorkVisible = false

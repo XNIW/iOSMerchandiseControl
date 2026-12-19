@@ -39,7 +39,17 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
         app.launchEnvironment = ["TASK144_LOCAL_AVAILABILITY_FIXTURE": namespace,
             "TASK131_INITIAL_TAB": "options", "TASK145_ROOT_PRESENTATION_OBSERVATION": "1"]
         app.launch()
+        let startupDeadline = ProcessInfo.processInfo.systemUptime + 20
         try requirePresentation(app.staticTexts["task144.controlled.held"].waitForExistence(timeout: 20), "real-held-recovery")
+        // A real initial network opportunity can still be scheduled after the
+        // held transport appears. Qualify actual quiescence within the original
+        // startup budget before the control establishes the stale quiet phase.
+        let startupReadiness = app.otherElements["task145.root-presentation.startup-readiness"]
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "SETTLED"),
+            object: startupReadiness)
+        try requirePresentation(XCTWaiter.wait(for: [settled],
+            timeout: max(0, startupDeadline - ProcessInfo.processInfo.systemUptime)) == .completed,
+            "real-initial-network-and-foreground-opportunities-settled")
         if category == .accessibilityExtraExtraExtraLarge {
             try requirePresentation(app.staticTexts["task144.controlled.content-size.accessibility-xxxl"].waitForExistence(timeout: 5), "actual-max-font")
         }

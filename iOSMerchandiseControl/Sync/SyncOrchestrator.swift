@@ -397,6 +397,18 @@ final class SyncOrchestrator: ObservableObject {
     }
 
     #if DEBUG
+    /// A quiet-root witness can establish its controlled phase after the
+    /// normal startup path and its real reachability intent have completed.
+    var rootPresentationStartupReadiness: String {
+        guard !isStopped, didReachInteractiveUI else { return "WAITING_FOR_ROOT" }
+        guard reconnectScheduler?.hasSettledInitialNetworkOpportunity == true else {
+            return "WAITING_FOR_NETWORK"
+        }
+        guard foregroundTask == nil, !stateStore.hasActivePresentationInvocation,
+              !automaticRuntime.isRunning else { return "WAITING_FOR_FOREGROUND" }
+        return "SETTLED"
+    }
+
     /// Test fixture teardown must also join the outer terminal-result handler.
     /// A provider's return alone does not mean this task has released its scope.
     func awaitStoppedForegroundTaskForTesting() async {

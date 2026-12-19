@@ -55,6 +55,15 @@ final class AutomaticSyncReconnectScheduler: @unchecked Sendable {
         cancelPendingIntent()
     }
 
+    #if DEBUG
+    /// Read-only admission for witnesses that require the startup network
+    /// opportunity to finish before they establish a synthetic quiet phase.
+    var hasSettledInitialNetworkOpportunity: Bool {
+        guard let lastStatus, lastStatus != .unknown else { return false }
+        return pendingTask == nil
+    }
+    #endif
+
     private func scheduleReconnectIntent() {
         cancelPendingIntent()
         let delay = UInt64(debounce * 1_000_000_000)
