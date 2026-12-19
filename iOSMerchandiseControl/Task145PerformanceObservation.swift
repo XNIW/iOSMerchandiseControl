@@ -350,6 +350,14 @@ enum Task146T19TabObservation {
     private static var lastPublicationMismatch: [String: Any] = [:]
     private static var firstOptionsRequest: Int?
     private static var firstOptionsWork: [[String: Any]] = []
+    private static var optionsLayoutPublications: [[String: Any]] = []
+
+    static func recordOptionsLayoutPublications(started: TimeInterval, count: Int, changed: Bool) {
+        guard enabled, optionsLayoutPublications.count < 16 else { return }
+        optionsLayoutPublications.append(["request": requestOrdinal, "startedUptime": started,
+            "returnedUptime": ProcessInfo.processInfo.systemUptime, "notifications": count,
+            "changed": changed])
+    }
 
     static func beginFirstOptionsWork() -> TimeInterval? {
         guard enabled, requestedTab == 3, requestOrdinal > 0 else { return nil }
@@ -850,6 +858,7 @@ enum Task146T19TabObservation {
             "repeatedEvents": repeatedEvents, "repeatedEventCountsCapped": repeatedEventCountsCapped,
             "lastPublicationMismatch": lastPublicationMismatch,
             "firstOptionsWork": firstOptionsWork,
+            "optionsLayoutPublications": optionsLayoutPublications,
             "recentObservation": ["policy": "current-and-previous-request-only",
                 "maximumRequests": 2, "maximumCoordinatorsPerRequest": 2, "maximumQueriedParents": 4,
                 "classPrefixBytes": 24, "identityFormat": "process-local-hex-not-a-lifetime-token",
