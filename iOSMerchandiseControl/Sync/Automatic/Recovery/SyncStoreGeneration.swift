@@ -276,6 +276,9 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
     private let activationDurabilityProbe: @Sendable () throws -> Void
     private let lock = NSLock()
     private var currentStaging: SyncStoreGenerationHandle?
+    // Guarded by lock. Only exact, owned bytes of a fully validated manifest
+    // may reuse its decoded value; every fence still reads the live file.
+    private var activeFenceManifestReadback: (bytes: Data, manifest: SyncStoreGenerationManifest)?
 
     init(
         baseDirectory: URL? = nil,
@@ -609,7 +612,7 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
     ) throws -> SyncStoreActiveMutationFence {
         lock.lock()
         defer { lock.unlock() }
-        let currentManifest = try decodeAndValidateManifestIfPresent()
+        let currentManifest = try decodeActiveFenceManifestWithLockHeld()
         guard currentManifest == active.manifest else {
             throw ShopSyncRecoveryContractError.checkpointChanged
         }
@@ -1231,13 +1234,30 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
             .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
             .fileAllocatedSizeKey, .contentModificationDateKey
         ])
-        let attributes = try fileManager.attributesOfItem(atPath: fileURL.path)
         guard values.isSymbolicLink != true, values.isRegularFile == true,
               let size = values.fileSize, size >= 0,
-              let modified = values.contentModificationDate,
-              let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value else {
+              let modified = values.contentModificationDate else {
             throw SyncStoreGenerationError.generationResourceBudgetExceeded
         }
+        #if canImport(Darwin)
+        // Preserve the Foundation size, allocation and modification-time
+        // representations used in durable proofs. Read the inode and verify
+        // the current file type and size without allocating a full attributes dictionary.
+        var metadata = stat()
+        let status = fileURL.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.lstat($0, &metadata) } ?? -1
+        }
+        guard status == 0, (metadata.st_mode & S_IFMT) == S_IFREG,
+              metadata.st_size == size else {
+            throw SyncStoreGenerationError.generationResourceBudgetExceeded
+        }
+        let inode = metadata.st_ino
+        #else
+        let attributes = try fileManager.attributesOfItem(atPath: fileURL.path)
+        guard let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value else {
+            throw SyncStoreGenerationError.generationResourceBudgetExceeded
+        }
+        #endif
         return .init(relativePath: relativePath, fileSize: size,
             allocatedSize: max(size, values.fileAllocatedSize ?? 0),
             modificationTimeBits: modified.timeIntervalSinceReferenceDate.bitPattern,
@@ -1395,25 +1415,57 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
                 at: manifestURL,
                 maximumBytes: ShopSyncRecoveryLimits.maximumGenerationManifestBytes
             )
-            let manifest = try Self.decoder.decode(SyncStoreGenerationManifest.self, from: data)
-            guard manifest.schemaVersion == SyncStoreGenerationManifest.currentSchemaVersion,
-                  manifest.relativeStorePath == "generations/\(manifest.generationID.uuidString.lowercased())/store.store",
-                  manifest.accountHash.count == 64,
-                  manifest.deviceIdentityHash.count == 64,
-                  Self.isVerifiedRecoveryPublication(
-                    checkpointBeforeDownload: manifest.checkpointBeforeDownload,
-                    checkpoint: manifest.checkpoint
-                  ),
-                  manifest.checkpoint.shopId == manifest.shopID,
-                  manifest.checkpoint.maxEventID != nil,
-                  manifest.localVerification.matches(manifest.checkpoint) else {
-                throw SyncStoreGenerationError.invalidManifest
-            }
-            _ = try resolvedStoreURL(for: manifest)
-            return manifest
+            return try decodeAndValidateManifest(data)
         } catch let error as SyncStoreGenerationError {
             throw error
         } catch {
+            throw SyncStoreGenerationError.invalidManifest
+        }
+    }
+
+    private func decodeAndValidateManifest(_ data: Data) throws -> SyncStoreGenerationManifest {
+        let manifest = try Self.decoder.decode(SyncStoreGenerationManifest.self, from: data)
+        guard manifest.schemaVersion == SyncStoreGenerationManifest.currentSchemaVersion,
+              manifest.relativeStorePath == "generations/\(manifest.generationID.uuidString.lowercased())/store.store",
+              manifest.accountHash.count == 64,
+              manifest.deviceIdentityHash.count == 64,
+              Self.isVerifiedRecoveryPublication(
+                checkpointBeforeDownload: manifest.checkpointBeforeDownload,
+                checkpoint: manifest.checkpoint
+              ),
+              manifest.checkpoint.shopId == manifest.shopID,
+              manifest.checkpoint.maxEventID != nil,
+              manifest.localVerification.matches(manifest.checkpoint) else {
+            throw SyncStoreGenerationError.invalidManifest
+        }
+        _ = try resolvedStoreURL(for: manifest)
+        return manifest
+    }
+
+    private func decodeActiveFenceManifestWithLockHeld() throws -> SyncStoreGenerationManifest? {
+        guard fileManager.fileExists(atPath: manifestURL.path) else {
+            activeFenceManifestReadback = nil
+            return nil
+        }
+        do {
+            let live = try boundedData(at: manifestURL, maximumBytes: ShopSyncRecoveryLimits.maximumGenerationManifestBytes)
+            // boundedData may map a file. Copy before decoding/comparing so
+            // an in-place replacement can never mutate the cached byte identity.
+            let bytes = live.withUnsafeBytes { buffer -> Data in
+                guard let address = buffer.baseAddress else { return Data() }
+                return Data(bytes: address, count: buffer.count)
+            }
+            if let readback = activeFenceManifestReadback, readback.bytes == bytes {
+                return readback.manifest
+            }
+            let manifest = try decodeAndValidateManifest(bytes)
+            activeFenceManifestReadback = (bytes, manifest)
+            return manifest
+        } catch let error as SyncStoreGenerationError {
+            activeFenceManifestReadback = nil
+            throw error
+        } catch {
+            activeFenceManifestReadback = nil
             throw SyncStoreGenerationError.invalidManifest
         }
     }

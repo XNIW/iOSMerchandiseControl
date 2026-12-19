@@ -7050,6 +7050,41 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let currentQualified = await current.controller.awaitLocalBodyQualification()
         XCTAssertTrue(currentQualified)
         XCTAssertEqual(current.controller.localBodyPhysicalSealCountForTesting, 1)
+        // A warmed byte-exact manifest readback must never grant authority
+        // after an in-place, same-size replacement, even with its timestamp restored.
+        let initialFence = try repository.captureActiveMutationFence(for: current.controller.active)
+        let liveManifest = try Data(contentsOf: repository.manifestURL)
+        let manifestFD = Darwin.open(repository.manifestURL.path, O_RDWR)
+        guard manifestFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { Darwin.close(manifestFD) }
+        var originalState = stat()
+        guard Darwin.fstat(manifestFD, &originalState) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let originalTimes = [originalState.st_atimespec, originalState.st_mtimespec]
+        do {
+            try Data(repeating: 0x21, count: liveManifest.count).write(to: repository.manifestURL)
+            guard originalTimes.withUnsafeBufferPointer({ Darwin.futimens(manifestFD, $0.baseAddress) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            var changedState = stat()
+            guard Darwin.lstat(repository.manifestURL.path, &changedState) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            XCTAssertEqual(changedState.st_size, originalState.st_size)
+            XCTAssertEqual(changedState.st_ino, originalState.st_ino)
+            XCTAssertEqual(changedState.st_mtimespec.tv_sec, originalState.st_mtimespec.tv_sec)
+            XCTAssertEqual(changedState.st_mtimespec.tv_nsec, originalState.st_mtimespec.tv_nsec)
+            XCTAssertThrowsError(try repository.captureActiveMutationFence(for: current.controller.active))
+        } catch {
+            try liveManifest.write(to: repository.manifestURL)
+            throw error
+        }
+        try liveManifest.write(to: repository.manifestURL)
+        guard originalTimes.withUnsafeBufferPointer({ Darwin.futimens(manifestFD, $0.baseAddress) }) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        XCTAssertEqual(try repository.captureActiveMutationFence(for: current.controller.active), initialFence)
         for variant in ["old-authentic-capsule-replay", "forged", "truncated-crash", "authenticated-old-version", "authenticated-foreign-scope", "key-unavailable", "SHM-metadata-drift", "changed-membership"] {
             let before = try Data(contentsOf: repository.physicalBodyProofURL)
             let fence = try repository.captureActiveMutationFence(for: current.controller.active)
