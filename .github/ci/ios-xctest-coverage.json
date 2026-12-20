@@ -2057,6 +2057,7 @@
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMalformedNotificationHeadPreservesItsBytesWhileValidSiblingRegistersOnce",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMissingEntityEventGapRequiresRecoveryWithoutAdvancingPastGap",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMixedTypedTransientFaultsBeyondThreeAttemptsReopenDuringRealCooldownAndRecoverAutomatically",
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testNativeTabIdentityAdmitsCapturedLabelAndIconRepresentations",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testNonemptyUnexplainedBodyCorruptionDeniesReadAndSaveWithoutReset",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testOptionsWithdrawsQualifiedASummaryWhileBSelectedAndRestoresItOnlyAfterExplicitReturn",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testPreviousShopCallbackCannotInvalidateFreshEmptyRecoveryAdmission",
@@ -2090,6 +2091,7 @@
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMalformedNotificationHeadPreservesItsBytesWhileValidSiblingRegistersOnce",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMissingEntityEventGapRequiresRecoveryWithoutAdvancingPastGap",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testMixedTypedTransientFaultsBeyondThreeAttemptsReopenDuringRealCooldownAndRecoverAutomatically",
+        "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testNativeTabIdentityAdmitsCapturedLabelAndIconRepresentations",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testNonemptyUnexplainedBodyCorruptionDeniesReadAndSaveWithoutReset",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testOptionsWithdrawsQualifiedASummaryWhileBSelectedAndRestoresItOnlyAfterExplicitReturn",
         "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testPreviousShopCallbackCannotInvalidateFreshEmptyRecoveryAdmission",
@@ -2400,7 +2402,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2118 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard.",
+  "source": "Runtime discovery must match all 2119 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard and the native tab identity regression to ui-core.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",

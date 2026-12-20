@@ -6711,26 +6711,29 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
                 let measuresOptionsTransition = route == "options" && language == "es"
                     && maximumFont && theme == "dark" && state == "action"
-                // Always use the current unique native Inventory control; a rebuilt bar can make
-                // the generic selected predicate wait on an unrelated full hierarchy capture.
                 let observesInventoryTransition = route == "inventory"
-                // Keyboard dismissal may rebuild the bar. Read the selected state
-                // from the current exact-label row rather than the pre-tap element.
+                // UIKit may move the icon identity into an Image child when
+                // rebuilding the native bar. Resolve the real exact-label button
+                // and independently admit its unique native identity and hit target.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
-                let tab: XCUIElement
-                if observesInventoryTransition {
-                    tab = selected.matching(identifier: "doc.on.doc").element
-                } else if route == "options" && !measuresOptionsTransition {
-                    tab = selected.matching(identifier: "gearshape").element
+                let nativeIdentifier = observesInventoryTransition ? "doc.on.doc" : (route == "options" ? "gearshape" : nil)
+                let tab = nativeIdentifier == nil ? app.tabBars.buttons[titles[index]] : selected.element
+                if let identifier = nativeIdentifier {
+                    let tabBar = app.tabBars.element
+                    let deadline = ProcessInfo.processInfo.systemUptime + 5
+                    let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                        self.nativeTabTarget(label: titles[index], identifier: identifier, in: tabBar) != nil && tab.isHittable
+                    }, object: nil)
+                    let result = XCTWaiter.wait(for: [reachable], timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
+                    try t18Require(result == .completed && ProcessInfo.processInfo.systemUptime <= deadline,
+                                   route + "-tab-not-reachable")
                 } else {
-                    tab = app.tabBars.buttons[titles[index]]
+                    try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 }
-                try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 if measuresOptionsTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
-                    let options = selected.matching(NSPredicate(format: "identifier == %@", "gearshape")).element
-                    try t18SelectActionOptions(tab, selected: options, timing: &timing)
+                    try t18SelectActionOptions(tab, label: titles[index], timing: &timing)
                 } else if observesInventoryTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7195,7 +7198,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         throw T18Stop(stage: "options-tab-not-selected")
     }
 
-    private func t18SelectActionOptions(_ tab: XCUIElement, selected: XCUIElement,
+    private func t18SelectActionOptions(_ tab: XCUIElement, label: String,
                                         timing: inout [String: Any]) throws {
         // The native tap was delivered before the stall. Suppress only the
         // runner's animation-idle wait for this transition. Review uses the
@@ -7208,8 +7211,12 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let selectionDeadline = selectionStarted + 5
         timing["tapReturnedUptime"] = selectionStarted
         timing["selectionDeadlineUptime"] = selectionDeadline
-        // XCResult records the first selected query and its duration separately.
-        let selection = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: selected)
+        // Read selection from the same unique native identity, including a
+        // replacement bar whose button exposes the icon in its Image child.
+        let tabBar = app.tabBars.element
+        let selection = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.nativeTabTarget(label: label, identifier: "gearshape", in: tabBar)?.button.isSelected == true
+        }, object: nil)
         let result = XCTWaiter.wait(for: [selection], timeout: max(0, selectionDeadline - ProcessInfo.processInfo.systemUptime))
         let selectionReturned = ProcessInfo.processInfo.systemUptime
         timing["selectionReturnedUptime"] = selectionReturned
@@ -7219,8 +7226,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
 
     private func t18SelectInventory(_ tab: XCUIElement, label: String,
                                     timing: inout [String: Any]) throws {
-        try t18Require(app.state == .runningForeground && tab.identifier == "doc.on.doc",
-            "inventory-native-target-not-foreground")
+        try t18Require(app.state == .runningForeground, "inventory-native-target-not-foreground")
         timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
         tab.tap()
         let tapReturned = ProcessInfo.processInfo.systemUptime
@@ -7228,16 +7234,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         timing["tapReturnedUptime"] = tapReturned
         timing["selectionDeadlineUptime"] = deadline
         // Refresh the unique native control after the one tap, within the
-        // original post-tap deadline.
+        // original post-tap deadline, even when UIKit changes the icon representation.
+        let tabBar = app.tabBars.element
+        timing["selectionDriver"] = "unique-native-tab-bar-snapshot-selected"
         var attempts = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             attempts += 1
-            let snapshot = try? tab.snapshot()
+            timing["selectionQueryStartedUptime"] = ProcessInfo.processInfo.systemUptime
+            let snapshot = nativeTabTarget(label: label, identifier: "doc.on.doc", in: tabBar)?.button
             let returned = ProcessInfo.processInfo.systemUptime
             timing["selectionAttempts"] = attempts
             timing["selectionReturnedUptime"] = returned
-            if let snapshot, snapshot.isSelected, snapshot.label == label,
-               snapshot.identifier == "doc.on.doc", returned <= deadline {
+            timing["selectionSnapshotSelected"] = snapshot?.isSelected as Any? ?? NSNull()
+            if snapshot?.isSelected == true, returned <= deadline {
                 try t18Require(app.state == .runningForeground, "inventory-native-selection-lost-foreground")
                 return
             }
@@ -7568,8 +7577,11 @@ extension LocalAvailabilityRootUITests {
                     let tabBar = app.tabBars.element
                     let buttons = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", tab))
                     func currentTabButton() -> XCUIElement {
-                        guard let coordinateIdentifier else { return buttons.element(boundBy: 0) }
-                        return buttons.matching(NSPredicate(format: "identifier == %@", coordinateIdentifier)).element
+                        guard coordinateIdentifier != nil else { return buttons.element(boundBy: 0) }
+                        // This label-only query is an existence wakeup. The
+                        // fresh root snapshot still admits the label and icon,
+                        // and supplies the unique native coordinate before tap.
+                        return buttons.element
                     }
                     let button = currentTabButton()
                     var diagnostic: [String: Any] = ["cycle": number, "tab": tab,
@@ -7770,31 +7782,113 @@ extension LocalAvailabilityRootUITests {
                                        dy: (bounds.midY - rootFrame.minY) / rootFrame.height))
     }
 
+    private struct NativeTabButtonObservation {
+        let label: String
+        let identifier: String
+        let imageIdentifiers: [String]
+        let frame: CGRect
+        let isEnabled: Bool
+    }
+
+    private func nativeTabIdentityMatches(_ button: NativeTabButtonObservation, identifier: String) -> Bool {
+        if !button.identifier.isEmpty { return button.identifier == identifier }
+        // UIKit can expose a TabBar button's SF Symbol in a direct Image child
+        // instead of the button identifier. Require exactly one known icon.
+        guard button.imageIdentifiers.count == 1, let image = button.imageIdentifiers.first else { return false }
+        if image == identifier { return true }
+        switch identifier {
+        case "doc.on.doc": return image == "document.on.document.fill"
+        case "shippingbox": return image == "shippingbox.fill"
+        case "gearshape": return image == "gearshape.fill"
+        default: return false
+        }
+    }
+
+    private func nativeTabTargetIndex(label: String, identifier: String, frame: CGRect,
+                                      buttons: [NativeTabButtonObservation]) -> Int? {
+        guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
+              frame.width > 0, frame.height > 0 else { return nil }
+        let matches = buttons.indices.filter { index in
+            buttons[index].label == label || nativeTabIdentityMatches(buttons[index], identifier: identifier)
+        }
+        guard matches.count == 1, let index = matches.first else { return nil }
+        let button = buttons[index]
+        guard button.label == label, button.isEnabled,
+              nativeTabIdentityMatches(button, identifier: identifier) else { return nil }
+        let bounds = button.frame
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard bounds.width > 0, bounds.height > 0,
+              [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].allSatisfy({ $0.isFinite }),
+              frame.contains(bounds),
+              !buttons.indices.contains(where: { $0 != index && buttons[$0].frame.contains(center) }) else { return nil }
+        return index
+    }
+
     private func nativeTabTarget(label: String, identifier: String, snapshot bar: XCUIElementSnapshot)
         -> (button: XCUIElementSnapshot, offset: CGVector)? {
         guard bar.elementType == .tabBar else { return nil }
-        let frame = bar.frame
-        guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ $0.isFinite }),
-              frame.width > 0, frame.height > 0 else { return nil }
         var pending = bar.children
         var buttons: [XCUIElementSnapshot] = []
         while let node = pending.popLast() {
             if node.elementType == .button { buttons.append(node) }
             pending.append(contentsOf: node.children)
         }
-        let matches = buttons.filter { $0.label == label || $0.identifier == identifier }
-        guard matches.count == 1, let button = matches.first, button.label == label,
-              button.identifier == identifier, button.isEnabled else { return nil }
-        let bounds = button.frame
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        guard bounds.width > 0, bounds.height > 0,
-              [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].allSatisfy({ $0.isFinite }),
-              frame.contains(bounds),
-              !buttons.contains(where: { $0.identifier != button.identifier && $0.frame.contains(center) }) else { return nil }
-        // Anchor to the current native bar. Synthesis needs its geometry, but
-        // no longer asks XCTest to resolve the button's activation point again.
+        let observations = buttons.map { button in
+            NativeTabButtonObservation(label: button.label, identifier: button.identifier,
+                imageIdentifiers: button.children.filter { $0.elementType == .image }.map(\.identifier),
+                frame: button.frame, isEnabled: button.isEnabled)
+        }
+        let frame = bar.frame
+        guard let index = nativeTabTargetIndex(label: label, identifier: identifier, frame: frame,
+                                               buttons: observations) else { return nil }
+        let button = buttons[index]
+        let center = CGPoint(x: button.frame.midX, y: button.frame.midY)
         return (button, CGVector(dx: (center.x - frame.minX) / frame.width,
                                  dy: (center.y - frame.minY) / frame.height))
+    }
+
+    func testNativeTabIdentityAdmitsCapturedLabelAndIconRepresentations() {
+        // Captured native TabBar in the failed zh/max/dark/action case on iOS 26.2.
+        let bar = CGRect(x: 0, y: 761, width: 390, height: 83)
+        let inventoryFrame = CGRect(x: 25, y: 765, width: 95, height: 54)
+        let databaseFrame = CGRect(x: 106.7, y: 765, width: 95, height: 54)
+        let historyFrame = CGRect(x: 188.3, y: 765, width: 95, height: 54)
+        let optionsFrame = CGRect(x: 270, y: 765, width: 95, height: 54)
+        func button(_ label: String, _ identifier: String, _ images: [String], _ frame: CGRect,
+                    enabled: Bool = true) -> NativeTabButtonObservation {
+            NativeTabButtonObservation(label: label, identifier: identifier, imageIdentifiers: images,
+                                       frame: frame, isEnabled: enabled)
+        }
+        let direct = button("库存", "doc.on.doc", [], inventoryFrame)
+        XCTAssertEqual(nativeTabTargetIndex(label: "库存", identifier: "doc.on.doc", frame: bar,
+                                             buttons: [direct]), 0)
+        let inventory = button("库存", "", ["document.on.document.fill"], inventoryFrame)
+        let database = button("数据库", "", ["shippingbox.fill"], databaseFrame)
+        let history = button("历史", "", ["clock.arrow.trianglehead.counterclockwise.rotate.90"], historyFrame)
+        let options = button("选项", "", ["gearshape.fill"], optionsFrame)
+        let captured = [inventory, database, history, options]
+        XCTAssertEqual(nativeTabTargetIndex(label: "库存", identifier: "doc.on.doc", frame: bar,
+                                             buttons: captured), 0)
+        XCTAssertEqual(nativeTabTargetIndex(label: "数据库", identifier: "shippingbox", frame: bar,
+                                             buttons: captured), 1)
+        XCTAssertEqual(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
+                                             buttons: captured), 3)
+        let invalid: [[NativeTabButtonObservation]] = [
+            [button("库存", "", [], inventoryFrame)],
+            [button("库存", "", ["gearshape.fill"], inventoryFrame)],
+            [button("库存", "unrelated", ["document.on.document.fill"], inventoryFrame)],
+            [button("库存", "", ["document.on.document.fill", "document.on.document.fill"], inventoryFrame)],
+            [button("历史", "", ["document.on.document.fill"], inventoryFrame)],
+            [inventory, button("库存", "", ["shippingbox.fill"], databaseFrame)],
+            [inventory, button("历史", "", ["document.on.document.fill"], historyFrame)],
+            [inventory, button("历史", "", ["clock.arrow.trianglehead.counterclockwise.rotate.90"], inventoryFrame)],
+            [button("库存", "", ["document.on.document.fill"], inventoryFrame, enabled: false)],
+            [button("库存", "", ["document.on.document.fill"], CGRect(x: 25, y: 740, width: 95, height: 54))]
+        ]
+        for (index, buttons) in invalid.enumerated() {
+            XCTAssertNil(nativeTabTargetIndex(label: "库存", identifier: "doc.on.doc", frame: bar,
+                                               buttons: buttons), "Malformed native tab observation \(index)")
+        }
     }
 
     private func t19State(_ publishedReadback: String? = nil) throws -> [String: Any] {
