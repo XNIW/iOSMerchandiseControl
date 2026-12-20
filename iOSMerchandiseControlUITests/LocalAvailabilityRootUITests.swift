@@ -5771,14 +5771,13 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             "options.local-database-summary", "Products, 1")
         let summaryRows = app.staticTexts.matching(summaryPredicate)
         let summary = summaryRows.firstMatch
-        let sync = app.descendants(matching: .any).matching(identifier: "options.sync-business-summary").firstMatch
         let form = try c3OptionsForm(stage: "C3-A", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         try c3OptionsRewindToTop(form, stage: "C3-A-top", privacy: false,
             downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
-        try c3OptionsReveal(sync, form: form, stage: "C3-A-cloud", downstream: ["select-B", "administrative-privacy", "explicit-return-A"], velocity: .fast)
-        try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable,
-            stage: "C3-actual-qualified-A-cloud-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
-        let admittedSyncAX = sync.debugDescription
+        try c3OptionsRevealCloudSummary(form, stage: "C3-A-cloud",
+            downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
+        let admittedSyncAX = try c3RequireCloudSummary(form, stage: "C3-actual-qualified-A-cloud-summary-loaded",
+            downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         // Search the admitted Form during the drag. The app-wide query still qualifies the revealed row.
         try c3OptionsRevealLocalProduct(form.staticTexts.matching(summaryPredicate).firstMatch, form: form,
             stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
@@ -5854,8 +5853,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         options.tap()
         let returnedForm = try c3OptionsForm(stage: "C3-return-A", downstream: ["qualified-summary-return"])
         try c3OptionsRewindToTop(returnedForm, stage: "C3-return-A-top", privacy: false, downstream: ["qualified-summary-return"], halfStepFraction: 0.45, velocity: .fast)
-        try c3OptionsReveal(sync, form: returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"], velocity: .fast)
-        try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable && !unavailable.exists,
+        try c3OptionsRevealCloudSummary(returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"])
+        _ = try c3RequireCloudSummary(returnedForm, stage: "C3-current-A-cloud-return",
+            requiresAvailableSummary: true, downstream: ["qualified-summary-return"])
+        try scopeRequire(!unavailable.exists,
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
         try c3OptionsRevealLocalProduct(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
             stage: "C3-return-A-local", downstream: ["qualified-summary-return"])
@@ -6184,13 +6185,97 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         }
     }
 
+    private struct C3CloudSummaryObservation {
+        let globalDiagnosticsButtons: Int
+        let formDiagnosticsButtons: Int
+        let containingCells: Int
+        let publicValues: [String]
+        let visibleStatusRows: [String]
+        let diagnosticsFrame: CGRect?
+        let viewport: CGRect
+        let unavailableRows: Int
+
+        var hasVisibleCloudCard: Bool {
+            globalDiagnosticsButtons == 1 && formDiagnosticsButtons == 1 && containingCells == 1
+                && publicValues.count == 3 && !visibleStatusRows.isEmpty
+                && diagnosticsFrame.map {
+                    [$0.minX, $0.minY, $0.maxX, $0.maxY].allSatisfy { $0.isFinite }
+                        && $0.width > 0 && $0.height > 0 && viewport.contains($0)
+                } == true
+        }
+
+        func diagnostic() -> [String: Any] {
+            ["globalDiagnosticsButtons": globalDiagnosticsButtons, "formDiagnosticsButtons": formDiagnosticsButtons,
+             "containingCells": containingCells, "publicValues": publicValues, "visibleStatusRows": visibleStatusRows,
+             "diagnosticsFrame": diagnosticsFrame.map { NSCoder.string(for: $0) } ?? "absent",
+             "viewport": NSCoder.string(for: viewport), "unavailableRows": unavailableRows,
+             "hasVisibleCloudCard": hasVisibleCloudCard]
+        }
+    }
+
+    private func c3CloudSummaryObservation(nodes: [C3OptionsSnapshotNode], formNodes: [C3OptionsSnapshotNode],
+                                           viewport: CGRect, unavailableRows: Int) -> C3CloudSummaryObservation {
+        // SwiftUI propagates the card identifier to multiple static texts and
+        // controls. The Diagnostics button is the actual unique hit target.
+        let identifier = "options.sync-business-summary"
+        let isDiagnostics: (C3OptionsSnapshotNode) -> Bool = {
+            $0.elementType == .button && $0.identifier == identifier && $0.label == "Diagnostics"
+        }
+        let globalButtons = nodes.filter(isDiagnostics)
+        let formButtons = formNodes.filter(isDiagnostics)
+        let button = formButtons.count == 1 ? formButtons.first : nil
+        let cells = button.map { button in
+            formNodes.filter { cell in
+                cell.elementType == .cell && cell.path.count < button.path.count
+                    && button.path.starts(with: cell.path) && cell.frame.contains(button.frame)
+            }
+        } ?? []
+        let cardTexts = cells.count == 1 ? formNodes.filter { row in
+            row.elementType == .staticText && row.identifier == identifier
+                && !row.label.isEmpty && row.path.starts(with: cells[0].path)
+                && cells[0].frame.contains(row.frame)
+        } : []
+        let isFullyVisible: (C3OptionsSnapshotNode) -> Bool = { row in
+            let frame = row.frame
+            return [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+                && frame.width > 0 && frame.height > 0 && viewport.contains(frame)
+        }
+        let titles = ["Last data sync", "Cloud event check", "Local changes waiting"]
+        func isSummaryRow(_ label: String, title: String) -> Bool {
+            label == title || label.hasPrefix(title + ",")
+        }
+        let values = titles.compactMap { title -> String? in
+            let prefix = title + ", "
+            let globalRows = nodes.filter {
+                $0.elementType == .staticText && $0.identifier == identifier
+                    && isSummaryRow($0.label, title: title)
+            }
+            let rows = cardTexts.filter { isSummaryRow($0.label, title: title) }
+            guard globalRows.count == 1, rows.count == 1,
+                  globalRows[0].path == rows[0].path, isFullyVisible(rows[0]),
+                  rows[0].label.hasPrefix(prefix),
+                  !String(rows[0].label.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return rows[0].label
+        }
+        let visibleRows = cardTexts.filter { row in
+            isFullyVisible(row) && !titles.contains { isSummaryRow(row.label, title: $0) }
+        }.map(\.label)
+        return C3CloudSummaryObservation(globalDiagnosticsButtons: globalButtons.count,
+            formDiagnosticsButtons: formButtons.count, containingCells: cells.count,
+            publicValues: values, visibleStatusRows: visibleRows, diagnosticsFrame: button?.frame,
+            viewport: viewport, unavailableRows: unavailableRows)
+    }
+
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
                                    deadline: TimeInterval, collectContentAnchors: Bool = true,
+                                   collectCloudSummary: Bool = false,
                                    footerLabelForBottomWitness: String? = nil, downstream: [String]) throws -> (
                                     anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint,
                                     decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool,
                                     localSummaryObservation: C3LocalSummaryObservation,
+                                    cloudSummaryObservation: C3CloudSummaryObservation?,
                                     bottomFooterExists: Bool, deferredScreenshot: String?) {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-before-viewport", downstream: downstream)
@@ -6277,6 +6362,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             productFrame: product?.frame, cellFrame: containingCells.count == 1 ? containingCells.first?.frame : nil,
             viewport: viewportFrame, captureStarted: captureStarted, captureFinished: captureFinished,
             productVisible: localProductIsVisible)
+        let cloudObservation = collectCloudSummary ? c3CloudSummaryObservation(nodes: nodes,
+            formNodes: formNodes, viewport: viewportFrame, unavailableRows: summaryObservation.unavailableRows) : nil
         if !collectContentAnchors {
             // Use this same fresh hierarchy for Review geometry; the caller
             // still requires its actual live hit point before the sole tap.
@@ -6289,7 +6376,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 .map { $0.value ?? "UNAVAILABLE" }
             return (anchors: [:], viewport: viewportFrame, applicationOrigin: root.frame.origin,
                 decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible,
-                localSummaryObservation: summaryObservation, bottomFooterExists: false, deferredScreenshot: nil)
+                localSummaryObservation: summaryObservation, cloudSummaryObservation: cloudObservation,
+                bottomFooterExists: false, deferredScreenshot: nil)
         }
         // These eight source-unique OptionRow roles are Buttons in Section bodies,
         // never Theme/Language/Cloud headers. Titles and subtitles are the pinned English UI.
@@ -6498,7 +6586,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         screenshotHandedOff = true
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
             decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible,
-            localSummaryObservation: summaryObservation, bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
+            localSummaryObservation: summaryObservation, cloudSummaryObservation: cloudObservation,
+            bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
     }
     private func c3OptionsDrag(_ form: XCUIElement, viewport: CGRect, applicationOrigin: CGPoint, upward: Bool,
                                halfStepFraction: CGFloat = 0.29, velocity: XCUIGestureVelocity = .slow) {
@@ -6578,6 +6667,80 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 halfStepFraction: halfStepFraction, velocity: velocity)
         }
     }
+    private func c3CloudSummaryHit(_ observation: C3CloudSummaryObservation,
+                                   form: XCUIElement, stage: String, ordinal: Int,
+                                   deadline: TimeInterval, requiresAvailableSummary: Bool = false) throws -> String? {
+        var facts = observation.diagnostic()
+        facts["remainingSeconds"] = deadline - ProcessInfo.processInfo.systemUptime
+        let before = try JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        let evidence = XCTAttachment(data: before, uniformTypeIdentifier: "public.json")
+        evidence.name = "TASK145 C3 cloud summary before native hit " + stage + " #\(ordinal)"
+        evidence.lifetime = .keepAlways; add(evidence)
+        guard observation.hasVisibleCloudCard,
+              !requiresAvailableSummary || observation.unavailableRows == 0,
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+
+        // Resolve the unique current action in the admitted native Form only.
+        // Never ask the Accessibility service for an activation point on a
+        // passive status Text or a recycled arbitrary first matching descendant.
+        let diagnostics = form.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@",
+            "options.sync-business-summary", "Diagnostics"))
+        let count = diagnostics.count
+        let hit = count == 1 && ProcessInfo.processInfo.systemUptime < deadline && diagnostics.element.isHittable
+        let hitObservedAt = ProcessInfo.processInfo.systemUptime
+        facts["liveDiagnosticsCount"] = count
+        facts["liveDiagnosticsHittable"] = hit
+        facts["hitObservedUptime"] = hitObservedAt
+        facts["remainingSeconds"] = deadline - hitObservedAt
+        let after = try JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        let result = XCTAttachment(data: after, uniformTypeIdentifier: "public.json")
+        result.name = "TASK145 C3 cloud summary qualified native decision " + stage + " #\(ordinal)"
+        result.lifetime = .keepAlways; add(result)
+        guard hit, hitObservedAt < deadline else { return nil }
+        return String(decoding: after, as: UTF8.self)
+    }
+
+    private func c3OptionsRevealCloudSummary(_ form: XCUIElement, stage: String,
+                                              downstream: [String]) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        var drags = 0
+        var ordinal = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let observation = try c3OptionsViewport(form, stage: stage, ordinal: ordinal,
+                deadline: deadline, collectContentAnchors: false, collectCloudSummary: true,
+                downstream: downstream)
+            let cloud = try XCTUnwrap(observation.cloudSummaryObservation)
+            if try c3CloudSummaryHit(cloud, form: form, stage: stage, ordinal: ordinal,
+                deadline: deadline) != nil { return }
+            ordinal += 1
+            if cloud.hasVisibleCloudCard { continue }
+            try scopeRequire(drags < 5 && ProcessInfo.processInfo.systemUptime < deadline,
+                stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
+            c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin,
+                upward: true, halfStepFraction: 0.29, velocity: .fast)
+            drags += 1
+        }
+        try scopeRequire(false, stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
+    }
+
+    private func c3RequireCloudSummary(_ form: XCUIElement, stage: String,
+                                       requiresAvailableSummary: Bool = false,
+                                       downstream: [String]) throws -> String {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        var ordinal = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let observation = try c3OptionsViewport(form, stage: stage, ordinal: ordinal,
+                deadline: deadline, collectContentAnchors: false, collectCloudSummary: true,
+                downstream: downstream)
+            let cloud = try XCTUnwrap(observation.cloudSummaryObservation)
+            if let facts = try c3CloudSummaryHit(cloud, form: form, stage: stage, ordinal: ordinal,
+                deadline: deadline, requiresAvailableSummary: requiresAvailableSummary) { return facts }
+            ordinal += 1
+        }
+        try scopeRequire(false, stage: stage, downstream: downstream)
+        throw ScopeSwitchUIStop.semanticGate
+    }
+
     private func c3OptionsReveal(_ target: XCUIElement, form: XCUIElement, stage: String,
                                 downstream: [String], velocity: XCUIGestureVelocity = .slow,
                                 halfStepFraction: CGFloat = 0.29) throws {
