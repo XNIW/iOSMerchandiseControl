@@ -313,6 +313,7 @@ final class SyncOrchestrator: ObservableObject {
     }
 
     func handleScenePhaseChanged(_ phase: ScenePhase) {
+        let becameActive = currentScenePhase != .active && phase == .active
         currentScenePhase = phase
         switch phase {
         case .active:
@@ -322,7 +323,8 @@ final class SyncOrchestrator: ObservableObject {
             scheduleLocalQualificationReadback()
             updateSyncEventSignalWatcher()
             startSyncEventSafetyLoopIfNeeded()
-            submitForegroundTrigger(forceIncremental: true)
+            requestForegroundTrigger(source: .rootForeground, forceIncremental: true,
+                isDeferredReplay: false, isFreshSceneActivation: becameActive)
         case .background:
             backgroundScheduler.schedule(reason: .periodicOpportunity)
             reconnectScheduler?.setForeground(false)
@@ -455,7 +457,7 @@ final class SyncOrchestrator: ObservableObject {
     }
 
     private func requestForegroundTrigger(source: SyncAutomaticTriggerSource,
-        forceIncremental: Bool, isDeferredReplay: Bool) {
+        forceIncremental: Bool, isDeferredReplay: Bool, isFreshSceneActivation: Bool = false) {
         #if DEBUG
         observeT10ForegroundAdmission("entry", source: source)
         #endif
@@ -506,6 +508,11 @@ final class SyncOrchestrator: ObservableObject {
             recordRuntimeDiagnostic("foreground.outcome", "deferred_store_replacement")
             return
         }
+        if !isDeferredReplay, (source == .networkReconnect || isFreshSceneActivation),
+           authViewModel.isSignedIn, !authViewModel.isTransitioning,
+           let owner = authViewModel.localMutationOwnerUserID {
+            shopContextStore?.renewTransientDiscoveryBudget(ownerUserID: owner)
+        }
         if (source == .rootForeground || source == .networkReconnect || source == .releaseCard),
            let waitingScope = pendingPopulatedQualificationScope {
             #if DEBUG
@@ -546,7 +553,7 @@ final class SyncOrchestrator: ObservableObject {
             return
         }
 
-        if retryTransientShopDiscoveryIfNeeded(source: source) { return }
+        if retryTransientShopDiscoveryIfNeeded(source: source, isFreshSceneActivation: isFreshSceneActivation) { return }
 
         let capturedPopulatedScope: Task126VerifiedOwnerStoreScope?
         let beganWithoutBodyProof: Bool
@@ -1249,11 +1256,11 @@ final class SyncOrchestrator: ObservableObject {
         objectWillChange.send()
     }
 
-    /// Reuse actual reconnect and safety-poll opportunities when offline cold
-    /// startup could not resolve the previously authorized shop. Context-change
-    /// callbacks cannot recursively start another failed discovery.
-    private func retryTransientShopDiscoveryIfNeeded(source: SyncAutomaticTriggerSource) -> Bool {
-        guard source == .networkReconnect || source == .foregroundPoll,
+    /// Reuse real reconnect, foreground activation and safety-poll opportunities.
+    /// A context-change callback cannot recursively start failed discovery.
+    private func retryTransientShopDiscoveryIfNeeded(source: SyncAutomaticTriggerSource,
+        isFreshSceneActivation: Bool) -> Bool {
+        guard source == .networkReconnect || source == .foregroundPoll || isFreshSceneActivation,
               currentScenePhase == .active, authViewModel.isSignedIn, !authViewModel.isTransitioning,
               let owner = authViewModel.localMutationOwnerUserID,
               let shopContextStore else { return false }
