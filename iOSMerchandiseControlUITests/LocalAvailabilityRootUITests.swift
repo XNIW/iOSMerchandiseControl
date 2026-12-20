@@ -7411,13 +7411,42 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let viewport = details.frame
         let actionFrame = action.frame
         let initial = explanation.frame
-        try t18Require(viewport.width > 0 && viewport.height > 0 && initial.height > 0,
+        let window = app.frame
+        try t18Require([viewport.minX, viewport.minY, viewport.maxX, viewport.maxY,
+                         initial.minY, initial.maxY].allSatisfy { $0.isFinite }
+            && viewport.width > 0 && viewport.height > 0 && initial.height > 0
+            && window.contains(viewport) && !viewport.intersects(actionFrame),
             route + "-privacy-explanation-geometry-invalid")
         let needsScroll = initial.maxY > viewport.maxY + 1
         var revealed = initial
-        for _ in 0..<2 where revealed.maxY > viewport.maxY + 1 {
-            details.swipeUp()
-            revealed = explanation.frame
+        var liveDetails = details
+        var gestures: [String] = []
+        defer {
+            let evidence = XCTAttachment(string: gestures.joined(separator: "\n"))
+            evidence.name = "T18 bounded privacy scroll geometry " + route
+            evidence.lifetime = .keepAlways; add(evidence)
+        }
+        // Use the actual explanation overrun and visible ScrollView band. A
+        // generic swipe sends a fixed short drag even when the text extends
+        // much further past the viewport at the largest accessibility size.
+        for gesture in 0..<2 where revealed.maxY > viewport.maxY + 1 {
+            let inset = min(24, viewport.height * 0.1)
+            let travel = min(viewport.height - 2 * inset, revealed.maxY - viewport.maxY + 12)
+            let startY = viewport.height - inset
+            let start = liveDetails.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: startY / viewport.height))
+            let end = liveDetails.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: (startY - travel) / viewport.height))
+            let before = revealed
+            // Allow the native scroll recognizer to receive touch-down before
+            // movement, as in the other measured native drag drivers.
+            start.press(forDuration: 0.2, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            liveDetails = app.scrollViews.containing(explanationLabel).element
+            let currentViewport = liveDetails.frame
+            let currentExplanation = liveDetails.staticTexts.matching(explanationLabel).element
+            revealed = currentExplanation.frame
+            gestures.append("gesture=\(gesture + 1); viewport=\(currentViewport); travel=\(travel); before=\(before); after=\(revealed)")
+            try t18Require(currentViewport == viewport && revealed.height > 0
+                && [revealed.minY, revealed.maxY].allSatisfy { $0.isFinite },
+                route + "-privacy-explanation-geometry-invalid-after-scroll")
         }
         try t18Require(revealed.maxY <= viewport.maxY + 1 && (!needsScroll || revealed.minY < initial.minY),
             route + "-privacy-explanation-bottom-not-revealed")
