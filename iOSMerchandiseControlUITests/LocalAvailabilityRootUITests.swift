@@ -6905,7 +6905,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             if state == "retrying" { app.launchEnvironment["TASK145_RETRY_UI"] = "mixed-real-cooldown" }
             app.launch()
             switch state {
-            case "idle": try t18Await("task145.seq6.automatic-terminal", timeout: 45)
+            case "idle": try t18AwaitIdleTerminal(timeout: 45)
             case "offline":
                 try t18AwaitOSOffline(language: language, category: category, theme: theme)
                 let persisted = try t18Snapshot(state: state, language: language, category: category, theme: theme)
@@ -7168,6 +7168,32 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     private func t18Await(_ marker: String, timeout: TimeInterval) throws {
         try t18Require(app.staticTexts[marker].waitForExistence(timeout: timeout), "producer-boundary-not-traversed-" + marker)
     }
+    private func t18AwaitIdleTerminal(timeout: TimeInterval) throws {
+        let marker = "task145.seq6.automatic-terminal"
+        let terminal = app.staticTexts.matching(NSPredicate(format: "identifier == %@", marker)).element
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = started + timeout
+        var probes = 0
+        var misses = 0
+        // The real producer publishes this latched marker only after its full
+        // terminal readback. Query it directly instead of using XCTest's
+        // per-miss debug-description capture while the producer needs MainActor.
+        func observe() -> Bool {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            probes += 1
+            let exists = terminal.exists
+            if !exists { misses += 1 }
+            return exists && ProcessInfo.processInfo.systemUptime <= deadline
+        }
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in observe() }, object: nil)
+        let immediatelyReady = observe()
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        let observed = immediatelyReady || (remaining > 0 && XCTWaiter.wait(for: [ready], timeout: remaining) == .completed)
+        let withinDeadline = observed && ProcessInfo.processInfo.systemUptime <= deadline
+        print("TASK146_T18_IDLE_READY probes=\(probes) misses=\(misses) seconds=\(ProcessInfo.processInfo.systemUptime - started) within-deadline=\(withinDeadline)")
+        try t18Require(withinDeadline, "producer-boundary-not-traversed-" + marker)
+    }
+
     private func t18AwaitOSOffline(language: String, category: UIContentSizeCategory, theme: String) throws {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
             guard let self else { return false }
