@@ -106,10 +106,12 @@ final class SyncOrchestrator: ObservableObject {
     private let storeGenerationLease: SyncStoreGenerationLease?
     private let defaults: UserDefaults
     private let decisionInputProvider: any SyncDecisionInputProviding
+    private let shopContextStore: ShopContextStore?
     private let backgroundScheduler: any SyncBackgroundTaskScheduling
 
     private var currentScenePhase: ScenePhase = .inactive
     private var foregroundTask: Task<Void, Never>?
+    private var shopDiscoveryRetryTask: Task<Void, Never>?
     private var foregroundInvocationID: UUID?
     private var foregroundObservationSource: SyncAutomaticRunObservationSource?
     private var foregroundOwnerStoreScope: Task126VerifiedOwnerStoreScope?
@@ -148,6 +150,7 @@ final class SyncOrchestrator: ObservableObject {
         storeGenerationLease: SyncStoreGenerationLease? = nil,
         defaults: UserDefaults = .standard,
         decisionInputProvider: any SyncDecisionInputProviding,
+        shopContextStore: ShopContextStore? = nil,
         backgroundScheduler: (any SyncBackgroundTaskScheduling)? = nil,
         maximumForegroundBusyRetryAttempts: Int = 3,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -166,6 +169,7 @@ final class SyncOrchestrator: ObservableObject {
         self.storeGenerationLease = storeGenerationLease
         self.defaults = defaults
         self.decisionInputProvider = decisionInputProvider
+        self.shopContextStore = shopContextStore
         self.backgroundScheduler = backgroundScheduler ?? SyncBackgroundTaskScheduler.shared
         self.maximumForegroundBusyRetryAttempts = max(0, maximumForegroundBusyRetryAttempts)
         self.foregroundRetryDelay = foregroundRetryDelay
@@ -324,6 +328,7 @@ final class SyncOrchestrator: ObservableObject {
             reconnectScheduler?.setForeground(false)
             syncEventSignalWatcher?.stop()
             stopSyncEventSafetyLoop()
+            shopDiscoveryRetryTask?.cancel()
             cancelForegroundCheck()
         case .inactive:
             break
@@ -333,6 +338,7 @@ final class SyncOrchestrator: ObservableObject {
     }
 
     func handleAuthPresentationChanged() {
+        shopDiscoveryRetryTask?.cancel()
         Task126OwnerStoreGate.invalidateAutomaticScopeLease()
         cancelForegroundCheck()
         syncAuthPresentationContext()
@@ -384,6 +390,7 @@ final class SyncOrchestrator: ObservableObject {
         Task144RootObservation.recordScopeReplacementPhase("stop.entry")
         #endif
         isStopped = true
+        shopDiscoveryRetryTask?.cancel()
         localQualificationSubscription?.cancel()
         localQualificationSubscription = nil
         localQualificationEventTask?.cancel()
@@ -404,7 +411,8 @@ final class SyncOrchestrator: ObservableObject {
         guard reconnectScheduler?.hasSettledInitialNetworkOpportunity == true else {
             return "WAITING_FOR_NETWORK"
         }
-        guard foregroundTask == nil, !stateStore.hasActivePresentationInvocation,
+        guard foregroundTask == nil, shopDiscoveryRetryTask == nil,
+              !stateStore.hasActivePresentationInvocation,
               !automaticRuntime.isRunning else { return "WAITING_FOR_FOREGROUND" }
         return "SETTLED"
     }
@@ -537,6 +545,8 @@ final class SyncOrchestrator: ObservableObject {
             #endif
             return
         }
+
+        if retryTransientShopDiscoveryIfNeeded(source: source) { return }
 
         let capturedPopulatedScope: Task126VerifiedOwnerStoreScope?
         let beganWithoutBodyProof: Bool
@@ -1237,6 +1247,39 @@ final class SyncOrchestrator: ObservableObject {
         recordRuntimeDiagnostic("auth.isTransitioning", authViewModel.isTransitioning)
         recordRuntimeDiagnostic("auth.userIDPresent", authViewModel.sessionInfo?.userID != nil)
         objectWillChange.send()
+    }
+
+    /// Reuse actual reconnect and safety-poll opportunities when offline cold
+    /// startup could not resolve the previously authorized shop. Context-change
+    /// callbacks cannot recursively start another failed discovery.
+    private func retryTransientShopDiscoveryIfNeeded(source: SyncAutomaticTriggerSource) -> Bool {
+        guard source == .networkReconnect || source == .foregroundPoll,
+              currentScenePhase == .active, authViewModel.isSignedIn, !authViewModel.isTransitioning,
+              let owner = authViewModel.localMutationOwnerUserID,
+              let shopContextStore else { return false }
+        if shopDiscoveryRetryTask != nil, !shopContextStore.context.syncAllowed {
+            return true
+        }
+        guard shopContextStore.needsTransientDiscoveryRetry(ownerUserID: owner) else { return false }
+        recordRuntimeDiagnostic("foreground.outcome", "retrying_transient_shop_discovery")
+        shopDiscoveryRetryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.shopDiscoveryRetryTask = nil }
+            // AppSyncRootHost observes the resolved context and owns online
+            // sync admission. The failed retry remains eligible next time.
+            await shopContextStore.retryTransientDiscoveryIfNeeded(ownerUserID: owner) { [weak self] in
+                guard let self, !self.isStopped, !self.isAccountStoreReplacementInProgress,
+                      self.currentScenePhase == .active,
+                      self.authViewModel.isSignedIn, !self.authViewModel.isTransitioning,
+                      self.authViewModel.localMutationOwnerUserID == owner else { return false }
+                if let controller = self.storeGenerationController {
+                    guard let lease = self.storeGenerationLease,
+                          (try? controller.validateLease(lease)) != nil else { return false }
+                }
+                return true
+            }
+        }
+        return true
     }
 
     private func startReconnectObserverIfNeeded() {

@@ -947,7 +947,8 @@ private struct AppSyncRootHost<Content: View>: View {
                 stateStore: syncStateStore,
                 storeGenerationController: syncStoreGenerationController,
                 storeGenerationLease: syncStoreGenerationController.captureLease(for: modelContainer),
-                decisionInputProvider: SyncDecisionInputProvider(modelContainer: modelContainer)
+                decisionInputProvider: SyncDecisionInputProvider(modelContainer: modelContainer),
+                shopContextStore: shopContextStore
             )
         )
         _selectedTab = selectedTab

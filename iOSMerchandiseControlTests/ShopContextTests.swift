@@ -50,6 +50,119 @@ final class ShopContextTests: XCTestCase {
     }
 
     @MainActor
+    func testTransientDiscoveryRetryCoalescesAndRevalidatesSameScope() async throws {
+        let owner = UUID()
+        let defaults = makeDefaults()
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        let bindingStore = AccountBindingStore(defaults: defaults)
+        let accountHash = AccountBindingStore.accountHash(for: owner)
+        let persisted = selectedShop(id: UUID(), name: "Offline reopened shop")
+        XCTAssertTrue(selectedStore.save(persisted, accountHash: accountHash))
+        XCTAssertTrue(bindingStore.saveBinding(accountHash: accountHash, storeIdentity: persisted.localStoreIdentity))
+        let fetcher = DeferredLinkedShopFetcher()
+        let store = ShopContextStore(fetcher: fetcher, selectedStore: selectedStore, accountBindingStore: bindingStore)
+        let initial = Task { await store.refresh(ownerUserID: owner) }
+        defer { fetcher.resume(call: 0, shops: []); initial.cancel() }
+        try await fetcher.waitForCallCount(1)
+        fetcher.fail(call: 0, error: SupabaseTransportClientError.networkError(statusCode: nil, message: nil))
+        await initial.value
+        XCTAssertTrue(store.needsTransientDiscoveryRetry(ownerUserID: owner))
+        XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertEqual(store.context.selectedShop, persisted)
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        await store.retryTransientDiscoveryIfNeeded(ownerUserID: UUID())
+        XCTAssertEqual(fetcher.callCount, 1, "A different account cannot consume the retry")
+
+        let retry = Task { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) }
+        defer { fetcher.resume(call: 1, shops: []); retry.cancel() }
+        try await fetcher.waitForCallCount(2)
+        let competingRetryNeeded = store.needsTransientDiscoveryRetry(ownerUserID: owner)
+        XCTAssertFalse(competingRetryNeeded, "An in-flight retry owns discovery")
+        if !competingRetryNeeded { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) }
+        XCTAssertEqual(fetcher.callCount, 2)
+        XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertEqual(store.context.selectedShop, persisted)
+        fetcher.resume(call: 1, shops: [linkedShop(id: persisted.shopID, name: persisted.name)])
+        await retry.value
+        XCTAssertTrue(store.context.syncAllowed)
+        XCTAssertTrue(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertEqual(store.context.selectedShop?.shopID, persisted.shopID)
+        XCTAssertEqual(bindingStore.currentBinding?.storeIdentity, persisted.localStoreIdentity)
+        XCTAssertFalse(store.needsTransientDiscoveryRetry(ownerUserID: owner))
+        await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner)
+        XCTAssertEqual(fetcher.callCount, 2, "A verified context must not rediscover on every poll")
+    }
+
+    @MainActor
+    func testCancelledDiscoveryRetryDiscardsLateResultAndRearmsOriginalScope() async throws {
+        let owner = UUID()
+        let defaults = makeDefaults()
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        let bindingStore = AccountBindingStore(defaults: defaults)
+        let accountHash = AccountBindingStore.accountHash(for: owner)
+        let persisted = selectedShop(id: UUID(), name: "Retained authorized shop")
+        XCTAssertTrue(selectedStore.save(persisted, accountHash: accountHash))
+        XCTAssertTrue(bindingStore.saveBinding(accountHash: accountHash, storeIdentity: persisted.localStoreIdentity))
+        let fetcher = DeferredLinkedShopFetcher()
+        let store = ShopContextStore(fetcher: fetcher, selectedStore: selectedStore, accountBindingStore: bindingStore)
+        let initial = Task { await store.refresh(ownerUserID: owner) }
+        defer { fetcher.resume(call: 0, shops: []); initial.cancel() }
+        try await fetcher.waitForCallCount(1)
+        fetcher.fail(call: 0, error: AutomaticSyncFailure.classify(URLError(.networkConnectionLost)))
+        await initial.value
+        XCTAssertTrue(store.needsTransientDiscoveryRetry(ownerUserID: owner), "The authenticated transport may return a structured failure before the RPC")
+
+        let cancelled = Task { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) }
+        defer { fetcher.resume(call: 1, shops: []); cancelled.cancel() }
+        try await fetcher.waitForCallCount(2)
+        cancelled.cancel()
+        fetcher.resume(call: 1, shops: [linkedShop(id: UUID(), name: "Late unrelated shop")])
+        await cancelled.value
+        XCTAssertTrue(store.needsTransientDiscoveryRetry(ownerUserID: owner))
+        XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash), persisted)
+
+        var leaseIsCurrent = true
+        let retired = Task { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) { leaseIsCurrent } }
+        defer { fetcher.resume(call: 2, shops: []); retired.cancel() }
+        try await fetcher.waitForCallCount(3)
+        leaseIsCurrent = false
+        fetcher.resume(call: 2, shops: [linkedShop(id: UUID(), name: "Retired root response")])
+        await retired.value
+        XCTAssertTrue(store.needsTransientDiscoveryRetry(ownerUserID: owner))
+        XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash), persisted)
+
+        let genuine = Task { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) }
+        defer { fetcher.resume(call: 3, shops: []); genuine.cancel() }
+        try await fetcher.waitForCallCount(4)
+        fetcher.resume(call: 3, shops: [linkedShop(id: persisted.shopID, name: persisted.name)])
+        await genuine.value
+        XCTAssertTrue(store.context.syncAllowed)
+        XCTAssertTrue(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertEqual(bindingStore.currentBinding?.storeIdentity, persisted.localStoreIdentity)
+        XCTAssertFalse(store.needsTransientDiscoveryRetry(ownerUserID: owner))
+
+        let revalidatedSelection = try XCTUnwrap(store.context.selectedShop)
+        let anotherFailure = Task { await store.refresh(ownerUserID: owner) }
+        defer { fetcher.resume(call: 4, shops: []); anotherFailure.cancel() }
+        try await fetcher.waitForCallCount(5)
+        fetcher.fail(call: 4, error: AutomaticSyncFailure.classify(URLError(.notConnectedToInternet)))
+        await anotherFailure.value
+        let scopeLost = Task { await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner) }
+        defer { fetcher.resume(call: 5, shops: []); scopeLost.cancel() }
+        try await fetcher.waitForCallCount(6)
+        bindingStore.clearBinding()
+        fetcher.resume(call: 5, shops: [linkedShop(id: UUID(), name: "Invalidated binding response")])
+        await scopeLost.value
+        XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash), revalidatedSelection)
+        XCTAssertFalse(store.needsTransientDiscoveryRetry(ownerUserID: owner), "Lost local authority must not rearm the retry")
+    }
+
+    @MainActor
     func testConfirmedDiscoveryPermissionRefusalDoesNotRetainOfflineAuthorization() async {
         let owner = UUID()
         let defaults = makeDefaults()
@@ -66,6 +179,9 @@ final class ShopContextTests: XCTestCase {
         XCTAssertNil(store.context.selectedShop)
         XCTAssertNil(selectedStore.selectedShop(accountHash: accountHash))
         XCTAssertFalse(store.context.syncAllowed)
+        XCTAssertFalse(store.needsTransientDiscoveryRetry(ownerUserID: owner), "Permission refusal is not a discovery retry")
+        await store.retryTransientDiscoveryIfNeeded(ownerUserID: owner)
+        XCTAssertNil(store.context.selectedShop)
         XCTAssertEqual(bindingStore.currentBinding?.storeIdentity, persisted.localStoreIdentity,
             "Refused authorization must not delete or rebind the previous store and queue")
     }
@@ -544,6 +660,7 @@ private struct LocalAvailabilityFailingShopFetcher: LinkedShopFetching {
 @MainActor
 private final class DeferredLinkedShopFetcher: LinkedShopFetching {
     private var continuations: [CheckedContinuation<[LinkedShop], Error>?] = []
+    var callCount: Int { continuations.count }
 
     func fetchLinkedShops() async throws -> [LinkedShop] {
         try await withCheckedThrowingContinuation { continuation in
@@ -557,6 +674,13 @@ private final class DeferredLinkedShopFetcher: LinkedShopFetching {
             try await Task.sleep(for: .milliseconds(5))
         }
         throw DeferredLinkedShopFetcherError.timedOut
+    }
+
+    func fail(call index: Int, error: any Error) {
+        guard continuations.indices.contains(index),
+              let continuation = continuations[index] else { return }
+        continuations[index] = nil
+        continuation.resume(throwing: error)
     }
 
     func resume(call index: Int, shops: [LinkedShop]) {
