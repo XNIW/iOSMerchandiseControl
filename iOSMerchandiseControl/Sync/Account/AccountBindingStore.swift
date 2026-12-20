@@ -127,11 +127,17 @@ nonisolated final class AccountBindingStore: @unchecked Sendable {
 
     var durableRecoveryJournalURLForTesting: URL? { durableJournalURL }
 
-    var currentBinding: AccountBinding? {
-        guard let data = defaults.data(forKey: key) else {
-            return nil
-        }
+    // The physical proof captures the same serialized input as the ordinary
+    // getter, then canonicalizes it only after reading all live context bytes.
+    var currentBindingData: Data? { defaults.data(forKey: key) }
+
+    static func decodeBindingData(_ data: Data?) -> AccountBinding? {
+        guard let data else { return nil }
         return try? JSONDecoder().decode(AccountBinding.self, from: data)
+    }
+
+    var currentBinding: AccountBinding? {
+        Self.decodeBindingData(currentBindingData)
     }
 
     @discardableResult

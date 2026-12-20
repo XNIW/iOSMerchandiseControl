@@ -170,9 +170,96 @@ nonisolated struct SyncStoreActiveMutationFence: Equatable, Sendable {
     let files: [SyncStoreGenerationMutationFence.FileState]
 }
 
+private nonisolated struct PhysicalProofContextInput: Equatable, Sendable {
+    let bindingData: Data?
+    let selectedShopData: Data?
+    let activeAccountUTF8: Data?
+    let hasPendingReplacementJournal: Bool
+    let confirmedDeviceDenial: Bool
+    let files: [Data?]
+
+    // Defaults data may bridge through Foundation storage. Keep an independent
+    // byte identity for the captured input, including a distinct nil or empty.
+    static func owned(_ data: Data?) -> Data? {
+        data.map { value in
+            value.withUnsafeBytes { buffer -> Data in
+                guard let address = buffer.baseAddress else { return Data() }
+                return Data(bytes: address, count: buffer.count)
+            }
+        }
+    }
+
+    func canRetain(contextSize: Int) -> Bool {
+        var remaining = 128 * 1_024 - contextSize
+        guard remaining >= 0 else { return false }
+        for data in [bindingData, selectedShopData, activeAccountUTF8] + files {
+            let count = data?.count ?? 0
+            guard count <= remaining else { return false }
+            remaining -= count
+        }
+        return true
+    }
+}
+
+private nonisolated final class PhysicalProofContextEncoding: @unchecked Sendable {
+    private let manifest: SyncStoreGenerationManifest
+    private let lock = NSLock()
+    private var encodedManifest: Data?
+    private var readback: (input: PhysicalProofContextInput, bytes: Data)?
+
+    init(manifest: SyncStoreGenerationManifest) { self.manifest = manifest }
+
+    func encoded(_ input: PhysicalProofContextInput) throws -> Data {
+        // Only deterministic encodings of captured, immutable inputs are
+        // performed under this lock. All authority/file reads happen outside.
+        lock.lock(); defer { lock.unlock() }
+        if let readback, readback.input == input { return readback.bytes }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let manifestBytes: Data
+        if let encodedManifest {
+            manifestBytes = encodedManifest
+        } else {
+            manifestBytes = try encoder.encode(manifest)
+            encodedManifest = manifestBytes
+        }
+        let binding = AccountBindingStore.decodeBindingData(input.bindingData)
+        let selected = SelectedShopStore.decodeSelectedShopData(input.selectedShopData).map { shop in
+            PhysicalBodyProofSelectedShopAuthority(shopID: shop.shopID,
+                code: shop.code, name: shop.name, role: shop.role,
+                status: shop.status, selectable: shop.selectable, canWrite: shop.canWrite)
+        }
+        let activeAccount = input.activeAccountUTF8.map { String(decoding: $0, as: UTF8.self) }
+        let parts: [Data?] = [manifestBytes, try encoder.encode(binding),
+            try encoder.encode(selected), try encoder.encode(activeAccount),
+            try encoder.encode(input.hasPendingReplacementJournal),
+            try encoder.encode(input.confirmedDeviceDenial)] + input.files
+        let context = try encoder.encode(parts)
+        // Larger contexts remain fully supported with the historical encoding.
+        readback = input.canRetain(contextSize: context.count) ? (input, context) : nil
+        return context
+    }
+}
+
 nonisolated struct SyncStoreActiveGeneration: @unchecked Sendable {
     let container: ModelContainer
     let manifest: SyncStoreGenerationManifest?
+    // Encoding reuse belongs to this exact immutable manifest value and
+    // byte-identical fresh context captures of this active generation.
+    private let physicalContextEncoding: PhysicalProofContextEncoding?
+
+    init(container: ModelContainer, manifest: SyncStoreGenerationManifest?) {
+        self.container = container
+        self.manifest = manifest
+        physicalContextEncoding = manifest.map { PhysicalProofContextEncoding(manifest: $0) }
+    }
+
+    fileprivate func encodedContextForPhysicalProof(_ input: PhysicalProofContextInput) throws -> Data {
+        guard let physicalContextEncoding else {
+            throw LocalCatalogPhysicalProofStore.Failure.unavailable
+        }
+        return try physicalContextEncoding.encoded(input)
+    }
 
     var presentationID: String {
         manifest?.generationID.uuidString.lowercased() ?? "legacy-default-store"
@@ -603,7 +690,12 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
 
     func storeURLForLocalBodyReadback(_ manifest: SyncStoreGenerationManifest) throws -> URL {
         lock.lock(); defer { lock.unlock() }
-        guard try decodeAndValidateManifestIfPresent() == manifest else { throw ShopSyncRecoveryContractError.checkpointChanged }
+        // The active fence memo rereads and copies the full pointer bytes on
+        // every access. Reuse its validated decoding, then check the live
+        // generation directory and store path as before.
+        guard try decodeActiveFenceManifestWithLockHeld() == manifest else {
+            throw ShopSyncRecoveryContractError.checkpointChanged
+        }
         return try resolvedStoreURL(for: manifest)
     }
 
@@ -705,7 +797,7 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         captureFrontier = .contextBefore
 #endif
 // TASK145_CAPTURE_FRONTIER_END contextBefore
-        let context = try physicalBodyProofContext(manifest: manifest)
+        let context = try physicalBodyProofContext(for: active, manifest: manifest)
         var files: [LocalCatalogPhysicalProofStore.File] = []
         var total = 0
         for state in fence.files {
@@ -748,7 +840,7 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         captureFrontier = .contextAfter
 #endif
 // TASK145_CAPTURE_FRONTIER_END context-after
-        let finalContext = try physicalBodyProofContext(manifest: manifest)
+        let finalContext = try physicalBodyProofContext(for: active, manifest: manifest)
 // TASK145_CAPTURE_FRONTIER_BEGIN context-equality
 #if DEBUG
         captureFrontier = .contextEquality
@@ -831,43 +923,40 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         }
     }
 
-    private func physicalBodyProofContext(manifest: SyncStoreGenerationManifest) throws -> Data {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+    private func physicalBodyProofContext(
+        for active: SyncStoreActiveGeneration, manifest: SyncStoreGenerationManifest
+    ) throws -> Data {
         let binding = AccountBindingStore(defaults: defaults)
         let shops = SelectedShopStore(defaults: defaults)
-        // Full manifest covers account/shop/device/store/generation/schema,
-        // protocol, checkpoint, baseline and immutable verification metadata.
-        // selectedAt refreshes do not change authority. Every other selected
-        // field remains attested exactly, and publication rechecks live authority.
-        // Discovery loading is not body provenance. Publication still requires
-        // current resolution readiness under the original scope lease.
-        var parts: [Data?] = [try encoder.encode(manifest),
-            try encoder.encode(binding.currentBinding),
-            try encoder.encode(shops.selectedShop(accountHash: manifest.accountHash).map { selected in
-                PhysicalBodyProofSelectedShopAuthority(shopID: selected.shopID,
-                    code: selected.code, name: selected.name, role: selected.role,
-                    status: selected.status, selectable: selected.selectable, canWrite: selected.canWrite)
-            }),
-            try encoder.encode(defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1")),
-            try encoder.encode(binding.hasPendingReplacementJournal),
-            try encoder.encode(shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
-                shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash))]
+        // Capture every live source of the historical context before considering
+        // encoding reuse. In particular selection refresh timestamps remain in
+        // the byte identity even though the authority projection omits them.
+        let bindingData = PhysicalProofContextInput.owned(binding.currentBindingData)
+        let selectedShopData = PhysicalProofContextInput.owned(
+            shops.selectedShopData(accountHash: manifest.accountHash))
+        let activeAccount = defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1").map { Data($0.utf8) }
+        let pendingJournal = binding.hasPendingReplacementJournal
+        let denied = shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
+            shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash)
+        var files: [Data?] = []
         for url in [manifestURL, recoveryJournalURL, recoveryFinalizationURL] {
             // Missing versus empty is distinct. Permission/layout/read errors
             // cannot be converted into an absent journal or finalization.
             var isDirectory: ObjCBool = false
             if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
                 guard !isDirectory.boolValue else { throw LocalCatalogPhysicalProofStore.Failure.unavailable }
-                parts.append(try LocalCatalogPhysicalProofStore.readData(url, maximumBytes: 512 * 1_024))
+                files.append(try LocalCatalogPhysicalProofStore.readData(url, maximumBytes: 512 * 1_024))
             } else {
                 let parent = url.deletingLastPathComponent()
                 guard try fileManager.contentsOfDirectory(atPath: parent.path).contains(url.lastPathComponent) == false else {
                     throw LocalCatalogPhysicalProofStore.Failure.unavailable
                 }
-                parts.append(nil)
+                files.append(nil)
             }
         }
-        return try encoder.encode(parts)
+        return try active.encodedContextForPhysicalProof(.init(bindingData: bindingData,
+            selectedShopData: selectedShopData, activeAccountUTF8: activeAccount,
+            hasPendingReplacementJournal: pendingJournal, confirmedDeviceDenial: denied, files: files))
     }
 
     func activate(

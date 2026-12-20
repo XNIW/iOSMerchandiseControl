@@ -269,9 +269,17 @@ nonisolated final class SelectedShopStore: @unchecked Sendable {
         }
     }
 
-    func selectedShop(accountHash: String) -> SelectedShop? {
-        guard let data = defaults.data(forKey: key(accountHash: accountHash)) else { return nil }
+    func selectedShopData(accountHash: String) -> Data? {
+        defaults.data(forKey: key(accountHash: accountHash))
+    }
+
+    static func decodeSelectedShopData(_ data: Data?) -> SelectedShop? {
+        guard let data else { return nil }
         return try? JSONDecoder().decode(SelectedShop.self, from: data)
+    }
+
+    func selectedShop(accountHash: String) -> SelectedShop? {
+        Self.decodeSelectedShopData(selectedShopData(accountHash: accountHash))
     }
 
     func readSelectionStamp(accountHash: String) -> String? {

@@ -6463,6 +6463,42 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         }
     }
 
+    private func historicalPhysicalContextHash(
+        repository: SyncStoreGenerationRepository,
+        manifest: SyncStoreGenerationManifest, defaults: UserDefaults
+    ) throws -> String {
+        struct SelectedAuthority: Encodable {
+            let shopID: UUID
+            let code: String?
+            let name: String
+            let role: String
+            let status: String
+            let selectable: Bool
+            let canWrite: Bool
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let binding = AccountBindingStore(defaults: defaults)
+        let shops = SelectedShopStore(defaults: defaults)
+        let selected = shops.selectedShop(accountHash: manifest.accountHash).map {
+            SelectedAuthority(shopID: $0.shopID, code: $0.code, name: $0.name,
+                role: $0.role, status: $0.status, selectable: $0.selectable, canWrite: $0.canWrite)
+        }
+        // Independently reproduce the format used in version-one authenticated
+        // physical capsules before the encoding memo existed.
+        var parts: [Data?] = [try encoder.encode(manifest),
+            try encoder.encode(binding.currentBinding), try encoder.encode(selected),
+            try encoder.encode(defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1")),
+            try encoder.encode(binding.hasPendingReplacementJournal),
+            try encoder.encode(shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
+                shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash))]
+        for url in [repository.manifestURL, repository.recoveryJournalURL,
+                    repository.recoveryFinalizationURL] {
+            parts.append(FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil)
+        }
+        return LocalCatalogPhysicalProofStore.hash(try encoder.encode(parts))
+    }
+
     func testPhysicalProofIgnoresResolutionLoadingWhileFreshPublicationStillRequiresReady() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
@@ -6499,6 +6535,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(controller.localBodyPhysicalSealCountForTesting, 0)
         let readyFence = try repository.captureActiveMutationFence(for: controller.active)
         let readySnapshot = try repository.capturePhysicalBodyProof(for: controller.active, fence: readyFence)
+        XCTAssertEqual(readySnapshot.contextSHA256, try historicalPhysicalContextHash(
+            repository: repository, manifest: manifest, defaults: current.defaults))
         defer { LocalCatalogPhysicalProofStore.removeOwnedKeyForTesting(account: readySnapshot.keyAccount) }
 
         // Use the same ordinary refresh API as the observed process. Only the
@@ -6557,6 +6595,71 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(freshScope.shopID, manifest.shopID)
         XCTAssertEqual(freshScope.storeIdentity, manifest.storeIdentity)
         XCTAssertEqual(freshScope.deviceIdentityHash, manifest.deviceIdentityHash)
+
+        // Reuse is based on byte-identical fresh inputs, including changes
+        // that normalize to the same historical authority projection.
+        func currentPhysicalSnapshot() throws -> LocalCatalogPhysicalProofStore.Snapshot {
+            let fence = try repository.captureActiveMutationFence(for: controller.active)
+            let snapshot = try repository.capturePhysicalBodyProof(for: controller.active, fence: fence)
+            XCTAssertEqual(snapshot.contextSHA256, try historicalPhysicalContextHash(
+                repository: repository, manifest: manifest, defaults: current.defaults))
+            return snapshot
+        }
+        let selectionKey = "mobile.shopContext.selected.v1.account." + manifest.accountHash
+        let originalSelectionBytes = try XCTUnwrap(current.defaults.data(forKey: selectionKey))
+        let bindingKey = "sync.accountBinding.v1"
+        let originalBindingBytes = try XCTUnwrap(current.defaults.data(forKey: bindingKey))
+        defer {
+            current.defaults.set(originalSelectionBytes, forKey: selectionKey)
+            current.defaults.set(originalBindingBytes, forKey: bindingKey)
+        }
+        let refreshed = SelectedShop(shopID: selected.shopID, code: selected.code,
+            name: selected.name, role: selected.role, status: selected.status,
+            selectable: selected.selectable, canWrite: selected.canWrite,
+            selectedAt: selected.selectedAt.addingTimeInterval(1))
+        current.defaults.set(try JSONEncoder().encode(refreshed), forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot,
+            "A refresh timestamp change re-encodes the same authority projection")
+        let revoked = SelectedShop(shopID: selected.shopID, code: selected.code,
+            name: selected.name, role: "viewer", status: "revoked",
+            selectable: false, canWrite: false, selectedAt: selected.selectedAt)
+        current.defaults.set(try JSONEncoder().encode(revoked), forKey: selectionKey)
+        XCTAssertNotEqual(try currentPhysicalSnapshot().contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.set(Data("malformed".utf8), forKey: selectionKey)
+        let malformedSelection = try currentPhysicalSnapshot()
+        XCTAssertNotEqual(malformedSelection.contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.removeObject(forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), malformedSelection)
+        current.defaults.set(originalSelectionBytes, forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
+
+        let originalBinding = try XCTUnwrap(binding)
+        var changedBinding = originalBinding
+        let identity = originalBinding.storeIdentity
+        changedBinding.storeIdentity = LocalStoreIdentity(rawValue: identity.rawValue,
+            defaultStoreId: identity.defaultStoreId, localStoreId: identity.localStoreId,
+            schemaVersion: identity.schemaVersion, syncProtocolVersion: identity.syncProtocolVersion,
+            storeEpoch: identity.storeEpoch + 1)
+        XCTAssertFalse(changedBinding.storeIdentity.hasSameProvenance(as: identity))
+        current.defaults.set(try JSONEncoder().encode(changedBinding), forKey: bindingKey)
+        XCTAssertNotEqual(try currentPhysicalSnapshot().contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.set(originalBindingBytes, forKey: bindingKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
+
+        let finalizationURL = repository.recoveryFinalizationURL
+        let originalFinalization = FileManager.default.fileExists(atPath: finalizationURL.path)
+            ? try Data(contentsOf: finalizationURL) : nil
+        defer {
+            if let originalFinalization { try? originalFinalization.write(to: finalizationURL, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: finalizationURL) }
+        }
+        try Data().write(to: finalizationURL, options: .atomic)
+        let emptyFinalization = try currentPhysicalSnapshot()
+        try FileManager.default.removeItem(at: finalizationURL)
+        let missingFinalization = try currentPhysicalSnapshot()
+        XCTAssertNotEqual(emptyFinalization.contextSHA256, missingFinalization.contextSHA256)
+        if let originalFinalization { try originalFinalization.write(to: finalizationURL, options: .atomic) }
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
     }
 
     func testCleanCanonicalPriceSemanticTamperCannotQualifyLocalAccessAfterReopen() async throws {
@@ -7053,6 +7156,13 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         // A warmed byte-exact manifest readback must never grant authority
         // after an in-place, same-size replacement, even with its timestamp restored.
         let initialFence = try repository.captureActiveMutationFence(for: current.controller.active)
+        let manifest = try XCTUnwrap(current.controller.activeManifest)
+        let urlReader = try SyncStoreGenerationRepository(baseDirectory: repository.baseDirectory,
+            defaults: current.defaults)
+        let originalStoreURL = try urlReader.storeURLForLocalBodyReadback(manifest)
+        XCTAssertEqual(try repository.capturePhysicalBodyProof(for: current.controller.active,
+            fence: initialFence).contextSHA256,
+            try historicalPhysicalContextHash(repository: repository, manifest: manifest, defaults: current.defaults))
         let liveManifest = try Data(contentsOf: repository.manifestURL)
         let manifestFD = Darwin.open(repository.manifestURL.path, O_RDWR)
         guard manifestFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -7076,6 +7186,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(changedState.st_mtimespec.tv_sec, originalState.st_mtimespec.tv_sec)
             XCTAssertEqual(changedState.st_mtimespec.tv_nsec, originalState.st_mtimespec.tv_nsec)
             XCTAssertThrowsError(try repository.captureActiveMutationFence(for: current.controller.active))
+            XCTAssertThrowsError(try urlReader.storeURLForLocalBodyReadback(manifest))
         } catch {
             try liveManifest.write(to: repository.manifestURL)
             throw error
@@ -7085,6 +7196,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         XCTAssertEqual(try repository.captureActiveMutationFence(for: current.controller.active), initialFence)
+        XCTAssertEqual(try urlReader.storeURLForLocalBodyReadback(manifest), originalStoreURL)
         for variant in ["old-authentic-capsule-replay", "forged", "truncated-crash", "authenticated-old-version", "authenticated-foreign-scope", "key-unavailable", "SHM-metadata-drift", "changed-membership"] {
             let before = try Data(contentsOf: repository.physicalBodyProofURL)
             let fence = try repository.captureActiveMutationFence(for: current.controller.active)
