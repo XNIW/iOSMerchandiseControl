@@ -1800,6 +1800,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     private var manifestQualificationLaunch: (id: UUID, started: Bool, drainsPredecessor: Bool)?
     #if DEBUG
     private var rootQualificationObservationTicket: UInt64 = 0
+    private var qualificationRetiredForTesting = false
     // Tests hold the real detached readback before its existing publication guards.
     var localBodyQualificationBeforePublicationForTesting: (@MainActor () async -> Void)? {
         didSet {
@@ -2032,6 +2033,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     }
 
     private func scheduleDurableQualificationRefresh(generationID: UUID, ownerUserID: UUID?) {
+        #if DEBUG
+        guard !qualificationRetiredForTesting else { return }
+        #endif
         guard active.manifest?.generationID == generationID else { return }
         durableQualificationRefreshTask?.cancel()
         durableQualificationRefreshTask = Task { [weak self] in
@@ -2050,6 +2054,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
 
     func startLocalBodyQualification(ownerUserID: UUID? = nil, refreshingDurableProof: Bool = false,
                                      allowsCachedStartupRead: Bool = false) {
+        #if DEBUG
+        guard !qualificationRetiredForTesting else { return }
+        #endif
         guard let repository else {
             #if DEBUG
             Task144RootObservation.record("body-start", "branch.repository-absent", callsite: "SyncStoreGeneration.startLocalBodyQualification")
@@ -2932,6 +2939,25 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
             return false
         }
     }
+
+    #if DEBUG
+    /// Model the end of one test-owned controller's lifetime before another
+    /// controller opens its files. Drain the actual workers and reject even a
+    /// didCommit maintenance callback still queued to MainActor.
+    func retireLocalQualificationsForTesting() async {
+        qualificationRetiredForTesting = true
+        manifestQualificationRequested = false
+        revokeCachedReadPublication()
+        let refresh = durableQualificationRefreshTask
+        let qualification = localBodyQualificationTask
+        refresh?.cancel()
+        qualification?.cancel()
+        _ = await qualification?.value
+        await refresh?.value
+        durableQualificationRefreshTask = nil
+        localBodyQualificationTask = nil
+    }
+    #endif
 
     func awaitLocalBodyQualification() async -> Bool {
         if let localBodyQualificationTask { return await localBodyQualificationTask.value }
