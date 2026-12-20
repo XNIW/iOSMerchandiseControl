@@ -1685,18 +1685,20 @@ nonisolated struct B2QualificationTimingProbe {
 
     func emit() {
         guard active, let first = stamps.first else { return }
-        let values = stamps.map { stamp in
-            let elapsedCPU: String
+        var values: [String: [String: UInt64]] = [:]
+        for stamp in stamps {
+            var point = ["wallNs": stamp.wall &- first.wall]
             if let start = first.cpu, let end = stamp.cpu, end >= start {
-                elapsedCPU = String(end - start)
-            } else {
-                elapsedCPU = "unavailable"
+                point["cpuNs"] = end - start
             }
-            return "\(stamp.name):\(stamp.wall &- first.wall):\(elapsedCPU)"
-        }.joined(separator: ",")
-        // Use the existing B2 CI runtime-cost export; no protected values or
-        // payloads are printed. Only the optimized DEBUG fixture enables it.
-        NSLog("%@", "TASK146_B2_COST39 worker-profile pid.\(ProcessInfo.processInfo.processIdentifier) main.\(Thread.isMainThread) kind.\(label) start_ns.\(first.wall) wall_cpu_ns.\(values)")
+            values[stamp.name] = point
+        }
+        // Export these closed numeric facts after the original render, with
+        // the existing B2 observation. No logging dependency in the hot path.
+        Task144RootObservation.recordCachedCatalogWorkerProfile([
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "main": Thread.isMainThread, "kind": label,
+            "startNs": first.wall, "points": values])
     }
 }
 #endif

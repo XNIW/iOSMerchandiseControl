@@ -2358,8 +2358,12 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                     var cachedReadsPublished = false
                     #if DEBUG
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-entry")
+                    var mainProbe = B2QualificationTimingProbe("main-publication", active: readback.reuseToken != nil)
                     #endif
                     published = LocalCatalogPhysicalProofStore.withLatestBinding(readback.reuseToken) {
+                        #if DEBUG
+                        mainProbe.mark("protected-binding-ready")
+                        #endif
                         var canPublishCachedReads = false
                         let acceptedBody = Task126OwnerStoreGate.acceptLocalBodyProof(container: container, fence: fence, didAcceptProof: {
                             if let snapshot = readback.reusableSnapshot {
@@ -2377,6 +2381,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                 return false
                             }
                         }
+                        #if DEBUG
+                        mainProbe.mark("physical-snapshot-verified")
+                        #endif
                         let selectedStore = SelectedShopStore(defaults: self.defaults)
                         let currentBinding = AccountBindingStore(defaults: self.defaults)
                         let currentJournal = currentBinding.pendingRecoveryJournal
@@ -2413,6 +2420,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                               observeAuthority(device.map(DeviceInstallIDStore.identityHash(for:)) == manifest.deviceIdentityHash, "device-manifest-mismatch"),
                               observeAuthority((ownerUserID == nil || !selectedStore.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
                                 shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash)), "confirmed-device-denial") else { return false }
+                        #if DEBUG
+                        mainProbe.mark("base-scope-authority-verified")
+                        #endif
                         if expectedPendingJournal {
                             guard let journal = observeOptional(currentJournal, "journal-absent"),
                                   observeAuthority(journal.mode == .sameScopeRecovery, "journal-not-same-scope"),
@@ -2425,8 +2435,14 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             return false
                         }
                         authorityClosurePassed = true
+                        #if DEBUG
+                        mainProbe.mark("resolution-ready")
+                        #endif
                         return true
                     }
+                        #if DEBUG
+                        mainProbe.mark("body-proof-return")
+                        #endif
                         // The exact local archive can serve reads during shop
                         // discovery. The full proof and writers still require
                         // a resolved shop. Recheck the current lease and fence.
@@ -2442,6 +2458,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         return acceptedBody
                     }
                     #if DEBUG
+                    mainProbe.mark("publication-return")
+                    mainProbe.emit()
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-return")
                     #endif
                     if published { return true }

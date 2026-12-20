@@ -123,6 +123,20 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     // process/main CPU at five closed boundaries; no sampling task is added.
     private var cachedCatalogResources: [String: [String: UInt64]] = [:]
     private var cachedCatalogStartupBoundaries: [String: [String: UInt64]] = [:]
+    private var cachedCatalogWorkerProfiles: [[String: Any]] = []
+    private var cachedCatalogWorkerProfilesDropped = 0
+
+    // Preserve the actual sampled times in the existing closed readback. A
+    // synchronous OS log can stall the worker after the lease has returned.
+    static func recordCachedCatalogWorkerProfile(_ profile: [String: Any]) {
+        guard observesCachedCatalogCosts else { return }
+        shared.lock.lock(); defer { shared.lock.unlock() }
+        guard shared.cachedCatalogWorkerProfiles.count < 8 else {
+            shared.cachedCatalogWorkerProfilesDropped += 1
+            return
+        }
+        shared.cachedCatalogWorkerProfiles.append(profile)
+    }
 
     static func recordCachedCatalogStartupBoundary(_ phase: String) {
         guard observesCachedCatalogCosts else { return }
@@ -238,7 +252,9 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
             "firstRowStages": shared.cachedCatalogRowStages,
             "mainSynchronousCostsInclusive": shared.cachedCatalogSynchronousCosts,
             "cumulativeResourceSnapshots": shared.cachedCatalogResources,
-            "startupBoundaries": shared.cachedCatalogStartupBoundaries]
+            "startupBoundaries": shared.cachedCatalogStartupBoundaries,
+            "workerProfiles": shared.cachedCatalogWorkerProfiles,
+            "workerProfilesDropped": shared.cachedCatalogWorkerProfilesDropped]
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
