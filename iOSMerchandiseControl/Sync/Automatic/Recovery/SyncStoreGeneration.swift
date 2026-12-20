@@ -2212,12 +2212,21 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             guard rejected.isEmpty else { throw SyncStoreGenerationError.activationReadBackFailed }
                         }
                         stage = "capture-after"
+                        #if DEBUG
+                        var probe = B2QualificationTimingProbe("worker-after-reuse", active: reused)
+                        #endif
                         let after = try repository.captureActiveMutationFence(for: captured)
+                        #if DEBUG
+                        probe.mark("fence-after")
+                        #endif
                         guard before == after else { throw ShopSyncRecoveryContractError.checkpointChanged }
                         var physicalAfter: LocalCatalogPhysicalProofStore.Snapshot?
                         if physicalBefore != nil {
                             physicalAfter = try? repository.capturePhysicalBodyProof(for: captured, fence: after)
                         }
+                        #if DEBUG
+                        probe.mark("snapshot-after")
+                        #endif
                         if reused, physicalBefore != physicalAfter {
                             throw ShopSyncRecoveryContractError.checkpointChanged
                         }
@@ -2229,13 +2238,34 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             // Contention or a revoked permit simply leaves the
                             // original MainActor publication to decide admission.
                             let accepted = LocalCatalogPhysicalProofStore.withLatestBinding(reuseToken) {
-                                Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
+                                #if DEBUG
+                                probe.mark("protected-binding-ready")
+                                #endif
+                                let admitted = Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
                                     publication: earlyMemoPublication, fence: after) {
-                                    (try? repository.capturePhysicalBodyProof(for: captured, fence: after)) == verified
-                                        && LocalCatalogPhysicalProofStore.capsuleStillMatches(reuseToken,
-                                            capsuleURL: repository.physicalBodyProofURL)
+                                    #if DEBUG
+                                    probe.mark("lease-validation-entry")
+                                    #endif
+                                    let snapshotMatches = (try? repository.capturePhysicalBodyProof(for: captured, fence: after)) == verified
+                                    #if DEBUG
+                                    probe.mark("snapshot-under-lease")
+                                    #endif
+                                    guard snapshotMatches else { return false }
+                                    let capsuleMatches = LocalCatalogPhysicalProofStore.capsuleStillMatches(reuseToken,
+                                        capsuleURL: repository.physicalBodyProofURL)
+                                    #if DEBUG
+                                    probe.mark("capsule-under-lease")
+                                    #endif
+                                    return capsuleMatches
                                 }
+                                #if DEBUG
+                                probe.mark("lease-return")
+                                #endif
+                                return admitted
                             }
+                            #if DEBUG
+                            probe.mark("publication-return")
+                            #endif
                             #if DEBUG
                             if accepted { Task144RootObservation.recordCachedCatalogRowStage("memo-read-authority") }
                             #else
@@ -2243,6 +2273,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             #endif
                         }
                         let sealCandidate = !reused && physicalBefore == physicalAfter ? physicalAfter : nil
+                        #if DEBUG
+                        probe.mark("eligibility")
+                        probe.emit()
+                        #endif
 // TASK145_PHYSICAL_FRONTIER_BEGIN eligibility
 #if DEBUG
                         var contextSame = -1, identitySame = -1, membershipSame = -1
