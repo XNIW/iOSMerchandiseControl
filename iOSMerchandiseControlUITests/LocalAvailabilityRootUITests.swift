@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import UIKit
 import ObjectiveC
 
@@ -8171,10 +8172,21 @@ extension LocalAvailabilityRootUITests {
         }
     }
 
+    private static let t19StateDigestPrefix = "task146.t19.state-sha256."
+
     private func t19State(_ publishedReadback: String? = nil) throws -> [String: Any] {
         let readback = publishedReadback ?? (app.buttons["task144.controlled.release"].value as? String ?? "")
         let prefix = "task145.t19.state."
-        let encoded = try XCTUnwrap(readback.components(separatedBy: ";").first { $0.hasPrefix(prefix) })
+        let components = readback.components(separatedBy: ";")
+        let states = components.filter { $0.hasPrefix("task145.t19.") }
+        XCTAssertEqual(states.count, 1, "A publication must contain one T19 state")
+        let encoded = try XCTUnwrap(states.first)
+        XCTAssertTrue(encoded.hasPrefix(prefix), "Malformed T19 state")
+        let digest = SHA256.hash(data: Data(encoded.utf8)).map { String(format: "%02x", $0) }.joined()
+        let revision = Self.t19StateDigestPrefix + digest
+        XCTAssertEqual(components.filter { $0.hasPrefix(Self.t19StateDigestPrefix) }, [revision],
+            "The native revision must attest the exact complete published state")
+        XCTAssertEqual(components.first, revision, "The bounded snapshot must expose that same revision")
         let data = try XCTUnwrap(Data(base64Encoded: String(encoded.dropFirst(prefix.count))))
         XCTAssertLessThanOrEqual(data.count, 65_536)
         let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -8184,19 +8196,38 @@ extension LocalAvailabilityRootUITests {
     }
 
     private func t19Wait(deadline: TimeInterval, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
-        // Polls read-only accessibility. No Retry, hidden runtime trigger, or direct producer call.
+        // Every poll observes the current, exact native control. XCUIElementSnapshot
+        // exposes a bounded value, so retrieve the complete live state only upon
+        // a new digest. The digest never substitutes for the full state checks.
+        let identifier = "task144.controlled.release"
+        let control = app.buttons[identifier]
+        let started = ProcessInfo.processInfo.systemUptime
+        var snapshots = 0
+        var liveReads = 0
+        var observedDigest: String?
+        defer {
+            print("TASK146_T19_PASSIVE_WAIT snapshots=\(snapshots) live-reads=\(liveReads) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
+        }
         while ProcessInfo.processInfo.systemUptime < deadline {
-            let control = app.buttons["task144.controlled.release"]
-            if control.exists, let readback = control.value as? String,
-               readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
-                // Existence precedes the first passive publication; present malformed T19 data still fails below.
-                let value = try t19State(readback)
-                if value["error"] != nil {
-                    let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
-                    evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
-                    throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+            snapshots += 1
+            if let snapshot = try? control.snapshot(), snapshot.elementType == .button,
+               snapshot.identifier == identifier, let boundedValue = snapshot.value as? String,
+               let digest = boundedValue.components(separatedBy: ";").first,
+               digest.hasPrefix(Self.t19StateDigestPrefix), digest != observedDigest {
+                liveReads += 1
+                let readback = control.value as? String ?? ""
+                if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
+                    // A publication may arrive between the two native reads.
+                    // Validate the actual live state and its own digest together.
+                    let value = try t19State(readback)
+                    observedDigest = readback.components(separatedBy: ";").first
+                    if value["error"] != nil {
+                        let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
+                        evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
+                        throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+                    }
+                    if predicate(value) { return value }
                 }
-                if predicate(value) { return value }
             }
             Thread.sleep(forTimeInterval: 0.2)
         }

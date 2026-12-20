@@ -3771,7 +3771,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         guard payload != lastObservationPayload else { return }
         lastObservationPayload = payload
         observationSequence += 1
-        automaticReadback = payload + ";sequence=\(observationSequence);captured-uptime=\(ProcessInfo.processInfo.systemUptime)"
+        // The native AX snapshot bounds the value to 512 characters. Publish
+        // a digest of the same complete T19 state first, so the passive driver
+        // only retrieves the long live value when that exact state changes.
+        var t19Prefix = ""
+        if t19Control != nil, let state = diagnostic.first(where: { $0.hasPrefix("task145.t19.") }) {
+            t19Prefix = "task146.t19.state-sha256.\(ShopSyncRecoveryCanonical.sha256(state));"
+        }
+        automaticReadback = t19Prefix + payload + ";sequence=\(observationSequence);captured-uptime=\(ProcessInfo.processInfo.systemUptime)"
     }
 
     private static func phaseKind(_ phase: SyncPhase) -> String {
