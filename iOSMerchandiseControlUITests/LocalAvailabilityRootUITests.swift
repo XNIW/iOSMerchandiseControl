@@ -1581,15 +1581,22 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let adopt = app.buttons["task145.product.resolution.adopt-remote"]
         r4Reveal(adopt, resolution: true)
         let adoptionDeadline = ProcessInfo.processInfo.systemUptime + 15
-        guard adopt.waitForExistence(timeout: max(0, adoptionDeadline - ProcessInfo.processInfo.systemUptime)) else {
-            captureControlledAutomaticReadback()
-            XCTFail("Options must route into the real editor and actual service.prepare"); return
+        var adoptionTiming: [String] = []
+        defer {
+            let evidence = XCTAttachment(string: adoptionTiming.joined(separator: "\n"))
+            evidence.name = "R4 native adoption dispatch and outcome timing"
+            evidence.lifetime = .keepAlways; add(evidence)
         }
         let expectedPID = try XCTUnwrap((rejected["processIDs"] as? [Int])?.last)
         let expectedGeneration = try XCTUnwrap(rejected["generationID"] as? String).lowercased()
         let nativeWriter = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
-        let adoptedFact = app.staticTexts["task145.r4.adopted-durable"]
-        let ownerBusy = app.staticTexts["Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."]
+        let adoptedIdentifier = "task145.r4.adopted-durable"
+        let ownerBusyLabel = "Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."
+        // Both the root and editor can expose the same durable fixture fact.
+        // This is a status observation, not the action control's unique admission.
+        let adoptedFact = app.staticTexts.matching(identifier: adoptedIdentifier).firstMatch
+        let outcomeFact = app.staticTexts.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+            adoptedIdentifier, ownerBusyLabel)).firstMatch
         var adoptedObserved = false
         for attempt in 0..<2 {
             let requestedAt = ProcessInfo.processInfo.systemUptime
@@ -1619,30 +1626,52 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let remaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
             guard (immediatelyIdle || (remaining > 0 && XCTWaiter.wait(for: [
                 XCTNSPredicateExpectation(predicate: idle, object: nil)], timeout: remaining) == .completed)),
-                  adopt.isEnabled, adopt.isHittable, ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
+                  ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption requires a fresh current idle writer within the same15second budget"); return
             }
             let admission = XCTAttachment(data: try XCTUnwrap(admittedLedger), uniformTypeIdentifier: "public.json")
             admission.name = "R4 current idle writer before native adoption attempt \(attempt + 1)"
             admission.lifetime = .keepAlways; add(admission)
-            guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
+            let geometryStarted = ProcessInfo.processInfo.systemUptime
+            guard let target = r4AdoptionTapTarget(deadline: adoptionDeadline) else {
+                captureControlledAutomaticReadback()
+                XCTFail("R4 adoption requires the unique, enabled and hittable control in the current resolution sheet"); return
+            }
+            let coordinate = target.window.coordinate(withNormalizedOffset: target.offset)
+            let tapStarted = ProcessInfo.processInfo.systemUptime
+            guard tapStarted < adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption deadline reached before the single native tap"); return
             }
-            adopt.tap()
+            coordinate.tap()
+            adoptionTiming.append("attempt=\(attempt + 1); geometry-start=\(geometryStarted); tap-start=\(tapStarted); tap-return=\(ProcessInfo.processInfo.systemUptime); deadline=\(adoptionDeadline); target=\(target.frame)")
             var ownerBusyObserved = false
+            var observations = 0
             let outcome = NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else { return false }
-                if adoptedFact.exists { adoptedObserved = true }
-                else { ownerBusyObserved = ownerBusy.exists }
+                observations += 1
+                let present = outcomeFact.exists
+                guard present, ProcessInfo.processInfo.systemUptime <= adoptionDeadline,
+                      let native = try? outcomeFact.snapshot(), native.elementType == .staticText,
+                      ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
+                if native.identifier == adoptedIdentifier {
+                    adoptedObserved = true
+                } else if native.label == ownerBusyLabel {
+                    // Preserve the original success-first precedence before an
+                    // actual ownerBusy result can admit the sole fresh retry.
+                    adoptedObserved = adoptedFact.exists
+                    guard ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
+                    ownerBusyObserved = !adoptedObserved
+                }
                 return (adoptedObserved || ownerBusyObserved) && ProcessInfo.processInfo.systemUptime <= adoptionDeadline
             }
             let immediatelyObserved = outcome.evaluate(with: nil)
             let outcomeRemaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
-            guard (immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
-                XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)),
-                  ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
+            let completed = immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
+                XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)
+            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            guard completed, ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption outcome not observed within the same15second budget"); return
             }
@@ -1696,6 +1725,61 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertEqual(final["catalogIngressCount"] as? Int, 2)
         XCTAssertEqual(final["priceIngressCount"] as? Int, 1)
         XCTAssertEqual((final["processIDs"] as? [Int])?.count, 3)
+    }
+
+    private func r4AdoptionTapTarget(deadline: TimeInterval)
+        -> (window: XCUIElement, offset: CGVector, frame: CGRect)? {
+        // Reobserve the actual resolution sheet after the fresh writer sample.
+        // A coordinate from the earlier reveal must never drive this gesture.
+        let identifier = "task145.product.resolution"
+        let sheets = app.otherElements.matching(identifier: identifier)
+        let sheet = sheets.element(boundBy: 0)
+        guard ProcessInfo.processInfo.systemUptime < deadline, sheets.count == 1,
+              let root = try? sheet.snapshot(),
+              let nodes = try? c3OptionsSnapshotNodes(root, stage: "R4-adoption-dispatch", downstream: []),
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let owners = nodes.filter { $0.elementType == .other && $0.identifier == identifier }
+        guard owners.count == 1 else { return nil }
+        let forms = nodes.filter { $0.elementType == .collectionView && $0.path.starts(with: owners[0].path) }
+        let bars = nodes.filter { $0.elementType == .navigationBar && $0.path.starts(with: owners[0].path) }
+        let buttons = nodes.filter { $0.elementType == .button && $0.identifier == "task145.product.resolution.adopt-remote" }
+        guard forms.count == 1, bars.count == 1, bars[0].identifier == "Review saved change",
+              buttons.count == 1, buttons[0].label == "Adopt current remote version",
+              buttons[0].path.starts(with: forms[0].path) else { return nil }
+        let windows = app.windows.containing(.other, identifier: identifier)
+        guard windows.count == 1 else { return nil }
+        let window = windows.element(boundBy: 0)
+        let windowFrame = window.frame
+        let sheetFrame = owners[0].frame
+        let formFrame = forms[0].frame.intersection(windowFrame)
+        let button = buttons[0].frame
+        let top = max(formFrame.minY, bars[0].frame.maxY) + 12
+        let bottom = formFrame.maxY - 16
+        let viewport = CGRect(x: formFrame.minX, y: top, width: formFrame.width, height: bottom - top)
+        let center = CGPoint(x: button.midX, y: button.midY)
+        let competingButton = nodes.contains { node in
+            node.elementType == .button && node.path != buttons[0].path
+                && !node.path.starts(with: buttons[0].path) && !buttons[0].path.starts(with: node.path)
+                && node.frame.contains(center)
+        }
+        guard [windowFrame.minX, windowFrame.minY, windowFrame.width, windowFrame.height,
+               sheetFrame.minX, sheetFrame.minY, sheetFrame.width, sheetFrame.height,
+               viewport.minX, viewport.minY, viewport.width, viewport.height,
+               button.minX, button.minY, button.width, button.height].allSatisfy({ $0.isFinite }),
+              windowFrame.width > 0, windowFrame.height > 0, sheetFrame.width > 0, sheetFrame.height > 0,
+              viewport.width > 24, viewport.height > 24, button.width > 0, button.height > 0,
+              viewport.contains(button), sheetFrame.contains(button), windowFrame.contains(button),
+              !competingButton, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        // Reacquire the scoped element and reject any geometry change during
+        // the live enable/hit checks before a coordinate can be dispatched.
+        let currentButtons = sheet.buttons.matching(identifier: "task145.product.resolution.adopt-remote")
+        let adopt = currentButtons.element
+        guard currentButtons.count == 1, adopt.label == "Adopt current remote version",
+              adopt.isEnabled, adopt.isHittable, adopt.frame == button,
+              window.frame == windowFrame, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let offset = CGVector(dx: (center.x - windowFrame.minX) / windowFrame.width,
+                              dy: (center.y - windowFrame.minY) / windowFrame.height)
+        return (window, offset, button)
     }
 
     private func r4Reveal(_ element: XCUIElement, optionsIdentifier: String? = nil,
