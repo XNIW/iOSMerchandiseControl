@@ -2,6 +2,9 @@ import Combine
 import Foundation
 import Security
 import Supabase
+import SwiftData
+import SwiftUI
+import UIKit
 import XCTest
 @testable import iOSMerchandiseControl
 
@@ -73,7 +76,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         _ = try await Task.detached { try current.auth.getOAuthSignInURL(provider: .google) }.value
         let verifier = try XCTUnwrap(UserDefaults.standard.data(forKey: verifierKey))
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         _ = try await Task.detached { try retired.auth.getOAuthSignInURL(provider: .google) }.value
         XCTAssertFalse(provider.acceptsAuthGeneration(retiredGeneration))
         XCTAssertEqual(UserDefaults.standard.data(forKey: verifierKey), verifier, "A retired SDK cannot replace the current verifier")
@@ -166,7 +169,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertNil(try fixture.storage.retrieve(key: fixture.storageKey))
 
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(try fixture.storage.retrieve(key: fixture.storageKey), "No session write may follow canonical cleanup in this generation")
         XCTAssertFalse(fixture.provider.acceptsAuthGeneration(snapshot.generation))
         XCTAssertNil(service.currentSession)
@@ -384,17 +387,11 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             XCTAssertNil(reopened.client.auth.currentSession, failure)
             XCTAssertFalse(reopened.acceptsAuthGeneration(reopened.authSnapshot.generation))
             let viewModel = SupabaseAuthViewModel(authService: service)
-            let restored = expectation(description: "The cold SDK publishes initial absence")
-            let observation = Task {
-                for await change in service.authStateChanges() {
-                    guard change.generation == service.authGeneration else { continue }
-                    if case .initialSession(nil) = change.event { restored.fulfill(); return }
-                }
-            }
+            let restored = expectation(description: "Cold absence resolves for presentation")
+            let observation = viewModel.$hasResolvedInitialSession.filter { $0 }.prefix(1).sink { _ in restored.fulfill() }
             defer { observation.cancel() }
             await fulfillment(of: [restored], timeout: 3)
-            XCTAssertTrue(viewModel.canSignIn)
-            XCTAssertNil(viewModel.localMutationOwnerUserID)
+            XCTAssertTrue(viewModel.requiresSignInForPresentation)
 
             storage.failDeletion(of: nil)
             let replacement = try await service.signInWithGoogle()
@@ -706,8 +703,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertEqual(failure.httpStatus, 401)
         await fulfillment(of: [requiresSignIn], timeout: 3)
         XCTAssertEqual(viewModel.state, .failed(.sessionMissing), "A real 401 requires authentication without manufacturing signedOut")
-        XCTAssertTrue(viewModel.canSignIn)
-        XCTAssertNil(viewModel.sessionInfo)
+        XCTAssertTrue(viewModel.requiresSignInForPresentation)
         XCTAssertFalse(viewModel.isSignedIn)
         XCTAssertNil(viewModel.localMutationOwnerUserID)
         XCTAssertFalse(service.acceptsAuthGeneration(generation))
@@ -757,8 +753,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             let observedFailure = await request.value
             XCTAssertEqual(observedFailure?.httpStatus, 401)
             await fulfillment(of: [lifecycleFailed], timeout: 3)
-            XCTAssertTrue(viewModel.canSignIn)
-            XCTAssertNil(viewModel.sessionInfo)
+            XCTAssertTrue(viewModel.requiresSignInForPresentation)
             XCTAssertNil(viewModel.localMutationOwnerUserID)
             XCTAssertFalse(service.acceptsAuthGeneration(generation))
             XCTAssertNil(try fixture.storage.retrieve(key: "supabase.session"), "Fallback must purge the legacy session")
@@ -939,6 +934,239 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertEqual(viewModel.localMutationOwnerUserID, fixture.newLogin.user.id)
     }
 
+    func testR23ExpiredSDKBootstrapHeldRefreshRetainsQualifiedLocalWriterBeforeCloudSessionIsReady() async throws {
+        let local = try await makeR23QualifiedAuthLocalFixture(expiredOriginal: true)
+        await fulfillment(of: [local.auth.transport.refreshStarted], timeout: 3)
+        defer { local.auth.transport.releaseRefresh() }
+        XCTAssertTrue(try XCTUnwrap(local.service.currentSession).isExpired)
+        XCTAssertFalse(local.viewModel.requiresSignInForPresentation)
+        XCTAssertTrue(local.viewModel.isRestoringSessionForPresentation || local.viewModel.isSessionTemporarilyUnavailableForPresentation)
+        XCTAssertFalse(local.viewModel.isSignedIn)
+        XCTAssertEqual(local.viewModel.localMutationOwnerUserID, local.auth.original.user.id)
+        XCTAssertTrue(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults))
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults) { context in
+            let barcode = local.barcode
+            let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == barcode })).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
+            product.productName = "Saved before held refresh completes"
+            try LocalPendingChangeAccumulator(context: context, ownerUserID: local.viewModel.localMutationOwnerUserID,
+                storeIdentity: try XCTUnwrap(local.controller.activeManifest?.storeIdentity))
+                .recordProductChange(product: product, operation: .update, origin: .manualCatalogSave,
+                    changedFields: ["productName"], baselineFingerprintHash: baseline)
+            try context.save()
+        }
+        let read = ModelContext(local.controller.modelContainer)
+        let barcode = local.barcode
+        let product = try XCTUnwrap(read.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == barcode })).first)
+        XCTAssertEqual(product.productName, "Saved before held refresh completes")
+        let pending = try XCTUnwrap(read.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(pending.intendedFingerprintHash, LocalPendingChangeLogicalKey.productFingerprintHash(product))
+        XCTAssertNil(pending.lastAttemptAt)
+        XCTAssertEqual(local.auth.transport.refreshRequestCount, 1)
+        XCTAssertTrue(local.auth.transport.logoutScopes.isEmpty)
+        XCTAssertFalse(local.viewModel.isSignedIn, "The guarded Save must finish while the SDK refresh response remains held")
+    }
+
+    func testR23TransientSDKSessionReadFailureKeepsQualifiedLocalReadEditSaveAndLogoutRevokesIt() async throws {
+        let local = try await makeR23QualifiedAuthLocalFixture()
+        let generation = local.service.authGeneration
+        let known = try XCTUnwrap(local.viewModel.sessionInfo)
+        let stored = try XCTUnwrap(local.auth.storage.retrieve(key: local.auth.storageKey))
+        XCTAssertTrue(local.viewModel.isSignedIn)
+        XCTAssertTrue(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults))
+        local.auth.storage.failRetrieval(key: local.auth.storageKey)
+        defer { local.auth.storage.failRetrieval(key: nil) }
+        XCTAssertNil(local.auth.provider.client.auth.currentSession,
+            "The actual SDK must reach its nil-session branch after the injected transient storage read error")
+        local.viewModel.refreshCurrentSessionSnapshot()
+        XCTAssertNil(local.viewModel.sessionInfo)
+        XCTAssertFalse(local.viewModel.isSignedIn, "A local identity must not manufacture cloud authentication")
+        XCTAssertFalse(local.viewModel.requiresSignInForPresentation,
+            "A transient same-generation SDK nil must not advertise Accedi")
+        XCTAssertTrue(local.viewModel.isSessionTemporarilyUnavailableForPresentation)
+        XCTAssertEqual(local.service.authGeneration, generation)
+        XCTAssertTrue(local.service.acceptsAuthGeneration(generation))
+        XCTAssertTrue(Task126OwnerStoreGate.hasCurrentLocalBodyProof(local.controller.modelContainer))
+        XCTAssertTrue(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults),
+            "A transient SDK read failure must retain only the already qualified local capability")
+        // This is the actual production writer gate, using the value exposed to
+        // Database/EditProductView. The caller never substitutes a known owner.
+        let savedID = try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults) { context in
+            let barcode = local.barcode
+            let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == barcode })).first)
+            XCTAssertEqual(product.productName, "Known qualified local product")
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
+            product.productName = "Saved while SDK session read is unavailable"
+            let saved = try XCTUnwrap(LocalPendingChangeAccumulator(context: context,
+                ownerUserID: local.viewModel.localMutationOwnerUserID,
+                storeIdentity: try XCTUnwrap(local.controller.activeManifest?.storeIdentity))
+                .recordProductChange(product: product, operation: .update, origin: .manualCatalogSave,
+                    changedFields: ["productName"], baselineFingerprintHash: baseline))
+            try context.save()
+            return saved.changeID
+        }
+        let read = ModelContext(local.controller.modelContainer)
+        let barcode = local.barcode
+        let savedProduct = try XCTUnwrap(read.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == barcode })).first)
+        XCTAssertEqual(savedProduct.productName, "Saved while SDK session read is unavailable")
+        let savedIntent = LocalPendingChangeCASToken(try XCTUnwrap(read.fetch(FetchDescriptor<LocalPendingChange>()).first {
+            $0.changeID == savedID
+        }))
+        XCTAssertEqual(savedIntent.intendedFingerprintHash, LocalPendingChangeLogicalKey.productFingerprintHash(savedProduct))
+        XCTAssertNil(savedIntent.lastAttemptAt)
+        XCTAssertEqual(local.auth.transport.requestCount, 0, "Read/edit/Save must finish without any auth HTTP")
+        local.auth.storage.failRetrieval(key: nil)
+        XCTAssertEqual(try local.auth.storage.retrieve(key: local.auth.storageKey), stored,
+            "The injected read fault never deleted or replaced the persisted SDK session")
+        try await local.service.signOut()
+        XCTAssertNil(local.viewModel.localMutationOwnerUserID,
+            "The auth generation fence must revoke cached identity immediately, before a delayed view-model event")
+        local.viewModel.refreshCurrentSessionSnapshot()
+        local.viewModel.apply(.init(generation: generation, event: .tokenRefreshed(known)))
+        XCTAssertNil(local.viewModel.localMutationOwnerUserID, "An earlier callback cannot restore the retired local identity")
+        XCTAssertFalse(local.viewModel.isSignedIn)
+        XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults) { _ in
+                XCTFail("The business writer must not run after logout")
+            })
+        let afterLogout = ModelContext(local.controller.modelContainer)
+        XCTAssertTrue(savedIntent.matches(try XCTUnwrap(afterLogout.fetch(FetchDescriptor<LocalPendingChange>()).first {
+            $0.changeID == savedID
+        })))
+        XCTAssertEqual(try afterLogout.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == barcode })).first?.productName,
+            "Saved while SDK session read is unavailable")
+    }
+
+    func testR23AuthoritativelyAbsentSDKSessionCannotReuseEarlierLocalIdentityInTheSameGeneration() async throws {
+        let local = try await makeR23QualifiedAuthLocalFixture()
+        let generation = local.service.authGeneration
+        XCTAssertNotNil(local.viewModel.localMutationOwnerUserID)
+        let before = ModelContext(local.controller.modelContainer)
+        let pending = LocalPendingChangeCASToken(try XCTUnwrap(before.fetch(FetchDescriptor<LocalPendingChange>()).first))
+        // First make the public snapshot nil through a genuine transient read
+        // failure. Definitive absence must still notify with those same values.
+        local.auth.storage.failRetrieval(key: local.auth.storageKey)
+        local.viewModel.refreshCurrentSessionSnapshot()
+        XCTAssertNil(local.viewModel.sessionInfo)
+        XCTAssertNotNil(local.viewModel.localMutationOwnerUserID)
+        local.auth.storage.failRetrieval(key: nil)
+        var publications = 0
+        let observation = local.viewModel.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        try local.auth.storage.remove(key: local.auth.storageKey)
+        XCTAssertNil(try local.auth.storage.retrieve(key: local.auth.storageKey),
+            "This is a completed absence read, not a transient storage error")
+        XCTAssertNil(local.auth.provider.client.auth.currentSession)
+        local.viewModel.refreshCurrentSessionSnapshot()
+        XCTAssertGreaterThan(publications, 0, "A confirmed absence cannot be suppressed because the UI was already nil")
+        XCTAssertEqual(local.service.authGeneration, generation)
+        XCTAssertNil(local.viewModel.localMutationOwnerUserID,
+            "A same-generation RAM value cannot override definitive disappearance of the current SDK session")
+        XCTAssertFalse(local.viewModel.isSignedIn)
+        XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults) { _ in
+                XCTFail("The business writer must not run after confirmed SDK session absence")
+            })
+        XCTAssertTrue(pending.matches(try XCTUnwrap(ModelContext(local.controller.modelContainer)
+            .fetch(FetchDescriptor<LocalPendingChange>()).first)))
+        XCTAssertEqual(local.auth.transport.requestCount, 0)
+    }
+
+    func testR23CachedLocalIdentityCannotBypassConfirmedRevocationOrAppearWithoutAcceptedSDKIdentity() async throws {
+        let local = try await makeR23QualifiedAuthLocalFixture()
+        local.auth.storage.failRetrieval(key: local.auth.storageKey)
+        defer { local.auth.storage.failRetrieval(key: nil) }
+        XCTAssertNil(local.auth.provider.client.auth.currentSession)
+        local.viewModel.refreshCurrentSessionSnapshot()
+        let localOwner = try XCTUnwrap(local.viewModel.localMutationOwnerUserID,
+            "This negative must begin from the positively admitted same-generation local identity")
+        XCTAssertTrue(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: localOwner, defaults: local.defaults))
+        let manifest = try XCTUnwrap(local.controller.activeManifest)
+        let before = ModelContext(local.controller.modelContainer)
+        let token = LocalPendingChangeCASToken(try XCTUnwrap(before.fetch(FetchDescriptor<LocalPendingChange>()).first))
+        // Traverse the real AppStorage leaf used by App/ContentView, not a mock
+        // authority publisher. Unrelated defaults must not publish the same UI value.
+        let revisionState = LocalAuthorizationRevisionState(defaults: local.defaults)
+        let initialRevision = revisionState.revision
+        let mounted = expectation(description: "Revision observation mounted")
+        let changed = expectation(description: "Actual device denial reaches root UI revision")
+        var publications: [Int] = []
+        let observation = revisionState.$revision.dropFirst().sink { value in
+            publications.append(value)
+            if value == initialRevision + 1 { changed.fulfill() }
+        }
+        defer { observation.cancel() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let host = UIHostingController(rootView: LocalAuthorizationRevisionObservation(state: revisionState)
+            .defaultAppStorage(local.defaults).onAppear { mounted.fulfill() })
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        await fulfillment(of: [mounted], timeout: 5)
+        local.defaults.set("unrelated", forKey: "task146.revision-observer.unrelated")
+        XCTAssertEqual(revisionState.revision, initialRevision)
+        XCTAssertTrue(publications.isEmpty)
+        let denial = ShopDeviceAuthorizationSnapshot(status: "revoked", code: "R23_CONFIRMED_DENIAL", canWrite: false,
+            serverTime: nil, lastSeenAt: nil, reasonCode: "revoked", recommendedAction: "contact_admin", checkedAt: Date())
+        XCTAssertTrue(SelectedShopStore(defaults: local.defaults).recordDeviceAuthorization(denial,
+            ownerUserID: localOwner, shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash))
+        XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: local.viewModel.localMutationOwnerUserID, defaults: local.defaults) { _ in
+                XCTFail("A value-only cached owner must never bypass the current device denial")
+            })
+        await fulfillment(of: [changed], timeout: 5)
+        XCTAssertEqual(revisionState.revision, initialRevision + 1)
+        XCTAssertEqual(publications, [initialRevision + 1],
+                       "Initial or unrelated defaults notifications must not republish the same revision")
+        let read = ModelContext(local.controller.modelContainer)
+        XCTAssertTrue(token.matches(try XCTUnwrap(read.fetch(FetchDescriptor<LocalPendingChange>()).first)))
+        let cold = SupabaseAuthViewModel(authService: SupabaseAuthService(provider: local.auth.provider))
+        XCTAssertNil(cold.sessionInfo)
+        XCTAssertNil(cold.localMutationOwnerUserID,
+            "A new view model with no accepted SDK identity cannot reconstruct an owner from a binding hash")
+        XCTAssertFalse(cold.isSignedIn)
+        XCTAssertEqual(local.auth.transport.requestCount, 0)
+    }
+
+    private func makeR23QualifiedAuthLocalFixture(expiredOriginal: Bool = false) async throws -> (
+        defaults: UserDefaults, controller: SyncStoreGenerationController, auth: AuthLifecycleFixture,
+        service: SupabaseAuthService, viewModel: SupabaseAuthViewModel, barcode: String
+    ) {
+        let local = try await makeQualifiedSyncStateFixture(includesAuth: true)
+        let owner = try XCTUnwrap(local.authViewModel?.localMutationOwnerUserID)
+        let auth = try AuthLifecycleFixture(expiredOriginal: expiredOriginal, originalUserID: owner)
+        let service = SupabaseAuthService(provider: auth.provider)
+        let viewModel = SupabaseAuthViewModel(authService: service)
+        XCTAssertEqual(viewModel.localMutationOwnerUserID, owner)
+        let barcode = "R23_AUTH_LOCAL_\(UUID().uuidString.lowercased())"
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: local.controller.modelContainer,
+            ownerUserID: viewModel.localMutationOwnerUserID, defaults: local.defaults) { context in
+            let product = Product(barcode: barcode, productName: "Known qualified local product")
+            context.insert(product)
+            try LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+                storeIdentity: try XCTUnwrap(local.controller.activeManifest?.storeIdentity))
+                .recordProductChange(product: product, operation: .create, origin: .manualCatalogSave,
+                    changedFields: ["barcode", "productName"])
+            try context.save()
+        }
+        XCTAssertNotNil(local.controller.activeManifest)
+        XCTAssertTrue(Task126OwnerStoreGate.hasCurrentLocalBodyProof(local.controller.modelContainer))
+        return (local.defaults, local.controller, auth, service, viewModel, barcode)
+    }
+
     func testExpiredKnownSessionKeepsLocalMutationIdentityWhileRefreshIsHeldAndLogoutClearsIt() async throws {
         let fixture = try AuthLifecycleFixture(expiredOriginal: true)
         await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
@@ -947,6 +1175,8 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let viewModel = SupabaseAuthViewModel(authService: service)
         XCTAssertEqual(viewModel.sessionInfo?.userID, fixture.original.user.id)
         XCTAssertFalse(viewModel.isSignedIn, "Cloud calls still require the existing valid session gate")
+        XCTAssertFalse(viewModel.requiresSignInForPresentation)
+        XCTAssertTrue(viewModel.isRestoringSessionForPresentation || viewModel.isSessionTemporarilyUnavailableForPresentation)
         XCTAssertEqual(viewModel.localMutationOwnerUserID, fixture.original.user.id,
             "Known SDK identity must reach the exact local store fence before refresh completes")
         fixture.transport.releaseRefresh()
@@ -954,15 +1184,16 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         try await service.signOut()
         viewModel.refreshCurrentSessionSnapshot()
         XCTAssertNil(viewModel.localMutationOwnerUserID, "Explicit logout must remove local identity")
+        viewModel.apply(.init(generation: service.authGeneration, event: .signedOut))
+        XCTAssertTrue(viewModel.requiresSignInForPresentation)
     }
 
     func testEarlierRefreshCannotRestoreCompletedLogoutOrRestart() async throws {
         let fixture = try AuthLifecycleFixture()
         let service = SupabaseAuthService(provider: fixture.provider)
         let oldClient = fixture.provider.client
-        let refreshed = expectation(description: "Real SDK late refresh completed")
         let registration = await oldClient.auth.onAuthStateChange { event, _ in
-            if event == .tokenRefreshed { refreshed.fulfill() }
+            if event == .tokenRefreshed { XCTFail("The retired SDK published a token refresh") }
         }
         defer { registration.remove() }
         let refresh = Task { try await oldClient.auth.refreshSession() }
@@ -970,11 +1201,21 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         try await service.signOut()
         XCTAssertNil(service.currentSession)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
-        await fulfillment(of: [refreshed], timeout: 3)
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession, "Late refresh must not restore the completed logout")
         let restarted = fixture.makeIndependentSDKClient()
         XCTAssertNil(restarted.auth.currentSession, "Restart on the same persisted storage must remain signed out")
+    }
+
+    private func assertRetiredRefreshDiscarded(
+        _ refresh: Task<Session, any Error>,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        do {
+            _ = try await refresh.value
+            XCTFail("The SDK accepted a refresh after its session was retired", file: file, line: line)
+        } catch AuthError.refreshDiscarded {}
     }
 
     func testBackgroundProviderRefreshCannotRestoreForegroundLogout() async throws {
@@ -985,7 +1226,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
         try await SupabaseAuthService(provider: fixture.provider).signOut()
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(fixture.provider.client.auth.currentSession)
         XCTAssertNil(backgroundProvider.client.auth.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
@@ -1008,7 +1249,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let newSession = try await fixture.provider.client.auth.signInWithIdToken(credentials: .init(provider: .google, idToken: "synthetic-new-login"))
         XCTAssertEqual(newSession.user.id, fixture.newLogin.user.id)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
     }
@@ -1060,12 +1301,16 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
     func testInteractiveGenerationDoesNotBootstrapRetiredExpiredSession() async throws {
         let fixture = try AuthLifecycleFixture(expiredOriginal: true)
         let oldClient = fixture.provider.client
-        let oldRefreshed = expectation(description: "Retired bootstrap refresh completes")
-        let oldRegistration = await oldClient.auth.onAuthStateChange { event, _ in
-            if event == .tokenRefreshed { oldRefreshed.fulfill() }
-        }
-        defer { oldRegistration.remove() }
+        let oldBootstrap = Task { try await oldClient.auth.session }
         await fulfillment(of: [fixture.transport.refreshStarted], timeout: 3)
+        let oldRegistration = await oldClient.auth.onAuthStateChange { event, _ in
+            if event == .tokenRefreshed { XCTFail("The retired bootstrap published a token refresh") }
+        }
+        defer {
+            oldRegistration.remove()
+            fixture.transport.releaseRefresh()
+            oldBootstrap.cancel()
+        }
         let replacement = try await fixture.provider.prepareInteractiveSignIn()
         let retainedExpiredSession = replacement.client.auth.currentSession
         XCTAssertNil(retainedExpiredSession, "Explicit login must start from verified empty session storage")
@@ -1080,7 +1325,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         fixture.transport.releaseRefresh(index: 1)
         _ = await bootstrap?.value
         fixture.transport.releaseRefresh(index: 0)
-        await fulfillment(of: [oldRefreshed], timeout: 3)
+        try await assertRetiredRefreshDiscarded(oldBootstrap)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.transport.refreshRequestCount, 1, "Only the retired ordinary bootstrap was allowed to start")
@@ -1119,7 +1364,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         let login = try await service.signInWithGoogle()
         XCTAssertEqual(login.info.userID, fixture.newLogin.user.id)
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertEqual(fixture.provider.client.auth.currentSession?.accessToken, fixture.newLogin.accessToken)
         XCTAssertEqual(fixture.makeIndependentSDKClient().auth.currentSession?.accessToken, fixture.newLogin.accessToken)
     }
@@ -1195,7 +1440,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
             XCTAssertNotEqual(failure.error, .oauthCancelled)
         }
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
         XCTAssertFalse(fixture.transport.logoutScopes.isEmpty)
@@ -1298,7 +1543,7 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         do { _ = try await logout.value; XCTFail("Cancelled logout reports its cancellation") }
         catch is SupabaseAuthOperationFailure { }
         fixture.transport.releaseRefresh()
-        _ = try await refresh.value
+        try await assertRetiredRefreshDiscarded(refresh)
         XCTAssertNil(service.currentSession)
         XCTAssertNil(fixture.makeIndependentSDKClient().auth.currentSession)
     }
@@ -1346,8 +1591,12 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         _ = try fixture.provider.client.auth.getOAuthSignInURL(provider: .google)
         let currentVerifier = try XCTUnwrap(fixture.storage.retrieve(key: "\(fixture.storageKey)-code-verifier"))
         _ = try oldClient.auth.getOAuthSignInURL(provider: .google)
-        do { _ = try await oldClient.auth.exchangeCodeForSession(authCode: "synthetic-retired-code"); XCTFail("Retired verifier is inaccessible") }
-        catch { }
+        let requestsBeforeExchange = fixture.transport.requestCount
+        do {
+            _ = try await oldClient.auth.exchangeCodeForSession(authCode: "synthetic-retired-code")
+            XCTFail("The retired SDK exchanged a code without its verifier")
+        } catch AuthError.pkceGrantCodeExchange {}
+        XCTAssertEqual(fixture.transport.requestCount, requestsBeforeExchange)
         XCTAssertEqual(try fixture.storage.retrieve(key: "\(fixture.storageKey)-code-verifier"), currentVerifier)
     }
 

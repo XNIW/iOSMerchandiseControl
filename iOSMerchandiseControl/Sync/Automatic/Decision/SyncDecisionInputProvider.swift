@@ -13,6 +13,7 @@ nonisolated struct SyncDecisionInputSnapshot: Equatable, Sendable {
     var requiresBootstrap: Bool
     var requiresFullRecovery: Bool
     var preservesPendingBeforeRecovery: Bool = false
+    var pendingRecoveryJournal: AccountRecoveryJournalSnapshot? = nil
     var hasRecoveryDrift: Bool
     var hasRealtimeEvent: Bool
     var isSyncBusy: Bool
@@ -131,11 +132,12 @@ actor SyncDecisionInputProvider: SyncDecisionInputProviding {
            !bindingStore.hasPendingReplacementJournal {
             bindingResolution = .reviewRequired(.accountMismatch)
         }
-        let pendingRecoveryMode = exactPendingRecoveryMode(
+        let pendingRecoveryJournal = exactPendingRecoveryJournal(
             ownerUserID: ownerUserID,
             bindingResolution: bindingResolution
         )
-        let requiresReplacementRecovery = pendingRecoveryMode != nil
+        let pendingRecoveryMode = pendingRecoveryJournal?.mode
+        let requiresReplacementRecovery = pendingRecoveryJournal != nil
         let realtimeEvent = pendingRealtimeEvent || triggerSource == .remoteSyncEvent
         if realtimeEvent {
             pendingRealtimeEvent = false
@@ -160,6 +162,7 @@ actor SyncDecisionInputProvider: SyncDecisionInputProviding {
                 && bindingResolution.allowsAutomaticSync
                 && requiresFullRecovery(baselineSummary: baselineSummary.value),
             preservesPendingBeforeRecovery: pendingRecoveryMode == .sameScopeRecovery,
+            pendingRecoveryJournal: pendingRecoveryJournal,
             hasRecoveryDrift: !requiresReplacementRecovery
                 && bindingResolution.allowsAutomaticSync
                 && hasRecoveryDrift(baselineSummary: baselineSummary.value),
@@ -291,10 +294,10 @@ actor SyncDecisionInputProvider: SyncDecisionInputProviding {
             && bindingResolution.allowsAutomaticSync
     }
 
-    private func exactPendingRecoveryMode(
+    private func exactPendingRecoveryJournal(
         ownerUserID: UUID,
         bindingResolution: OwnerStoreBindingResolution
-    ) -> AccountRecoveryJournalMode? {
+    ) -> AccountRecoveryJournalSnapshot? {
         guard bindingResolution.allowsAutomaticSync else { return nil }
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
         guard let pending = bindingStore.pendingReplacement,
@@ -313,7 +316,7 @@ actor SyncDecisionInputProvider: SyncDecisionInputProviding {
                 return nil
             }
         }
-        return recovery.mode
+        return recovery
     }
 
     private func requiresFullRecovery(

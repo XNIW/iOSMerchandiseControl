@@ -4,6 +4,55 @@ nonisolated enum AutomaticSyncAttemptContext {
     /// The existing engine invokes this only after facade/admission gates and
     /// acquiring single-flight, before entering its remote action plan.
     @TaskLocal static var begin: (@Sendable () async -> Bool)?
+    /// A single bootstrap selected for an existing same-scope journal must
+    /// retain that origin across runtime/facade and engine admission awaits.
+    @TaskLocal static var bootstrapJournal: AccountRecoveryJournalSnapshot?
+    @TaskLocal static var legacyContinuation: SyncLegacyRecoveryContinuation?
+    @TaskLocal static var reconciliation: SyncRecoveryReconciliation?
+    @TaskLocal static var publishedFinalization: SyncPublishedRecoveryFinalization?
+    @TaskLocal static var beginPublishedFinalization: (@Sendable () async -> SyncPublishedRecoveryAdmission)?
+}
+
+/// Admission for the exact persisted journal phase. The service validates its
+/// local store/prefix before consuming the attempt; it cannot replay a push.
+nonisolated struct SyncRecoveryReconciliation: Equatable, Sendable {
+    let identity: String
+    let sourceDigest: String
+    let journal: AccountRecoveryJournalSnapshot
+    let isLegacyOrigin: Bool
+}
+
+/// Authority for terminal verification only; it cannot authorize a new stage.
+nonisolated struct SyncPublishedRecoveryFinalization: Equatable, Sendable {
+    let identity: String
+    let generationID: UUID
+    let checkpointDigest: String
+    let baselineRunID: UUID
+
+    func matches(manifest: SyncStoreGenerationManifest, journal: AccountRecoveryJournalSnapshot) -> Bool {
+        manifest.recoveryMode == .sameScopeRecovery && journal.mode == .sameScopeRecovery
+            && (journal.phase == .verified || journal.phase == .activated)
+            && manifest.generationID == generationID && journal.generationID == generationID
+            && manifest.checkpoint.checkpointDigest == checkpointDigest && journal.checkpointDigest == checkpointDigest
+            && manifest.baselineRunID == baselineRunID && journal.baselineRunID == baselineRunID
+            && journal.watermark == manifest.checkpoint.maxEventID
+            && journal.replacement.accountHash == manifest.accountHash
+            && journal.replacement.storeIdentity.hasSameProvenance(as: manifest.storeIdentity)
+            && journal.deviceIdentityHash == manifest.deviceIdentityHash
+    }
+}
+
+nonisolated enum SyncPublishedRecoveryAdmission: Sendable {
+    case ready
+    case cooldown(TimeInterval)
+    case rejected
+}
+
+/// A fresh continuation of the exact old stage, never a historical failure classification.
+nonisolated struct SyncLegacyRecoveryContinuation: Codable, Equatable, Sendable {
+    let identity: String
+    let legacySHA256: String
+    let generationID: UUID
 }
 
 nonisolated enum SyncAutomaticRunStatus: String, Codable, CaseIterable, Equatable, Sendable, Hashable {
@@ -216,6 +265,11 @@ nonisolated struct SyncAutomaticRunResult: Equatable, Sendable {
     var scheduledRetryAfter: TimeInterval?
     var verifiedConvergence: Bool
     var continuationReceipt: SyncIncrementalContinuationReceipt?
+    // Transient authority to replan local work, never a durable readiness proof.
+    var localWorkReplan: SyncIncrementalLocalWorkDeferral?
+    // Transient intent only. The orchestrator must requalify the current scope
+    // before making a fresh ordinary decision for a retired bootstrap journal.
+    var retiredBootstrapJournal: AccountRecoveryJournalSnapshot?
     var verifiedFinalization: SyncStoreRecoveryFinalization?
     var failure: AutomaticSyncFailure?
     var observation: SyncAutomaticRunObservation?
@@ -239,6 +293,8 @@ nonisolated struct SyncAutomaticRunResult: Equatable, Sendable {
             ? AutomaticSyncFailure(disposition: .transient, category: .network) : nil)
         // Generic results never manufacture ordinary continuation authority.
         self.continuationReceipt = nil
+        self.localWorkReplan = nil
+        self.retiredBootstrapJournal = nil
         self.verifiedFinalization = nil
         self.observation = nil
     }

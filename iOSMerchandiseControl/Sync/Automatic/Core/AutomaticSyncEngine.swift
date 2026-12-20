@@ -61,6 +61,7 @@ actor AutomaticSyncEngine {
         source: SyncAutomaticTriggerSource,
         ownerUserID: UUID
     ) async -> SyncAutomaticRunResult {
+        let bootstrapJournal = AutomaticSyncAttemptContext.bootstrapJournal
         let inheritedScope = Task126OwnerStoreGate.currentAutomaticScope
         let inheritedObservationSource = inheritedScope.flatMap {
             SyncAutomaticRunObservationSource.capture(scope: $0, defaults: defaults)
@@ -76,7 +77,8 @@ actor AutomaticSyncEngine {
         let cancellationToken = await cancellationPolicy.makeToken()
         recordAttempt(source: source)
         var didRun = false
-        let isAutomaticRecoveryResumePlan = (source == .rootForeground || source == .networkReconnect)
+        var hasRejectedCatalogChanges = false
+        let isAutomaticRecoveryResumePlan = (source == .rootForeground || source == .networkReconnect || source == .releaseCard)
             && action == .sequence([.pushPending, .bootstrap])
         var verifiedConvergence = false
         var verifiedFinalization: SyncStoreRecoveryFinalization?
@@ -97,6 +99,7 @@ actor AutomaticSyncEngine {
             if let observationSource, !observationSource.origin.isCurrent(defaults: defaults, ownerUserID: ownerUserID) {
                 throw Task126OwnerStoreGateError.scopeChanged
             }
+            try validateBootstrapJournal(bootstrapJournal)
             try await runAdmissionValidator?()
             if let admissionScope {
                 try Task126OwnerStoreGate.revalidateAutomaticScope(admissionScope, defaults: defaults)
@@ -104,6 +107,7 @@ actor AutomaticSyncEngine {
             if let observationSource, !observationSource.origin.isCurrent(defaults: defaults, ownerUserID: ownerUserID) {
                 throw Task126OwnerStoreGateError.scopeChanged
             }
+            try validateBootstrapJournal(bootstrapJournal)
             let replacementTarget = try replacementRecoveryTarget(ownerUserID: ownerUserID)
             let shouldRecoverReplacement = replacementTarget?.mode == .accountOrShopReplacement
                 && action.allowsReplacementRecoveryOverride
@@ -116,22 +120,51 @@ actor AutomaticSyncEngine {
             } else {
                 steps = shouldRecoverReplacement ? [.bootstrap] : action.flattenedAutomaticSteps
             }
+            if AutomaticSyncAttemptContext.legacyContinuation != nil {
+                guard action == .fullRecovery, steps == [.fullRecovery],
+                      bindingStore.pendingRecoveryJournal?.mode == .sameScopeRecovery else {
+                    throw Task126OwnerStoreGateError.scopeChanged
+                }
+            }
             let hasRemotePlan = steps.contains { step in
                 switch step {
                 case .pushPending, .drainEvents, .lightReconcile, .bootstrap, .fullRecovery, .requestRecovery: true
                 default: false
                 }
             }
-            if hasRemotePlan,
+            if hasRemotePlan, AutomaticSyncAttemptContext.publishedFinalization != nil {
+                // Published recovery can only finish the exact existing
+                // generation. Reserve its durable floor/claim after admission
+                // and single-flight, before any provider or marker is entered.
+                guard action == .fullRecovery, steps == [.fullRecovery],
+                      AutomaticSyncAttemptContext.legacyContinuation == nil,
+                      AutomaticSyncAttemptContext.reconciliation == nil,
+                      let beginPublished = AutomaticSyncAttemptContext.beginPublishedFinalization else {
+                    throw Task126OwnerStoreGateError.scopeChanged
+                }
+                switch await beginPublished() {
+                case .ready:
+                    break
+                case .cooldown(let delay):
+                    recordDiagnostic("lastOutcome", "scheduled_retry")
+                    return await complete(.scheduledRetry(after: delay), observationSource: observationSource)
+                case .rejected:
+                    return await complete(.failed(errorCode: "automatic_recovery_attempt_budget_unavailable"),
+                        observationSource: observationSource)
+                }
+            } else if hasRemotePlan, AutomaticSyncAttemptContext.legacyContinuation == nil,
+               AutomaticSyncAttemptContext.reconciliation == nil,
                let begin = AutomaticSyncAttemptContext.begin, !((await begin())) {
                 return await complete(.failed(errorCode: "automatic_recovery_attempt_budget_unavailable"),
                     observationSource: observationSource)
             }
+            try validateBootstrapJournal(bootstrapJournal)
             syncPlan: for (stepIndex, step) in steps.enumerated() {
                 try await cancellationPolicy.checkCancellation(token: cancellationToken)
                 let remaining = Array(steps.dropFirst(stepIndex + 1))
                 let mayDeferUntilPushAndFreshDrain = compatibleDrains
                     && (remaining == [.pushPending, .drainEvents] || remaining == [.pushPending, .lightReconcile])
+                let followsCompletedPush = stepIndex > 0 && steps[stepIndex - 1] == .pushPending
                 switch step {
                 case .blocked(let reason):
                     recordDiagnostic("lastOutcome", "blocked_\(reason)")
@@ -143,7 +176,9 @@ actor AutomaticSyncEngine {
                         try await cancellationPolicy.checkCancellation(token: cancellationToken)
                         try await runAdmissionValidator?()
                     }
-                    didRun = try await pushPending(ownerUserID: ownerUserID, cancellationToken: cancellationToken) || didRun
+                    let push = try await pushPending(ownerUserID: ownerUserID, cancellationToken: cancellationToken)
+                    didRun = push.didWork || didRun
+                    hasRejectedCatalogChanges = push.hasRejectedCatalogChanges || hasRejectedCatalogChanges
                     // Discard all pre-push authority. Only a later fresh full
                     // domain pipeline can close the specifically deferred plan.
                     continuationReceipt = nil
@@ -156,7 +191,9 @@ actor AutomaticSyncEngine {
                         cancellationToken: cancellationToken,
                         forceLightReconcile: false,
                         allowsExplicitRecovery: false,
-                        allowsLocalWorkDeferral: mayDeferUntilPushAndFreshDrain
+                        allowsLocalWorkDeferral: mayDeferUntilPushAndFreshDrain,
+                        allowsPostPushLocalWorkDeferral: followsCompletedPush,
+                        hasRejectedCatalogChanges: hasRejectedCatalogChanges
                     )
                     didRun = drain.didWork || didRun
                     pendingWorkDeferral = drain.localWorkDeferral
@@ -170,6 +207,7 @@ actor AutomaticSyncEngine {
                     if drain.didRecoverSnapshot {
                         verifiedConvergence = drain.verifiedRecoveryConvergence
                         verifiedFinalization = drain.verifiedFinalization
+                        hasRejectedCatalogChanges = false // Published runtime must recompute its own local diagnosis.
                         break syncPlan
                     }
                 case .lightReconcile:
@@ -179,7 +217,9 @@ actor AutomaticSyncEngine {
                         cancellationToken: cancellationToken,
                         forceLightReconcile: true,
                         allowsExplicitRecovery: false,
-                        allowsLocalWorkDeferral: mayDeferUntilPushAndFreshDrain
+                        allowsLocalWorkDeferral: mayDeferUntilPushAndFreshDrain,
+                        allowsPostPushLocalWorkDeferral: followsCompletedPush,
+                        hasRejectedCatalogChanges: hasRejectedCatalogChanges
                     )
                     didRun = drain.didWork || didRun
                     pendingWorkDeferral = drain.localWorkDeferral
@@ -193,6 +233,7 @@ actor AutomaticSyncEngine {
                     if drain.didRecoverSnapshot {
                         verifiedConvergence = drain.verifiedRecoveryConvergence
                         verifiedFinalization = drain.verifiedFinalization
+                        hasRejectedCatalogChanges = false
                         break syncPlan
                     }
                 case .requestRecovery:
@@ -218,6 +259,7 @@ actor AutomaticSyncEngine {
                     if drain.didRecoverSnapshot {
                         verifiedConvergence = drain.verifiedRecoveryConvergence
                         verifiedFinalization = drain.verifiedFinalization
+                        hasRejectedCatalogChanges = false
                         break syncPlan
                     }
                 case .bootstrap, .fullRecovery:
@@ -226,11 +268,12 @@ actor AutomaticSyncEngine {
                         source: source,
                         cancellationToken: cancellationToken,
                         replacementTarget: replacementTarget,
-                        requiresPendingSameScopeRecovery: isAutomaticRecoveryResumePlan && step == .bootstrap
+                        requiresPendingSameScopeRecovery: (isAutomaticRecoveryResumePlan || bootstrapJournal != nil) && step == .bootstrap
                     )
                     didRun = recovery.didWork || didRun
                     verifiedConvergence = recovery.verifiedConvergence
                     verifiedFinalization = recovery.verifiedFinalization
+                    hasRejectedCatalogChanges = false
                     // Atomic recovery may have replaced the active container.
                     // Providers owned by this engine were built for the prior
                     // generation and must never execute after publication.
@@ -249,6 +292,17 @@ actor AutomaticSyncEngine {
                     break
                 }
             }
+            if hasRejectedCatalogChanges {
+                // Independent push/notification/drain steps have already run.
+                // Partial catalog progress is not an all-clear or a new proof.
+                let code = "catalog_local_changes_blocked"
+                recordDiagnostic("lastOutcome", "failed")
+                recordDiagnostic("lastError", code)
+                var result = SyncAutomaticRunResult.failed(errorCode: code,
+                    failure: AutomaticSyncFailure(disposition: .stable, category: .payload))
+                result.didWork = didRun
+                return await complete(result, observationSource: observationSource)
+            }
             recordDiagnostic(
                 "lastOutcome",
                 verifiedConvergence ? "verified" : (didRun ? "completed_unverified" : "no_work")
@@ -264,13 +318,33 @@ actor AutomaticSyncEngine {
             // new canonical date (which still requires verifiedConvergence).
             result.verifiedFinalization = verifiedFinalization
             return await complete(result, observationSource: observationSource, cancellationToken: cancellationToken)
+        } catch AutomaticIncrementalRecoveryError.checkpointPublicationPending(let committedWork) {
+            recordDiagnostic("lastOutcome", "checkpoint_publication_pending")
+            return await complete(SyncAutomaticRunResult(status: .scheduledRetry,
+                didWork: didRun || committedWork), observationSource: observationSource)
+        } catch AutomaticIncrementalRecoveryError.localWorkPending(let deferral) {
+            recordDiagnostic("lastOutcome", "local_work_replan")
+            var result = SyncAutomaticRunResult.scheduledRetry()
+            result.didWork = didRun
+            result.localWorkReplan = deferral
+            return await complete(result, observationSource: observationSource, cancellationToken: cancellationToken)
         } catch AutomaticIncrementalRecoveryError.recoveryRequired(let recoveryDidWork) {
             recordDiagnostic("lastOutcome", "recovery_required")
             return await complete(.recoveryRequired(didWork: didRun || recoveryDidWork), observationSource: observationSource)
         } catch is CancellationError {
             recordDiagnostic("lastOutcome", "cancelled")
             return await complete(.cancelled(), observationSource: observationSource)
+        } catch Task126OwnerStoreGateError.cancelled {
+            recordDiagnostic("lastOutcome", "cancelled")
+            return await complete(.cancelled(), observationSource: observationSource)
         } catch {
+            if let bootstrapJournal, error as? Task126OwnerStoreGateError == .scopeChanged,
+               canReplanRetiredBootstrap(bootstrapJournal, ownerUserID: ownerUserID) {
+                recordDiagnostic("lastOutcome", "retired_bootstrap_replan")
+                var result = SyncAutomaticRunResult.scheduledRetry(after: 0)
+                result.retiredBootstrapJournal = bootstrapJournal
+                return await complete(result, observationSource: observationSource, cancellationToken: cancellationToken)
+            }
             // A completed journal retires this resume plan. Re-enter the
             // existing bounded scheduler so the next decision uses current
             // pending work and continuation proof; never start a fresh full.
@@ -312,6 +386,15 @@ actor AutomaticSyncEngine {
         let completedAt = now()
         await singleFlight.finish()
         var finalResult = result
+        if result.localWorkReplan != nil || result.retiredBootstrapJournal != nil {
+            if let cancellationToken {
+                do { try await cancellationPolicy.checkCancellation(token: cancellationToken) }
+                catch { finalResult = .cancelled() }
+            } else {
+                finalResult.localWorkReplan = nil
+                finalResult.retiredBootstrapJournal = nil
+            }
+        }
         if let receipt = result.continuationReceipt {
             if let cancellationToken {
                 do {
@@ -328,17 +411,25 @@ actor AutomaticSyncEngine {
         if finalResult.observation == nil, let observationSource {
             finalResult = observationSource.completed(finalResult, now: completedAt)
         }
+        #if DEBUG
+        NSLog("%@", "ordinary-automatic-cycle-terminal status.\(finalResult.status.rawValue)")
+        #endif
         return finalResult
     }
 
-    private func pushPending(ownerUserID: UUID, cancellationToken: Int) async throws -> Bool {
+    private func pushPending(ownerUserID: UUID, cancellationToken: Int) async throws -> (didWork: Bool, hasRejectedCatalogChanges: Bool) {
         var didWork = false
+        var hasRejectedCatalogChanges = false
 
         if let catalogPushProvider {
             let result = try await catalogPushProvider.pushPendingCatalog(ownerUserID: ownerUserID)
             try await cancellationPolicy.checkCancellation(token: cancellationToken)
             didWork = didWork || result.totalChanged > 0
             recordDiagnostic("catalogPush.lastChanged", result.totalChanged)
+            hasRejectedCatalogChanges = result.plan?.blockers.contains {
+                $0.hasPrefix("invalidCatalogText:") || $0.hasPrefix("unresolvedCatalogReference:")
+                    || $0.hasPrefix("catalogConflictRequiresReview:")
+            } == true
         }
 
         if let productPriceProvider {
@@ -369,7 +460,7 @@ actor AutomaticSyncEngine {
             recordDiagnostic("outbox.lastNotRegisterable", registration.summary.notRegisterable)
         }
 
-        return didWork
+        return (didWork, hasRejectedCatalogChanges)
     }
 
     private func drainRemoteEvents(
@@ -378,7 +469,9 @@ actor AutomaticSyncEngine {
         cancellationToken: Int,
         forceLightReconcile: Bool,
         allowsExplicitRecovery: Bool,
-        allowsLocalWorkDeferral: Bool = false
+        allowsLocalWorkDeferral: Bool = false,
+        allowsPostPushLocalWorkDeferral: Bool = false,
+        hasRejectedCatalogChanges: Bool = false
     ) async throws -> (didWork: Bool, didRecoverSnapshot: Bool, continuationReceipt: SyncIncrementalContinuationReceipt?, verifiedRecoveryConvergence: Bool, localWorkDeferral: SyncIncrementalLocalWorkDeferral?, verifiedFinalization: SyncStoreRecoveryFinalization?) {
         guard let incrementalPullProvider else {
             recordDiagnostic("incremental.lastOutcome", "blocked_missing_provider")
@@ -391,18 +484,40 @@ actor AutomaticSyncEngine {
                 forceLightReconcile: true
             )
         } else {
+            #if DEBUG
+            let b6Cycle = PilotCommitTrace.b6ReceiverAdmission(
+                scope: Task126OwnerStoreGate.currentAutomaticScope, source: source.rawValue)
+            summary = try await PilotCommitTrace.B6Context.$cycle.withValue(b6Cycle) {
+                try await incrementalPullProvider.applyIncrementalRemoteChanges(ownerUserID: ownerUserID)
+            }
+            #else
             summary = try await incrementalPullProvider.applyIncrementalRemoteChanges(
                 ownerUserID: ownerUserID
             )
+            #endif
         }
         try await cancellationPolicy.checkCancellation(token: cancellationToken)
         recordIncrementalSummary(summary, source: source)
+        if summary.checkpointPublicationPending {
+            throw AutomaticIncrementalRecoveryError.checkpointPublicationPending(didWork: summary.totalApplied > 0)
+        }
         if summary.requiresFullRecovery {
-            if allowsLocalWorkDeferral, let deferral = summary.localWorkDeferral,
+            if let deferral = summary.localWorkDeferral, deferral.isBound(to: defaults),
+               (allowsLocalWorkDeferral && deferral.matches(summary)
+                || (allowsPostPushLocalWorkDeferral || hasRejectedCatalogChanges)
+                    && deferral.matchesRejectedCatalogWork(summary)) {
+                try await MainActor.run { try deferral.validateForPush() }
+                // A newer local Save can await its successor push after this
+                // completed drain. Rejected work retains the caller's failure;
+                // neither path grants continuation, convergence or readiness.
+                return (false, false, nil, false, allowsLocalWorkDeferral ? deferral : nil, nil)
+            }
+            if !allowsExplicitRecovery, let deferral = summary.localWorkDeferral,
                deferral.isBound(to: defaults), deferral.matches(summary) {
                 try await MainActor.run { try deferral.validateForPush() }
-                // No receipt, watermark change, recovery or readiness grant.
-                return (false, false, nil, false, deferral, nil)
+                // The decision predates this Save. Replan with current pending
+                // work; an empty bounded drain is not a remote integrity gap.
+                throw AutomaticIncrementalRecoveryError.localWorkPending(deferral)
             }
             let reason = summary.requiresFullRecoveryReason
             recordRecoveryRequest(reason: reason)
@@ -460,6 +575,26 @@ actor AutomaticSyncEngine {
         return (summary.eventsFetched > 0 || summary.totalApplied > 0, false, receipt, false, nil, nil)
     }
 
+    private func validateBootstrapJournal(_ origin: AccountRecoveryJournalSnapshot?) throws {
+        guard let origin else { return }
+        // Phase and generation may advance under the very same journal; a
+        // different replacement identity or a missing journal retires the plan.
+        guard origin.mode == .sameScopeRecovery, let current = bindingStore.pendingRecoveryJournal,
+              current.mode == origin.mode, current.replacement == origin.replacement,
+              current.deviceIdentityHash == origin.deviceIdentityHash else {
+            throw Task126OwnerStoreGateError.scopeChanged
+        }
+    }
+
+    private func canReplanRetiredBootstrap(_ origin: AccountRecoveryJournalSnapshot, ownerUserID: UUID) -> Bool {
+        guard origin.mode == .sameScopeRecovery, !bindingStore.hasPendingReplacementJournal,
+              let fresh = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: ownerUserID, defaults: defaults),
+              fresh.pendingReplacement == nil, fresh.accountHash == origin.replacement.accountHash,
+              fresh.storeIdentity == origin.replacement.storeIdentity,
+              fresh.deviceIdentityHash == origin.deviceIdentityHash else { return false }
+        return true
+    }
+
     private func recoverRemoteSnapshot(
         ownerUserID: UUID,
         source _: SyncAutomaticTriggerSource,
@@ -493,6 +628,7 @@ actor AutomaticSyncEngine {
         )
         try await cancellationPolicy.checkCancellation(token: cancellationToken)
         try Task126OwnerStoreGate.revalidateAutomaticScope(recoveryScope, defaults: defaults)
+        try validateBootstrapJournal(AutomaticSyncAttemptContext.bootstrapJournal)
         let summary = try await Task126OwnerStoreGate.withAutomaticScope(recoveryScope) {
             try await recoverySnapshotPullProvider.recoverFromRemoteSnapshot(ownerUserID: ownerUserID)
         }
@@ -689,6 +825,8 @@ private enum ReplacementRecoveryJournalError: Error {
 private enum AutomaticIncrementalRecoveryError: Error {
     case policyRejected
     case recoveryRequired(didWork: Bool)
+    case checkpointPublicationPending(didWork: Bool)
+    case localWorkPending(SyncIncrementalLocalWorkDeferral)
 }
 
 private extension SyncAction {

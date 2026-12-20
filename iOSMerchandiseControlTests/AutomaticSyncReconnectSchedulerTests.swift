@@ -9,13 +9,18 @@ final class AutomaticSyncReconnectSchedulerTests: XCTestCase {
             triggerCount += 1
         }
 
+        XCTAssertFalse(scheduler.hasSettledInitialNetworkOpportunity)
         scheduler.setForeground(true)
         scheduler.receive(.unknown)
+        XCTAssertFalse(scheduler.hasSettledInitialNetworkOpportunity)
         scheduler.receive(.satisfied)
         scheduler.receive(.satisfied)
+        XCTAssertFalse(scheduler.hasSettledInitialNetworkOpportunity,
+            "A received online status is not a settled opportunity while the real intent is pending")
 
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(triggerCount, 1)
+        XCTAssertTrue(scheduler.hasSettledInitialNetworkOpportunity)
     }
 
     func testOfflineToOnlineSchedulesOneForegroundReconnectIntent() async throws {

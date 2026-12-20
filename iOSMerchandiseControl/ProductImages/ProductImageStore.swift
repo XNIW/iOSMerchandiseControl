@@ -212,12 +212,13 @@ final class ProductImageStore: ObservableObject {
         purgeMemoryCache(incrementRevision: false)
         storefrontMemoryCache.removeAllObjects()
         failedReferenceOrder.removeAll()
-        loadingReferences.removeAll()
-        failedReferences.removeAll()
+        if !loadingReferences.isEmpty { loadingReferences.removeAll() }
+        if !failedReferences.isEmpty { failedReferences.removeAll() }
         let preservedProductIDs = Set(operationIDs.compactMap { productID, operationID in
             nonCancellableOperationIDs.contains(operationID) ? productID : nil
         })
-        operationStages = operationStages.filter { preservedProductIDs.contains($0.key) }
+        let retainedStages = operationStages.filter { preservedProductIDs.contains($0.key) }
+        if operationStages != retainedStages { operationStages = retainedStages }
         operationIDs = operationIDs.filter { preservedProductIDs.contains($0.key) }
         operationScopes = operationScopes.filter { preservedProductIDs.contains($0.key) }
         nonCancellableOperationIDs = Set(operationIDs.values)

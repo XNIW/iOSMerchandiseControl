@@ -29,6 +29,10 @@ nonisolated struct ForegroundCloudWorkflowActivityStore: Equatable {
         !activeTokens.isEmpty
     }
 
+    var blocksAutomaticSync: Bool {
+        activeTokens.values.contains { $0 != .editing }
+    }
+
     func isExclusivelyActive(
         _ reason: ForegroundCloudWorkflowActivityReason,
         token: UUID
@@ -58,6 +62,8 @@ final class ForegroundCloudWorkflowActivityCenter: ObservableObject {
     var isBusy: Bool {
         store.isBusy
     }
+
+    var blocksAutomaticSync: Bool { store.blocksAutomaticSync }
 
     func isExclusivelyActive(
         _ reason: ForegroundCloudWorkflowActivityReason,
@@ -124,21 +130,69 @@ struct ContentView: View {
     private let historySessionSyncService: HistorySessionSyncService?
     private let remoteCountFetcher: (any OptionsSyncRemoteCountFetching)?
     private let shopDeviceRegistrationService: ShopDeviceRegistrationService?
+    private let catalogConflictResolutionService: CatalogConflictResolutionService?
 
     @AppStorage("appTheme") private var appTheme: String = "system"
     @AppStorage("appLanguage") private var appLanguage: String = "system"
-    @AppStorage(SelectedShopStore.localAuthorizationRevisionKey) private var localAuthorizationRevision = 0
+    @StateObject private var localAuthorizationRevisionState = LocalAuthorizationRevisionState()
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
     @EnvironmentObject private var syncStoreGenerationController: SyncStoreGenerationController
     @EnvironmentObject private var productImageStore: ProductImageStore
     @Environment(\.localRootPresentationState) private var localPresentation
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
-    @StateObject private var excelSession = ExcelSessionViewModel()
-    @StateObject private var foregroundActivityCenter = ForegroundCloudWorkflowActivityCenter()
+    @StateObject private var excelSession: ExcelSessionViewModel
+    @StateObject private var foregroundActivityCenter: ForegroundCloudWorkflowActivityCenter
+    @StateObject private var workbookPreparation: LocalWorkbookPreparation
     @StateObject private var syncStateStore: SyncStateStore
     @StateObject private var shopContextStore: ShopContextStore
-    @State private var selectedTab = Self.initialSelectedTab()
+    @State private var currentSyncOrchestrator: SyncOrchestrator?
+    @State private var runtimePresentationID: String?
+    @State private var rootIndicatorState: SyncRootPresentationState = .hidden
+    @State private var fallbackSelectedTab = Self.initialSelectedTab()
+    @State private var openedTabs: Set<Int> = []
+    @State private var admittedBusinessNavigation: Set<Int> = []
+    private let selectedTabOverride: Binding<Int>?
+    private var selectedTab: Int {
+        get { selectedTabOverride?.wrappedValue ?? fallbackSelectedTab }
+        nonmutating set {
+            #if DEBUG
+            let observedPresentation = syncStoreGenerationController.presentationID
+            let observedRequest = Task146T19TabObservation.bindingRequested(from: selectedTab, to: newValue,
+                presentationID: observedPresentation)
+            let t18Fixture = Task144LocalAvailabilityRootFixture.current
+            t18Fixture?.recordT18TabTransition("requested", tab: newValue,
+                currentTab: selectedTab, presentationID: observedPresentation)
+            defer {
+                Task146T19TabObservation.bindingAssignmentReturned(request: observedRequest,
+                    tab: newValue, presentationID: observedPresentation)
+                t18Fixture?.recordT18TabTransition("setter-returned", tab: newValue,
+                    currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
+            }
+            #endif
+            // Persist the actual choice before SwiftUI publishes it. A same-scope
+            // authorization/readability update can restore presentation in the
+            // same transaction, before onChange has observed the new selection.
+            if isCurrentModelGeneration, !hidesBusinessDataForPendingRecovery {
+                localPresentation?.update(presentationID: mountedPresentationID) { $0.selectedTab = newValue }
+            }
+            if let selectedTabOverride { selectedTabOverride.wrappedValue = newValue }
+            else { fallbackSelectedTab = newValue }
+        }
+    }
+    private var selectedTabBinding: Binding<Int> {
+        Binding(get: {
+            let value = selectedTab
+            #if DEBUG
+            if Task146T19TabObservation.enabled {
+                Task146T19TabObservation.bindingValueRead(value,
+                    presentationID: syncStoreGenerationController.presentationID,
+                    mountedPresentationID: mountedPresentationID)
+            }
+            #endif
+            return value
+        }, set: { selectedTab = $0 })
+    }
     @State private var mountedPresentationID: String?
     @State private var isCorruptJournalReviewPresented = false
     @State private var corruptJournalReplacementTask: Task<Void, Never>?
@@ -151,14 +205,30 @@ struct ContentView: View {
         syncEventSignalWatcher: SupabaseSyncEventSignalWatcher? = nil,
         shopDeviceRegistrationService: ShopDeviceRegistrationService? = nil,
         shopContextOverride: ShopContextStore? = nil,
-        syncStateOverride: SyncStateStore? = nil
+        syncStateOverride: SyncStateStore? = nil,
+        catalogConflictResolutionServiceOverride: CatalogConflictResolutionService? = nil,
+        excelSessionOverride: ExcelSessionViewModel? = nil,
+        foregroundActivityCenterOverride: ForegroundCloudWorkflowActivityCenter? = nil,
+        selectedTabOverride: Binding<Int>? = nil,
+        storeGenerationController: SyncStoreGenerationController? = nil,
+        workbookPreparationOverride: LocalWorkbookPreparation? = nil
     ) {
+        #if DEBUG
+        Task145StoreLoadFailureObservation.record(.businessRootConstructed)
+        #endif
         self.supabaseTransportClient = supabaseTransportClient
         self.supabasePullPreviewService = supabasePullPreviewService
         self.syncEventOutboxDrainRecorder = syncEventOutboxDrainRecorder
         self.syncEventSignalWatcher = syncEventSignalWatcher
         self.shopDeviceRegistrationService = shopDeviceRegistrationService
-        _syncStateStore = StateObject(wrappedValue: syncStateOverride ?? SyncStateStore())
+        self.catalogConflictResolutionService = catalogConflictResolutionServiceOverride ?? supabaseTransportClient.map {
+            CatalogConflictResolutionService(remote: CatalogRemoteSupabaseAdapter(remote: $0))
+        }
+        _excelSession = StateObject(wrappedValue: excelSessionOverride ?? ExcelSessionViewModel())
+        _foregroundActivityCenter = StateObject(wrappedValue: foregroundActivityCenterOverride ?? ForegroundCloudWorkflowActivityCenter())
+        _workbookPreparation = StateObject(wrappedValue: workbookPreparationOverride ?? LocalWorkbookPreparation())
+        self.selectedTabOverride = selectedTabOverride
+        _syncStateStore = StateObject(wrappedValue: syncStateOverride ?? SyncStateStore(storeGenerationController: storeGenerationController))
         _shopContextStore = StateObject(
             wrappedValue: shopContextOverride ?? ShopContextStore(
                 fetcher: supabaseTransportClient.map { MobileLinkedShopService(remote: $0) } ?? EmptyLinkedShopFetcher()
@@ -185,7 +255,7 @@ struct ContentView: View {
         }
     }
 
-    private static func initialSelectedTab() -> Int {
+    static func initialSelectedTab() -> Int {
         #if DEBUG
         let value = ProcessInfo.processInfo.environment["TASK131_INITIAL_TAB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,119 +271,164 @@ struct ContentView: View {
     }
 
     var body: some View {
-        Group {
-            if isCurrentModelGeneration {
-                activeRoot
-            }
-        }
+        #if DEBUG
+        let cost = Task144RootObservation.beginCachedCatalogBodyObservation("content-body-inclusive")
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-body-inclusive", startedAt: cost) }
+        #endif
+        return activeRoot
+    }
+
+    private var scopedSyncOrchestrator: SyncOrchestrator? {
+        runtimePresentationID == syncStoreGenerationController.presentationID ? currentSyncOrchestrator : nil
+    }
+
+    private var scopedRootIndicator: SyncRootPresentationState {
+        runtimePresentationID == syncStoreGenerationController.presentationID ? rootIndicatorState : .hidden
     }
 
     private var activeRoot: some View {
-        AppSyncRootHost(
-            context: modelContext,
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-active-root", startedAt: cachedCost) }
+        #endif
+        let presentationID = syncStoreGenerationController.presentationID
+        let hostPresentationID = currentSyncOrchestrator?.retainedSameScopeRecoveryHostPresentationID ?? presentationID
+        let runtimeModelContainer = syncStoreGenerationController.modelContainer
+        let hidesBusinessData = hidesBusinessDataForPendingRecovery
+        return ZStack {
+            tabContent(syncOrchestrator: scopedSyncOrchestrator, hidesBusinessData: hidesBusinessData)
+            AppSyncRootHost(
+            modelContainer: runtimeModelContainer,
+            presentationID: hostPresentationID,
             authViewModel: supabaseAuthViewModel,
             supabaseTransportClient: supabaseTransportClient,
             activityRecorder: syncEventOutboxDrainRecorder,
             syncEventSignalWatcher: syncEventSignalWatcher,
             syncStateStore: syncStateStore,
-            selectedTab: $selectedTab,
+            selectedTab: selectedTabBinding,
             activityCenter: foregroundActivityCenter,
             shopContextStore: shopContextStore,
             syncStoreGenerationController: syncStoreGenerationController,
-            shopDeviceRegistrationService: shopDeviceRegistrationService
-        ) { syncOrchestrator in
-            let hidesBusinessData = hidesBusinessDataForPendingRecovery
-            Group {
-                if hidesBusinessData {
-                    SyncReplacementPrivacyGate(
-                        state: syncStateStore.state,
-                        isSignedIn: supabaseAuthViewModel.isSignedIn,
-                        canSignIn: supabaseAuthViewModel.canSignIn,
-                        isBusy: supabaseAuthViewModel.isTransitioning
-                            || syncOrchestrator.rootPresentationState.kind == .checking
-                            || corruptJournalReplacementTask != nil,
-                        requiresManualReview: requiresManualRecoveryReview,
-                        signIn: supabaseAuthViewModel.signInWithGoogle,
-                        retry: syncOrchestrator.retryPendingRecoveryRootAction,
-                        review: { isCorruptJournalReviewPresented = true }
-                    )
-                    .accountSyncDecisionDialog(
-                        isPresented: $isCorruptJournalReviewPresented,
-                        decision: Self.interruptedRecoveryDecision,
-                        isCloudReplacementEnabled: isCorruptJournalReplacementEnabled,
-                        onChoose: { choice in
-                            switch choice {
-                            case .discardLocalAndBind:
-                                beginCorruptJournalReplacement(using: syncOrchestrator)
-                            default:
-                                // Cancel/back/keep-local deliberately leave the raw
-                                // latch, database, binding and network untouched.
-                                isCorruptJournalReviewPresented = false
-                            }
-                        }
-                    )
-                    .alert(
-                        L("options.accountDecision.error.title"),
-                        isPresented: Binding(
-                            get: { corruptJournalReplacementError != nil },
-                            set: { if !$0 { corruptJournalReplacementError = nil } }
-                        )
-                    ) {
-                        Button(L("common.ok"), role: .cancel) {}
-                    } message: {
-                        Text(corruptJournalReplacementError ?? "")
-                    }
-                } else {
-                    tabContent(syncOrchestrator: syncOrchestrator)
-                }
+            shopDeviceRegistrationService: shopDeviceRegistrationService,
+            publishPresentation: { orchestrator, state in
+                guard syncStoreGenerationController.presentationID == hostPresentationID else { return }
+                currentSyncOrchestrator = orchestrator
+                runtimePresentationID = hostPresentationID
+                rootIndicatorState = state
             }
-            .onChange(of: hidesBusinessData) { _, hidden in
-                if hidden, syncStoreGenerationController.activeManifest == nil {
-                    syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID)
-                }
+        ) { _ in Color.clear }
+        .id(hostPresentationID)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+        }
+        .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
+        .accountSyncDecisionDialog(
+            isPresented: $isCorruptJournalReviewPresented,
+            decision: Self.interruptedRecoveryDecision,
+            isCloudReplacementEnabled: isCorruptJournalReplacementEnabled,
+            onChoose: { choice in
+                if case .discardLocalAndBind = choice, let orchestrator = scopedSyncOrchestrator {
+                    beginCorruptJournalReplacement(using: orchestrator)
+                } else { isCorruptJournalReviewPresented = false }
+            }
+        )
+        .alert(L("options.accountDecision.error.title"), isPresented: Binding(
+            get: { corruptJournalReplacementError != nil },
+            set: { if !$0 { corruptJournalReplacementError = nil } }
+        )) { Button(L("common.ok"), role: .cancel) {} }
+        message: { Text(corruptJournalReplacementError ?? "") }
+        .onChange(of: hidesBusinessData) { _, hidden in
+            restoreLocalPresentation()
+            if hidden, syncStoreGenerationController.activeManifest == nil {
+                syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID)
             }
         }
         .environment(\.foregroundCloudWorkflowActivityCenter, foregroundActivityCenter)
+        .environment(\.catalogConflictResolutionService, catalogConflictResolutionService)
+        .environment(\.localBusinessReadIsAllowed, canReadLocalDomain)
+        .environment(\.localBusinessWriteIsAllowed, canWriteLocalStore)
         .environmentObject(shopContextStore)
-        .foregroundCloudWorkflowActivity(.importExcel, isActive: excelSession.isLoading)
         .localeOverride(for: appLanguage)
         .preferredColorScheme(resolvedColorScheme)
-        .onAppear { restoreLocalPresentation() }
+        .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
+                Task144RootObservation.recordCachedCatalogPhase("content-on-appear-entry")
+                NSLog("TASK146_B2_COST39 phase.content-on-appear-entry uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
+            }
+            #endif
+            restoreLocalPresentation()
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
+                Task144RootObservation.recordCachedCatalogPhase("content-on-appear-return")
+                NSLog("TASK146_B2_COST39 phase.content-on-appear-return uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
+            }
+            #endif
+        }
+        .onChange(of: syncStoreGenerationController.presentationID) { _, _ in restoreLocalPresentation() }
         .onChange(of: selectedTab) { _, value in
+            #if DEBUG
+            Task146T19TabObservation.publicationObserved(tab: value,
+                presentationID: syncStoreGenerationController.presentationID)
+            Task144LocalAvailabilityRootFixture.current?.recordT18TabTransition("published", tab: value,
+                currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
+            #endif
+            syncStoreGenerationController.preferLocalReadDomain(value == 2 ? .sessions : .catalog)
+            guard isCurrentModelGeneration, !hidesBusinessDataForPendingRecovery else { return }
             localPresentation?.update(presentationID: mountedPresentationID) { $0.selectedTab = value }
         }
         .onChange(of: supabaseAuthViewModel.localMutationOwnerUserID) { _, _ in
             restoreLocalPresentation()
             syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID)
         }
-        .onChange(of: localAuthorizationRevision) { _, _ in restoreLocalPresentation() }
-        .task { syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID) }
+        .onChange(of: localAuthorizationRevisionState.revision) { _, _ in restoreLocalPresentation() }
+        .task {
+            syncStoreGenerationController.preferLocalReadDomain(selectedTab == 2 ? .sessions : .catalog)
+            syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID)
+        }
         .onChange(of: syncStateStore.state.phase) { _, _ in
             syncStoreGenerationController.startLocalBodyQualification(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID)
         }
         .onReceive(NotificationCenter.default.publisher(for: .openDatabaseTabRequested)) { _ in
             selectedTab = 1
         }
-        .onOpenURL { url in
-            guard url.isFileURL else { return }
-            // Policy URL singolo: se c'è già un URL pendente o un import in corso, scarta
-            guard excelSession.pendingOpenURL == nil, !excelSession.isLoading else {
-                // L'errore verrà mostrato da loadExternalFile quando consuma il pendingOpenURL,
-                // oppure qui se isLoading è true. Per semplicità, ignoriamo silenziosamente
-                // il secondo URL a livello di ContentView — il blocco con errore user-friendly
-                // è già gestito in loadExternalFile per il caso isLoading.
-                return
-            }
-            selectedTab = 0
-            excelSession.pendingOpenURL = url
-        }
+
     }
 
     private var isCurrentModelGeneration: Bool {
-        modelGenerationIsCurrent() && (localPresentation?.isCurrent(presentationID: mountedPresentationID) ?? true)
+        modelGenerationIsCurrent()
+    }
+
+    private func canReadLocalDomain(_ domain: Task126LocalReadDomain) -> Bool {
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-read", startedAt: cachedCost) }
+        #endif
+        guard isCurrentModelGeneration else { return false }
+        let owner = supabaseAuthViewModel.localMutationOwnerUserID
+        if domain != .priceHistory, syncStoreGenerationController.permitsScopedEmptyRoot(ownerUserID: owner) {
+            return true
+        }
+        return Task126OwnerStoreGate.permitsSameScopeLocalRead(
+            domain, modelContainer: modelContext.container, ownerUserID: owner)
+    }
+
+    private func canWriteLocalStore() -> Bool {
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-write", startedAt: cachedCost) }
+        #endif
+        guard isCurrentModelGeneration, !hidesBusinessDataForPendingRecovery else { return false }
+        guard syncStoreGenerationController.activeManifest != nil else { return true }
+        guard let owner = supabaseAuthViewModel.localMutationOwnerUserID else { return false }
+        return SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner))?.canWrite == true
     }
 
     private func restoreLocalPresentation() {
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-restore-presentation", startedAt: cachedCost) }
+        #endif
         guard isCurrentModelGeneration else { return }
         mountedPresentationID = syncStoreGenerationController.presentationID
         let values = localPresentation?.admit(
@@ -325,34 +440,43 @@ struct ContentView: View {
                 ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
             )
         )
-        if let selected = values?.selectedTab { selectedTab = selected }
+        // The app-level tab binding already survives a store cutover. A
+        // scope callback must not restore an older tab over that selection.
+        if selectedTabOverride == nil, let selected = values?.selectedTab {
+            selectedTab = selected
+        }
     }
 
     private var hidesBusinessDataForPendingRecovery: Bool {
         #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-privacy-choice", startedAt: cachedCost) }
+        #endif
+        #if DEBUG
         if Task144RootObservation.enabled { return observeTask144RootPrivacyChoice() }
         #endif
-        _ = localAuthorizationRevision
-        if let owner = supabaseAuthViewModel.sessionInfo?.userID,
+        _ = localAuthorizationRevisionState.revision
+        // The active generation gate validates the selected shop, durable
+        // device identity and explicit denial together under the same lease.
+        if syncStoreGenerationController.activeManifest != nil {
+            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: modelContext.container,
+                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
+            )
+        }
+        if let owner = supabaseAuthViewModel.localMutationOwnerUserID,
            let shop = SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)),
            let device = try? DeviceInstallIDStore().requireDeviceInstallID(),
            SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
              shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) {
             return true
         }
-        if syncStoreGenerationController.activeManifest != nil {
-            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.sessionInfo?.userID
-            )
-        }
         if syncStoreGenerationController.permitsScopedEmptyRoot(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID) {
             return false
         }
-        return AccountBindingStore().hasPendingReplacementJournal
-            && !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+        return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
                 modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.sessionInfo?.userID
+                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
             )
     }
 
@@ -362,8 +486,15 @@ struct ContentView: View {
         var hidden = false
         var branch = "NOT_SELECTED"
         defer { observation.finish(hidden, branch: branch, firstFalseLabel: "first-false-branch-condition") }
-        _ = localAuthorizationRevision
-        if let owner = observation.optional(supabaseAuthViewModel.sessionInfo?.userID, "owner"),
+        _ = localAuthorizationRevisionState.revision
+        if observation.check(syncStoreGenerationController.activeManifest != nil, "active-manifest-present") {
+            branch = "active-local-access"
+            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: modelContext.container,
+                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "existing-local-access")
+            return hidden
+        }
+        if let owner = observation.optional(supabaseAuthViewModel.localMutationOwnerUserID, "owner"),
            let shop = observation.optional(SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)), "selected-shop"),
            let device = observation.attempt("device", { try DeviceInstallIDStore().requireDeviceInstallID() }),
            observation.check(SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
@@ -371,27 +502,16 @@ struct ContentView: View {
             branch = "confirmed-device-denial"; hidden = true
             return true
         }
-        if observation.check(syncStoreGenerationController.activeManifest != nil, "active-manifest-present") {
-            branch = "active-local-access"
-            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.sessionInfo?.userID), "existing-local-access")
-            return hidden
-        }
         if observation.check(syncStoreGenerationController.permitsScopedEmptyRoot(
             ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "scoped-empty-admitted") {
             branch = "scoped-empty"; hidden = false
             return false
         }
-        if observation.check(AccountBindingStore().hasPendingReplacementJournal, "pending-journal") {
-            branch = "pending-local-access"
-            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.sessionInfo?.userID), "fallback-local-access")
-            return hidden
-        }
-        branch = "no-pending-journal"; hidden = false
-        return false
+        branch = "unqualified-local-access"
+        hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+            modelContainer: modelContext.container,
+            ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "fallback-local-access")
+        return hidden
     }
     #endif
 
@@ -415,6 +535,10 @@ struct ContentView: View {
             // remains disabled until authenticated shop discovery is verified.
             return true
         }
+        guard Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+            modelContainer: syncStoreGenerationController.modelContainer,
+            ownerUserID: ownerUserID
+        ) else { return true }
         guard let work = try? SameScopeRecoveryActiveWorkInspector.snapshot(
             container: syncStoreGenerationController.modelContainer,
             scope: scope
@@ -460,7 +584,8 @@ struct ContentView: View {
     }
 
     private var isCorruptJournalReplacementEnabled: Bool {
-        corruptJournalReplacementPreflight != nil
+        isCorruptJournalReviewPresented
+            && corruptJournalReplacementPreflight != nil
             && corruptJournalReplacementTask == nil
             && !foregroundActivityCenter.isBusy
             && productImageStore.canBeginAccountStoreReplacement
@@ -509,112 +634,265 @@ struct ContentView: View {
         }
     }
 
+    private var unavailableReason: LocalCatalogUnavailableReason {
+        if case .blocked(.deviceNotActive) = syncStateStore.state.phase { return .restricted }
+        if let owner = supabaseAuthViewModel.localMutationOwnerUserID,
+           let manifest = syncStoreGenerationController.activeManifest,
+           AccountBindingStore.accountHash(for: owner) != manifest.accountHash { return .restricted }
+        return syncStoreGenerationController.activeManifest == nil ? .firstDownload : .qualifying
+    }
+
+    private func businessPrivacyGate(syncOrchestrator: SyncOrchestrator?) -> some View {
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-privacy-view", startedAt: cachedCost) }
+        #endif
+        return SyncReplacementPrivacyGate(
+            reason: unavailableReason,
+            state: syncStateStore.state,
+            isBusy: syncOrchestrator?.hasCurrentPresentationInvocation == true
+                && syncStateStore.state.phase.isSignificantAutomaticWork,
+            requiresManualReview: requiresManualRecoveryReview,
+            openOptions: { selectedTab = 3 },
+            review: { isCorruptJournalReviewPresented = true }
+        )
+    }
+
+    @ToolbarContentBuilder
+    private var syncToolbar: some ToolbarContent {
+        if scopedRootIndicator.kind != .hidden {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { selectedTab = 3 } label: {
+                    ProgressView().controlSize(.small)
+                }
+                .accessibilityLabel(L(scopedRootIndicator.titleKey))
+                .accessibilityHint(L("sync.local.openOptions"))
+                .accessibilityIdentifier("sync-root-significant-work")
+            }
+        }
+    }
+
     @ViewBuilder
-    private func tabContent(syncOrchestrator: SyncOrchestrator) -> some View {
-        TabView(selection: $selectedTab) {
-            // TAB 1: Inventario
-            NavigationStack {
-                InventoryHomeView()
-                    .environmentObject(excelSession)
-                    .environmentObject(shopContextStore)
+    private func tabContent(syncOrchestrator: SyncOrchestrator?, hidesBusinessData: Bool) -> some View {
+        #if DEBUG
+        let _ = Task144RootObservation.recordCachedCatalogStartupBoundary("tab-content-entry")
+        #endif
+        let presentationID = syncStoreGenerationController.presentationID
+        let showsInventory = selectedTab == 0 || openedTabs.contains(0)
+        let showsDatabase = selectedTab == 1 || openedTabs.contains(1)
+        let showsHistory = selectedTab == 2 || openedTabs.contains(2)
+        let catalogAvailable = !hidesBusinessData || ((showsInventory || showsDatabase) && canReadLocalDomain(.catalog))
+        #if DEBUG
+        let _ = {
+            if catalogAvailable, showsDatabase {
+                Task144RootObservation.recordCachedCatalogRowStage("content-catalog-authorized")
+                Task144RootObservation.recordCachedCatalogStartupBoundary("tab-content-authorized")
             }
-            .tabItem {
-                Label(L("tab.inventory"), systemImage: "doc.on.doc")
-            }
-            .tag(0)
+        }()
+        #endif
+        // A newly opened domain uses its lightweight privacy screen until
+        // the first read proof. Keep its stack stable after it has appeared.
+        TabView(selection: selectedTabBinding) {
+            inventoryTab(shown: showsInventory, catalogAvailable: catalogAvailable, presentationID: presentationID)
+                .tabItem { Label(L("tab.inventory"), systemImage: "doc.on.doc") }
+                .tag(0)
 
-            // TAB 2: Database
-            NavigationStack {
-                DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
-                    ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID))
-            }
-            .tabItem {
-                Label(L("tab.database"), systemImage: "shippingbox")
-            }
-            .tag(1)
+            databaseTab(shown: showsDatabase, catalogAvailable: catalogAvailable,
+                presentationID: presentationID, syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.database"), systemImage: "shippingbox") }
+                .tag(1)
 
-            // TAB 3: Cronologia
-            NavigationStack {
-                HistoryView(historySessionSyncService: historySessionSyncService)
-            }
-            .tabItem {
-                Label(L("tab.history"), systemImage: "clock.arrow.circlepath")
-            }
-            .tag(2)
+            historyTab(shown: showsHistory, hidesBusinessData: hidesBusinessData,
+                presentationID: presentationID, syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.history"), systemImage: "clock.arrow.circlepath") }
+                .tag(2)
 
-            // TAB 4: Opzioni
-            NavigationStack {
-                OptionsView(
-                    remoteCountFetcher: remoteCountFetcher,
-                    supabasePullPreviewService: supabasePullPreviewService,
-                    syncStateStore: syncStateStore,
-                    syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
-                    deviceAuthorization: shopDeviceRegistrationService,
-                    accountStoreReplacementRuntime: syncOrchestrator
-                )
+            optionsTab(syncOrchestrator: syncOrchestrator)
+                .tabItem { Label(L("tab.options"), systemImage: "gearshape") }
+                .tag(3)
+                .task145PerformanceRender("optionsRender")
+        }
+        // Mount the visible section first. A visited section stays mounted so
+        // switching tabs keeps its navigation, workbook and editor state.
+        .onChange(of: selectedTab, initial: true) { _, tab in
+            if !openedTabs.contains(tab) { openedTabs.insert(tab) }
+        }
+        #if DEBUG
+        .background {
+            if Task146T19TabObservation.enabled {
+                let tab = selectedTab
+                let presentation = syncStoreGenerationController.presentationID
+                let request = Task146T19TabObservation.requestOrdinal
+                ZStack {
+                    Task145PerformanceRenderBoundary(event: "t19-native-tab-selection", qualifies: true,
+                        facts: "\(request):\(tab):\(presentation)",
+                        validateNative: { view in
+                            Task146T19TabObservation.nativeQualifies(view, tab: tab,
+                                request: request, presentationID: presentation)
+                        }, onNativeRendered: { view in
+                            Task146T19TabObservation.nativeCommitted(view, tab: tab,
+                                request: request, presentationID: presentation)
+                        }, onNativeObservationEnded: { _, reason in
+                            Task146T19TabObservation.nativeObservationEnded(reason,
+                                tab: tab, request: request, presentationID: presentation)
+                        })
+                    Task145PerformanceReadback(identifier: "task146.t19.tab-observation",
+                        readValue: { Task146T19TabObservation.readback() })
+                        .frame(width: 1, height: 1)
+                }.allowsHitTesting(false)
             }
-            .tabItem {
-                Label(L("tab.options"), systemImage: "gearshape")
+        }
+        #endif
+        .task145PerformanceRender("tabsRender")
+    }
+
+    // Keep an unopened tab out of SwiftUI's concrete view graph. The native
+    // tab item and tag stay present, and a visited tab retains the same
+    // navigation stack and presentation identity for subsequent selections.
+    private func inventoryTab(shown: Bool, catalogAvailable: Bool, presentationID: String) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        return AnyView(NavigationStack {
+            InventoryHomeView(isBusinessContentAvailable: catalogAvailable,
+                businessContentIsCurrent: { canReadLocalDomain(.catalog) },
+                unavailableTitleKey: unavailableReason.titleKey, unavailableDetailKey: unavailableReason.detailKey,
+                openOptions: { selectedTab = 3 }, workbookPreparation: workbookPreparation)
+                .environmentObject(excelSession)
+                .environmentObject(shopContextStore)
+                .id(presentationID)
+                .toolbar { syncToolbar }
+        })
+    }
+
+    private func databaseTab(shown: Bool, catalogAvailable: Bool, presentationID: String,
+                             syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        guard catalogAvailable || admittedBusinessNavigation.contains(1) else {
+            return AnyView(businessPrivacyGate(syncOrchestrator: syncOrchestrator))
+        }
+        return AnyView(NavigationStack {
+            Group {
+                #if DEBUG
+                let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
+                #endif
+                if catalogAvailable {
+                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                        ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
+                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true)
+                } else {
+                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .navigationTitle(L("tab.database"))
+                }
             }
-            .tag(3)
+            .id(presentationID)
+            .toolbar { syncToolbar }
+        }
+        .onAppear {
+            if catalogAvailable && !admittedBusinessNavigation.contains(1) {
+                admittedBusinessNavigation.insert(1)
+            }
+        })
+    }
+
+    private func historyTab(shown: Bool, hidesBusinessData: Bool, presentationID: String,
+                            syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard shown else { return AnyView(Color.clear) }
+        let sessionsAvailable = !hidesBusinessData || canReadLocalDomain(.sessions)
+        guard sessionsAvailable || admittedBusinessNavigation.contains(2) else {
+            return AnyView(businessPrivacyGate(syncOrchestrator: syncOrchestrator))
+        }
+        return AnyView(NavigationStack {
+            Group {
+                if sessionsAvailable {
+                    HistoryView(historySessionSyncService: historySessionSyncService)
+                } else {
+                    businessPrivacyGate(syncOrchestrator: syncOrchestrator)
+                        .navigationTitle(L("tab.history"))
+                }
+            }
+            .id(presentationID)
+            .toolbar { syncToolbar }
+        }
+        .onAppear {
+            if sessionsAvailable && !admittedBusinessNavigation.contains(2) {
+                admittedBusinessNavigation.insert(2)
+            }
+        })
+    }
+
+    private func optionsTab(syncOrchestrator: SyncOrchestrator?) -> AnyView {
+        guard selectedTab == 3 || openedTabs.contains(3) else { return AnyView(Color.clear) }
+        return AnyView(NavigationStack {
+            OptionsView(remoteCountFetcher: remoteCountFetcher,
+                supabasePullPreviewService: supabasePullPreviewService, syncStateStore: syncStateStore,
+                syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
+                deviceAuthorization: shopDeviceRegistrationService,
+                accountStoreReplacementRuntime: syncOrchestrator)
+        })
+    }
+
+}
+
+nonisolated enum LocalCatalogUnavailableReason {
+    case qualifying, firstDownload, restricted
+    var titleKey: String {
+        switch self {
+        case .qualifying: "sync.local.qualifying.title"
+        case .firstDownload: "sync.local.firstDownload.title"
+        case .restricted: "sync.local.restricted.title"
+        }
+    }
+    var detailKey: String {
+        switch self {
+        case .qualifying: "sync.local.qualifying.detail"
+        case .firstDownload: "sync.local.firstDownload.waiting"
+        case .restricted: "sync.local.restricted.detail"
         }
     }
 }
 
 private struct SyncReplacementPrivacyGate: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    let reason: LocalCatalogUnavailableReason
     let state: SyncState
-    let isSignedIn: Bool
-    let canSignIn: Bool
     let isBusy: Bool
     let requiresManualReview: Bool
-    let signIn: () -> Void
-    let retry: () -> Void
+    let openOptions: () -> Void
     let review: () -> Void
 
     var body: some View {
         VStack(spacing: 16) {
-            if isBusy { ProgressView() }
-            Text(L("options.supabase.automaticSync.phase.recoveryRequired"))
-                .font(.headline)
-                .multilineTextAlignment(.center)
-            Text(L(SyncRecoveryGatePresentation.statusKey(state: state, isBusy: isBusy)))
-                .multilineTextAlignment(.center)
-                .accessibilityIdentifier("sync-recovery-phase")
-            if isBusy, let progress = state.recoveryProgress, let domain = progress.domain {
-                Text(String(format: L("options.supabase.automaticSync.recovery.counts"),
-                    L(SyncRecoveryGatePresentation.domainKey(domain)),
-                    progress.pages, progress.persistedRows))
-                    .font(.subheadline.monospacedDigit())
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("sync-recovery-counts")
-            }
-            if isBusy, let startedAt = state.startedAt {
-                HStack {
-                    Text(L("options.supabase.automaticSync.recovery.elapsed"))
-                    Text(startedAt, style: .timer).monospacedDigit()
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView {
+                    VStack(spacing: 16) { statusText }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("sync-recovery-elapsed")
+                .accessibilityIdentifier("sync-recovery-details")
+            } else {
+                statusText
             }
-            if !isBusy, isSignedIn {
-                Button(
-                    L(requiresManualReview
-                        ? "options.accountDecision.review"
-                        : "options.supabase.automaticSync.action.retry"),
-                    action: requiresManualReview ? review : retry
-                )
-                    .buttonStyle(.borderedProminent)
-            } else if !isBusy {
-                Button(L("options.supabase.automaticSync.root.action.signIn"), action: signIn)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSignIn)
-            }
+            Button(L(requiresManualReview ? "options.accountDecision.review" : "sync.local.openOptions"),
+                   action: requiresManualReview ? review : openOptions)
+                .buttonStyle(.borderedProminent)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
         .accessibilityIdentifier("sync-replacement-business-data-gate")
+        .navigationBarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .automatic)
+    }
+
+    @ViewBuilder
+    private var statusText: some View {
+        Text(L(reason.titleKey)).font(.headline).multilineTextAlignment(.center)
+        Text(L(reason.detailKey)).multilineTextAlignment(.center)
+            .accessibilityIdentifier("sync-recovery-phase")
+        if isBusy, let progress = state.recoveryProgress, let domain = progress.domain {
+            Text(String(format: L("options.supabase.automaticSync.recovery.counts"),
+                L(SyncRecoveryGatePresentation.domainKey(domain)), progress.pages, progress.persistedRows))
+                .font(.subheadline.monospacedDigit()).multilineTextAlignment(.center)
+                .accessibilityIdentifier("sync-recovery-counts")
+        }
     }
 }
 
@@ -630,9 +908,15 @@ private struct AppSyncRootHost<Content: View>: View {
 
     private let shopDeviceRegistrationService: ShopDeviceRegistrationService?
     private let content: (SyncOrchestrator) -> Content
+    private let publishPresentation: (SyncOrchestrator, SyncRootPresentationState) -> Void
+    #if DEBUG
+    private let t10PresentationGenerationID: UUID?
+    #endif
+    @State private var significantWorkVisible = false
 
     init(
-        context: ModelContext,
+        modelContainer: ModelContainer,
+        presentationID: String,
         authViewModel: SupabaseAuthViewModel,
         supabaseTransportClient: SupabaseTransportClient?,
         activityRecorder: (any SyncEventRecording)?,
@@ -643,12 +927,13 @@ private struct AppSyncRootHost<Content: View>: View {
         shopContextStore: ShopContextStore,
         syncStoreGenerationController: SyncStoreGenerationController,
         shopDeviceRegistrationService: ShopDeviceRegistrationService?,
+        publishPresentation: @escaping (SyncOrchestrator, SyncRootPresentationState) -> Void,
         @ViewBuilder content: @escaping (SyncOrchestrator) -> Content
     ) {
         _syncOrchestrator = StateObject(
             wrappedValue: SyncOrchestrator(
                 automaticRuntime: SyncAutomaticRuntimeFactory.make(
-                    modelContainer: context.container,
+                    modelContainer: modelContainer,
                     authViewModel: authViewModel,
                     supabaseTransportClient: supabaseTransportClient,
                     activityRecorder: activityRecorder,
@@ -661,8 +946,8 @@ private struct AppSyncRootHost<Content: View>: View {
                 syncEventSignalWatcher: syncEventSignalWatcher,
                 stateStore: syncStateStore,
                 storeGenerationController: syncStoreGenerationController,
-                storeGenerationLease: syncStoreGenerationController.captureLease(for: context.container),
-                decisionInputProvider: SyncDecisionInputProvider(modelContainer: context.container)
+                storeGenerationLease: syncStoreGenerationController.captureLease(for: modelContainer),
+                decisionInputProvider: SyncDecisionInputProvider(modelContainer: modelContainer)
             )
         )
         _selectedTab = selectedTab
@@ -671,23 +956,53 @@ private struct AppSyncRootHost<Content: View>: View {
         _shopContextStore = ObservedObject(wrappedValue: shopContextStore)
         self.shopDeviceRegistrationService = shopDeviceRegistrationService
         self.content = content
+        self.publishPresentation = publishPresentation
+        #if DEBUG
+        t10PresentationGenerationID = UUID(uuidString: presentationID)
+        #endif
     }
 
     var body: some View {
         let rootBannerState = syncOrchestrator.rootPresentationState
         let showsRootBanner = syncOrchestrator.shouldShowRootBanner(rootBannerState, selectedTab: selectedTab)
 
-        VStack(spacing: 0) {
-            rootBanner(state: rootBannerState, isVisible: showsRootBanner)
-            content(syncOrchestrator)
-        }
+        let published = showsRootBanner && significantWorkVisible ? rootBannerState : .hidden
+        content(syncOrchestrator)
+            #if DEBUG
+            .background {
+                if ProcessInfo.processInfo.environment["TASK145_ROOT_PRESENTATION_OBSERVATION"] == "1" {
+                    Task145PerformanceReadback(identifier: "task145.root-presentation.startup-readiness",
+                        readValue: { syncOrchestrator.rootPresentationStartupReadiness })
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            #endif
+            .onChange(of: published, initial: true) { _, state in publishPresentation(syncOrchestrator, state) }
+            .task(id: syncOrchestrator.visibleWorkInvocationID) {
+                significantWorkVisible = false
+                guard syncOrchestrator.visibleWorkInvocationID != nil else { return }
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+                guard !Task.isCancelled, syncOrchestrator.visibleWorkInvocationID != nil else { return }
+                significantWorkVisible = true
+            }
             .task {
+                #if DEBUG
+                observeT10Lifecycle("host-task-start")
+                #endif
                 await refreshShopContextAndResumeSync()
                 #if DEBUG
                 Task144LocalAvailabilityRootFixture.current?.startIfNeeded()
                 #endif
             }
             .onChange(of: scenePhase) { _, phase in
+                #if DEBUG
+                if phase == .background { Task144RootObservation.performanceBackground() }
+                if phase == .active {
+                    Task144RootObservation.performanceActivate()
+                    Task144LocalAvailabilityRootFixture.current?.beginPerformanceWarmRecoveryIfArmed()
+                }
+                #endif
                 syncOrchestrator.handleScenePhaseChanged(phase)
                 if phase == .active {
                     registerShopDevice(reason: "foreground")
@@ -753,25 +1068,25 @@ private struct AppSyncRootHost<Content: View>: View {
                 }
             }
             .onDisappear {
+                #if DEBUG
+                observeT10Lifecycle("host-disappear-stop-enter")
+                #endif
                 syncOrchestrator.stop()
+                #if DEBUG
+                observeT10Lifecycle("host-stop-return")
+                #endif
             }
     }
 
-    @ViewBuilder
-    private func rootBanner(state: SyncRootPresentationState, isVisible: Bool) -> some View {
-        if isVisible {
-            SyncRootForegroundBanner(
-                state: state,
-                reduceMotion: reduceMotion,
-                action: { handleRootAction(state.primaryActionID) }
-            )
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
-            .padding(.bottom, 2)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        }
+    #if DEBUG
+    private func observeT10Lifecycle(_ stage: String) {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["TASK145_SAVE_BEFORE_ACTIVATION_UI"] == "name-price",
+              let runID = environment["TASK144_LOCAL_AVAILABILITY_FIXTURE"].flatMap(UUID.init(uuidString:)) else { return }
+        let generationID = t10PresentationGenerationID?.uuidString.lowercased() ?? "none"
+        NSLog("%@", "TASK145_UI03_LIFECYCLE schema=1 runID=\(runID.uuidString.lowercased()) pid=\(ProcessInfo.processInfo.processIdentifier) stage=\(stage) cancelled=\(Task.isCancelled) generationID=\(generationID)")
     }
-
+    #endif
     private func handleRootAction(_ actionID: SyncRootPresentationActionID?) {
         switch actionID {
         case .reviewChanges:
@@ -799,6 +1114,13 @@ private struct AppSyncRootHost<Content: View>: View {
     }
 
     private func refreshShopContextAndResumeSync() async {
+        #if DEBUG
+        observeT10Lifecycle("bootstrap-enter")
+        #endif
+        await syncOrchestrator.bootstrap(scenePhase: scenePhase)
+        #if DEBUG
+        observeT10Lifecycle("bootstrap-return")
+        #endif
         await shopContextStore.refresh(
             ownerUserID: authViewModel.localMutationOwnerUserID
         )
@@ -808,11 +1130,8 @@ private struct AppSyncRootHost<Content: View>: View {
         ) {
             await shopDeviceRegistrationService?.registerHeartbeatAndCheck(reason: "app_sync_bootstrap")
         }
-        // Bootstrap also owns reachability and lifecycle observation. It must
-        // start while auth/shop discovery is blocked; the decision/runtime
-        // gates still prevent every business call until the exact scope is
-        // authenticated and resolved.
-        await syncOrchestrator.bootstrap(scenePhase: scenePhase)
+        // Discovery may have become ready after the first gated attempt.
+        syncOrchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
     }
 }
 

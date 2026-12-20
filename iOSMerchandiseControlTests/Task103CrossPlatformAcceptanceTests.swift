@@ -3294,6 +3294,435 @@ final class Task103CrossPlatformAcceptanceTests: XCTestCase {
     }
 }
 
+
+extension Task103CrossPlatformAcceptanceTests {
+    private struct LocalBackendConfig: Decodable {
+        struct Credentials: Decodable {
+            let email: String
+            let password: String
+        }
+
+        struct Fixture: Decodable {
+            struct Devices: Decodable {
+                let android: String
+            }
+
+            let ownerId: UUID
+            let shopId: UUID
+            let outsideShopId: UUID
+            let outsideProductId: UUID
+            struct ConflictProduct: Decodable {
+                let productId: UUID
+                let barcode: String
+                let updatedAt: String
+            }
+
+            let deviceIdentifiers: Devices
+            let conflictProduct: ConflictProduct?
+        }
+
+        let apiUrl: URL
+        let publishableKey: String
+        let credentials: Credentials
+        let fixture: Fixture
+    }
+
+    private enum LocalBackendError: Error {
+        case fixtureUnavailable, unexpectedBackend, invalidPhase, contaminatedLocalScope, authenticationFailed
+    }
+
+    func testAuthenticatedLocalCatalogExchangeWithAndroid() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["TASK146_LOCAL_BACKEND_FIXTURE"] else {
+            throw XCTSkip("Configure the isolated local Supabase fixture to run the authenticated exchange.")
+        }
+        let config = try JSONDecoder().decode(LocalBackendConfig.self, from: privateLocalFixtureData(path))
+        guard config.apiUrl.host == "127.0.0.1",
+              config.apiUrl.scheme == "http" || config.apiUrl.scheme == "https",
+              config.apiUrl.port != nil,
+              config.apiUrl.user == nil, config.apiUrl.password == nil, config.apiUrl.query == nil,
+              config.fixture.outsideShopId != config.fixture.shopId else {
+            throw LocalBackendError.unexpectedBackend
+        }
+        guard let phase = environment["TASK146_LOCAL_BACKEND_PHASE"],
+              ["publish", "publish-interrupted", "native-conflict", "read-peer", "read-admin", "stale-scope"].contains(phase),
+              let runID = environment["TASK146_LOCAL_BACKEND_RUN_ID"],
+              runID.range(of: "^[a-z0-9-]{1,24}$", options: .regularExpression) != nil else {
+            throw LocalBackendError.invalidPhase
+        }
+
+        let interrupted = phase == "publish-interrupted"
+        let proxyPort = environment["TASK146_LOCAL_BACKEND_PROXY_PORT"].flatMap(UInt16.init)
+        var endpoint = config.apiUrl
+        if interrupted {
+            guard let proxyPort, proxyPort >= 1024, Int(proxyPort) != config.apiUrl.port,
+                  var components = URLComponents(url: config.apiUrl, resolvingAgainstBaseURL: false),
+                  components.scheme == "http" else {
+                throw LocalBackendError.unexpectedBackend
+            }
+            components.port = Int(proxyPort)
+            endpoint = try XCTUnwrap(components.url)
+        }
+        let (provider, owner) = try await localBackendProvider(config: config, endpoint: endpoint)
+        let transport = SupabaseTransportClient(clientProvider: provider)
+        let shops = try await MobileLinkedShopService(remote: transport).fetchLinkedShops()
+        XCTAssertFalse(shops.contains { $0.shopID == config.fixture.outsideShopId })
+        let shop = try XCTUnwrap(shops.first { $0.shopID == config.fixture.shopId && $0.isValidSelection && $0.canWrite })
+
+        let outside: [RemoteInventoryProductRow] = try await provider.client
+            .from("inventory_products").select(CatalogRemoteSupabaseAdapter.productColumns)
+            .eq("id", value: config.fixture.outsideProductId.uuidString).execute().value
+        XCTAssertTrue(outside.isEmpty, "A foreign fixture product must be invisible to this authenticated owner.")
+
+        if phase == "stale-scope" {
+            struct StaleScope: Decodable {
+                let scopeKey: String
+                let eventMaxId: String
+            }
+            let stalePath = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_STALE_SCOPE"])
+            let stale = try JSONDecoder().decode(StaleScope.self, from: privateLocalFixtureData(stalePath))
+            guard ShopSyncRecoveryCanonical.isRedactedKey(stale.scopeKey),
+                  try ShopSyncRecoveryCanonical.eventID(stale.eventMaxId) > 0 else {
+                throw LocalBackendError.fixtureUnavailable
+            }
+            do {
+                _ = try await transport.boundedRPC(
+                    "shop_sync_event_page_v1",
+                    parameters: ShopSyncEventPageParameters(
+                        shopID: shop.shopID, deviceIdentifier: config.fixture.deviceIdentifiers.android, afterID: "0",
+                        limit: 1, expectedScopeKey: stale.scopeKey, expectedEventMaxID: stale.eventMaxId
+                    ),
+                    maximumResponseBytes: ShopSyncRecoveryLimits.maximumPageResponseBytes,
+                    recognizesScopeFenceChange: true
+                )
+                XCTFail("The backend must reject the obsolete scope before any event page is returned.")
+            } catch {
+                XCTAssertEqual(error as? ShopSyncRecoveryContractError, .fullRecoveryRequired)
+            }
+            return
+        }
+
+        let shopsStore = SelectedShopStore()
+        let binding = AccountBindingStore()
+        let selection = SelectedShop(linkedShop: shop)
+        let accountHash = AccountBindingStore.accountHash(for: owner)
+        guard binding.currentBinding == nil, !binding.hasPendingReplacementJournal,
+              shopsStore.selectedShop(accountHash: accountHash) == nil,
+              UserDefaults.standard.string(forKey: "mobile.shopContext.activeAccountHash.v1") == nil else {
+            throw LocalBackendError.contaminatedLocalScope
+        }
+        defer {
+            binding.clearBinding()
+            shopsStore.clear(accountHash: accountHash)
+            shopsStore.noteActiveAccount(nil)
+        }
+        shopsStore.noteActiveAccount(accountHash)
+        guard shopsStore.save(selection, accountHash: accountHash),
+              binding.saveBinding(accountHash: accountHash, storeIdentity: selection.localStoreIdentity) else {
+            throw LocalBackendError.contaminatedLocalScope
+        }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Task146-LocalCatalog-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let storeURL = directory.appendingPathComponent("catalog.store")
+        let container = try SyncStoreSchema.makeFileBackedContainer(at: storeURL)
+        let context = ModelContext(container)
+        let adapter = CatalogRemoteSupabaseAdapter(remote: transport)
+        if phase == "native-conflict" {
+            let path = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_CONFLICT_MARKERS"])
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            try await verifyNativeConflict(provider: provider, adapter: adapter, config: config,
+                owner: owner, context: context, storeIdentity: selection.localStoreIdentity, directory: directory)
+            return
+        }
+        if phase == "publish" || interrupted {
+            var faultControl: URL?
+            if interrupted {
+                let path = try XCTUnwrap(environment["TASK146_LOCAL_BACKEND_PROXY_MODE"])
+                guard try privateLocalFixtureData(path) == Data("forward".utf8) else {
+                    throw LocalBackendError.fixtureUnavailable
+                }
+                let control = URL(fileURLWithPath: path, isDirectory: false)
+                try setProxyMode("offline", at: control)
+                faultControl = control
+            }
+            let product = Product(barcode: "ECO1215-IOS-\(runID)", productName: "iOS cross-platform",
+                                  retailPrice: 12_345, stockQuantity: 12.375)
+            context.insert(product)
+            let pending = LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+                storeIdentity: selection.localStoreIdentity)
+            let change = try XCTUnwrap(try pending.recordProductChange(product: product, operation: .create,
+                origin: .manualCatalogSave, changedFields: ["barcode", "productName", "retailPrice", "stockQuantity"]))
+            try context.save()
+            let persisted = try XCTUnwrap(try ModelContext(container).fetch(FetchDescriptor<LocalPendingChange>()).first)
+            XCTAssertEqual(persisted.changeID, change.changeID)
+            XCTAssertEqual(persisted.status, .pending)
+            let push = CatalogPushService(modelContainer: container, remote: adapter)
+            if let faultControl {
+                try await verifyInterruptedCatalogPublish(
+                    push: push, adapter: adapter, storeURL: storeURL, barcode: product.barcode,
+                    changeID: change.changeID, control: faultControl, config: config
+                )
+                return
+            }
+            let result = try await push.pushPendingCatalog(ownerUserID: owner)
+            XCTAssertEqual(result.productCreates, 1)
+            let readbackContext = ModelContext(context.container)
+            let recorded = try readbackContext.fetch(FetchDescriptor<LocalPendingChange>())
+            XCTAssertEqual(recorded.map(\.status), [.acknowledged])
+            let retry = try await push.pushPendingCatalog(ownerUserID: owner)
+            XCTAssertEqual(retry.totalChanged, 0)
+            let rows = try await localBackendProduct(provider: provider, barcode: product.barcode, shopID: shop.shopID)
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows.first?.retailPrice, 12_345)
+            XCTAssertEqual(rows.first?.stockQuantity, 12.375)
+        } else {
+            let readsAdminUpdate = phase == "read-admin"
+            let productPrefix = readsAdminUpdate ? "ECO1215-IOS" : "ECO1215-ANDROID"
+            let rows = try await localBackendProduct(
+                provider: provider, barcode: "\(productPrefix)-\(runID)", shopID: shop.shopID
+            )
+            XCTAssertEqual(rows.count, 1)
+            let peer = try XCTUnwrap(rows.first)
+            let supplierID = try XCTUnwrap(peer.supplierID)
+            let categoryID = try XCTUnwrap(peer.categoryID)
+            let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner)
+            let catalog = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                // A new shop-scoped product can still reference mapped legacy lookups.
+                // Use the canonical lookup methods, which keep owner and shop checks.
+                let products = try await adapter.fetchCatalogByIDs(supplierIDs: [], categoryIDs: [], productIDs: [peer.id])
+                let suppliers = try await adapter.fetchSuppliersByIDs([supplierID])
+                let categories = try await adapter.fetchCategoriesByIDs([categoryID])
+                return RemoteSnapshot(suppliers: suppliers, categories: categories, products: products.products, prices: [])
+            }
+            let product = try XCTUnwrap(catalog.products.first)
+            XCTAssertEqual(catalog.suppliers.first?.id, peer.supplierID)
+            XCTAssertEqual(catalog.categories.first?.id, peer.categoryID)
+            let service = SupabasePullApplyService()
+            let plan = try service.prepareApplyPlan(
+                preview: makePreview(for: product, snapshot: catalog), context: context,
+                options: SupabasePullApplyOptions(applyStockQuantity: true, isCompleteRemoteSnapshot: false),
+                isAuthenticated: true,
+                accountGuard: SupabasePullApplyAccountGuard(currentUserID: owner, lastLinkedUserID: owner)
+            )
+            let result = try service.apply(plan: plan, context: context)
+            XCTAssertEqual(result.inserted, 1)
+            let local = try XCTUnwrap(try ModelContext(container).fetch(FetchDescriptor<Product>()).first)
+            XCTAssertEqual(local.productName, readsAdminUpdate ? "cross iOS updated via Admin" : "Android cross-platform")
+            XCTAssertEqual(local.retailPrice, readsAdminUpdate ? 6_751 : 8_711)
+            XCTAssertEqual(local.stockQuantity, readsAdminUpdate ? 8.375 : 4.125)
+            XCTAssertEqual(local.supplier?.remoteID, supplierID)
+            XCTAssertEqual(local.category?.remoteID, categoryID)
+        }
+    }
+
+    private struct NativeConflictMarker: Codable {
+        let productId: UUID
+        let updatedAt: String
+        let productName: String
+    }
+
+    private func verifyNativeConflict(provider: SupabaseClientProvider,
+        adapter: CatalogRemoteSupabaseAdapter, config: LocalBackendConfig,
+        owner: UUID, context: ModelContext, storeIdentity: LocalStoreIdentity, directory: URL) async throws {
+        let target = try XCTUnwrap(config.fixture.conflictProduct)
+        let shopID = config.fixture.shopId
+        let rows = try await localBackendProduct(provider: provider, barcode: target.barcode, shopID: shopID)
+        XCTAssertEqual(rows.count, 1)
+        let baseline = try XCTUnwrap(rows.first)
+        XCTAssertEqual(baseline.id, target.productId)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(baseline.updatedAt),
+                       SupabaseRemoteDateParser.parse(target.updatedAt))
+
+        let android = try await nativeConflictMarker("android-ready.json", in: directory)
+        XCTAssertEqual(android.productId, baseline.id)
+        XCTAssertEqual(android.productName, baseline.productName)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(android.updatedAt),
+                       SupabaseRemoteDateParser.parse(baseline.updatedAt))
+
+        let product = Product(barcode: baseline.barcode, remoteID: baseline.id,
+            remoteUpdatedAt: SupabaseRemoteDateParser.parse(baseline.updatedAt),
+            productName: baseline.productName, retailPrice: baseline.retailPrice, stockQuantity: baseline.stockQuantity)
+        context.insert(product)
+        let baselineFingerprint = LocalPendingChangeLogicalKey.productFingerprintHash(product)
+        let proposedName = "iOS conditional stale draft"
+        product.productName = proposedName
+        let pending = try XCTUnwrap(LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+            storeIdentity: storeIdentity).recordProductChange(product: product, operation: .update,
+                origin: .manualCatalogSave, changedFields: ["productName"], baselineFingerprintHash: baselineFingerprint))
+        try context.save()
+        let marker = NativeConflictMarker(productId: baseline.id, updatedAt: baseline.updatedAt,
+                                          productName: try XCTUnwrap(baseline.productName))
+        try JSONEncoder().encode(marker).write(to: directory.appendingPathComponent("ios-ready.json"), options: .atomic)
+
+        let winning = try await nativeConflictMarker("android-committed.json", in: directory)
+        XCTAssertEqual(winning.productId, baseline.id)
+        XCTAssertEqual(winning.productName, "Android conditional winner")
+        XCTAssertNotEqual(SupabaseRemoteDateParser.parse(winning.updatedAt),
+                          SupabaseRemoteDateParser.parse(baseline.updatedAt))
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner)
+        let stale = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+            try await adapter.updateProductConditionally(id: baseline.id, payload: .init(
+                barcode: nil, itemNumber: nil, productName: proposedName, secondProductName: nil,
+                purchasePrice: nil, retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil, deletedAt: nil
+            ), expectedVersion: .init(expectedUpdatedAt: baseline.updatedAt, expectedDeletedAt: nil),
+               changedFields: ["productName"])
+        }
+        XCTAssertTrue(stale.isEmpty)
+        let after = try await localBackendProduct(provider: provider, barcode: target.barcode, shopID: shopID)
+        XCTAssertEqual(after.count, 1)
+        let current = try XCTUnwrap(after.first)
+        XCTAssertEqual(current.id, winning.productId)
+        XCTAssertEqual(current.productName, winning.productName)
+        XCTAssertEqual(SupabaseRemoteDateParser.parse(current.updatedAt),
+                       SupabaseRemoteDateParser.parse(winning.updatedAt))
+        XCTAssertEqual(current.retailPrice, baseline.retailPrice)
+        XCTAssertEqual(current.stockQuantity, baseline.stockQuantity)
+        let readBack = ModelContext(context.container)
+        let local = try XCTUnwrap(try readBack.fetch(FetchDescriptor<Product>()).first)
+        let stored = try XCTUnwrap(try readBack.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(local.productName, proposedName)
+        XCTAssertEqual(stored.changeID, pending.changeID)
+        XCTAssertEqual(stored.status, .pending)
+        XCTAssertEqual(Task126ConflictResolver.resolve(localChangedFields: ["productName"],
+            remoteChangedFields: ["productName"]), .review(reason: .sameField))
+        let data = try JSONSerialization.data(withJSONObject: [
+            "productId": current.id.uuidString.lowercased(), "attemptedUpdatedAt": baseline.updatedAt,
+            "updatedAt": current.updatedAt, "productName": current.productName, "affectedRows": stale.count])
+        try data.write(to: directory.appendingPathComponent("ios-rejected.json"), options: .atomic)
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "TASK146 native conflict iOS readback"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func nativeConflictMarker(_ filename: String, in directory: URL) async throws -> NativeConflictMarker {
+        let path = directory.appendingPathComponent(filename)
+        // The window synchronizes the two test runners, independent of the app performance gates.
+        for _ in 0..<480 {
+            if let data = try? Data(contentsOf: path) {
+                return try JSONDecoder().decode(NativeConflictMarker.self, from: data)
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw LocalBackendError.fixtureUnavailable
+    }
+
+    private func localBackendProvider(config: LocalBackendConfig, endpoint: URL) async throws
+        -> (SupabaseClientProvider, UUID) {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = 8
+        sessionConfig.timeoutIntervalForResource = 20
+        let provider = SupabaseClientProvider(
+            config: SupabaseConfig(projectURL: endpoint, publishableKey: config.publishableKey,
+                                  productImageAPIBaseURL: nil),
+            authStorage: LocalBackendAuthStorage(), session: URLSession(configuration: sessionConfig),
+            autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry()
+        )
+        let session: Session
+        do {
+            session = try await provider.client.auth.signIn(email: config.credentials.email,
+                                                            password: config.credentials.password)
+        } catch {
+            throw LocalBackendError.authenticationFailed
+        }
+        guard session.user.id == config.fixture.ownerId, !session.isExpired else {
+            throw LocalBackendError.authenticationFailed
+        }
+        return (provider, session.user.id)
+    }
+
+    private func setProxyMode(_ mode: String, at path: URL) throws {
+        try Data(mode.utf8).write(to: path, options: .atomic)
+    }
+
+    private func verifyInterruptedCatalogPublish(
+        push: CatalogPushService, adapter: CatalogRemoteSupabaseAdapter, storeURL: URL,
+        barcode: String, changeID: String, control: URL, config: LocalBackendConfig
+    ) async throws {
+        let (observer, owner) = try await localBackendProvider(config: config, endpoint: config.apiUrl)
+        let shopID = config.fixture.shopId
+
+        try await requireCatalogNetworkFailure(push, owner: owner)
+        let missingBeforeCommit = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertTrue(missingBeforeCommit.isEmpty)
+
+        try setProxyMode("drop-ack", at: control)
+        try await requireCatalogNetworkFailure(push, owner: owner)
+        let afterLostACK = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertEqual(afterLostACK.count, 1)
+        let committed = try XCTUnwrap(afterLostACK.first)
+        XCTAssertEqual(committed.retailPrice, 12_345)
+        XCTAssertEqual(committed.stockQuantity, 12.375)
+
+        // Recreate the persistence container and push service from the same
+        // file before recovery. The first and second outages keep it pending.
+        let reopened = try SyncStoreSchema.makeFileBackedContainer(at: storeURL)
+        let resumed = CatalogPushService(modelContainer: reopened, remote: adapter)
+        try setProxyMode("offline", at: control)
+        try await requireCatalogNetworkFailure(resumed, owner: owner)
+        let pending = try XCTUnwrap(try ModelContext(reopened).fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(pending.changeID, changeID)
+        XCTAssertEqual(pending.status, .pending)
+
+        try setProxyMode("forward", at: control)
+        let recovery = try await resumed.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(recovery.productCreates, 1)
+        let persisted = ModelContext(reopened)
+        let acknowledged = try XCTUnwrap(try persisted.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        XCTAssertEqual(acknowledged.changeID, changeID)
+        XCTAssertEqual(acknowledged.status, .acknowledged)
+        let record = try XCTUnwrap(try persisted.fetch(FetchDescriptor<Product>()).first)
+        XCTAssertEqual(record.remoteID, committed.id)
+        let replay = try await resumed.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(replay.totalChanged, 0)
+        let final = try await localBackendProduct(provider: observer, barcode: barcode, shopID: shopID)
+        XCTAssertEqual(final.map(\.id), [committed.id])
+        XCTAssertEqual(final.first?.retailPrice, committed.retailPrice)
+        XCTAssertEqual(final.first?.stockQuantity, committed.stockQuantity)
+        let detail = XCTAttachment(string: "barcode=\(barcode) productID=\(committed.id.uuidString.lowercased()) pendingBeforeRecovery=true replayChanges=\(replay.totalChanged)")
+        detail.name = "TASK146 real backend catalog interruption readback"
+        detail.lifetime = .keepAlways
+        add(detail)
+    }
+
+    private func requireCatalogNetworkFailure(_ push: CatalogPushService, owner: UUID) async throws {
+        do {
+            _ = try await push.pushPendingCatalog(ownerUserID: owner)
+            XCTFail("The interrupted connection must not acknowledge the pending catalog write.")
+        } catch SupabaseTransportClientError.networkError {
+            // Expected from the local TCP proxy. The original SDK and adapter remain in use.
+        }
+    }
+
+    private func privateLocalFixtureData(_ path: String) throws -> Data {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600 else {
+            throw LocalBackendError.fixtureUnavailable
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private func localBackendProduct(provider: SupabaseClientProvider,
+                                     barcode: String, shopID: UUID) async throws -> [RemoteInventoryProductRow] {
+        try await provider.client.from("inventory_products").select(CatalogRemoteSupabaseAdapter.productColumns)
+            .eq("shop_id", value: shopID.uuidString).eq("barcode", value: barcode)
+            .is("deleted_at", value: nil).limit(2).execute().value
+    }
+}
+
+nonisolated private final class LocalBackendAuthStorage: AuthLocalStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data] = [:]
+
+    func store(key: String, value: Data) throws { lock.withLock { values[key] = value } }
+    func retrieve(key: String) throws -> Data? { lock.withLock { values[key] } }
+    func remove(key: String) throws { _ = lock.withLock { values.removeValue(forKey: key) } }
+}
+
 private extension Int {
     var padded2: String { String(format: "%02d", self) }
     var padded3: String { String(format: "%03d", self) }

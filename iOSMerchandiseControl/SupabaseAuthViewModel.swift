@@ -15,6 +15,7 @@ final class SupabaseAuthViewModel: ObservableObject {
 
     @Published private(set) var state: State
     @Published private(set) var sessionInfo: SupabaseAuthSessionInfo?
+    @Published private(set) var hasResolvedInitialSession: Bool
 
     private let authService: SupabaseAuthService?
     private let shopDeviceRegistrationService: ShopDeviceRegistrationService?
@@ -38,6 +39,8 @@ final class SupabaseAuthViewModel: ObservableObject {
         self.authService = authService
         self.shopDeviceRegistrationService = shopDeviceRegistrationService
         self.sessionInfo = initialSessionInfo
+        self.hasResolvedInitialSession = authService == nil || initialError != nil
+            || (initialSessionInfo.map { !$0.isExpired } ?? false)
 
         if authService == nil {
             self.state = .unconfigured
@@ -74,6 +77,18 @@ final class SupabaseAuthViewModel: ObservableObject {
         case .unconfigured, .signedOut, .signedIn, .failed:
             return false
         }
+    }
+
+    /// Presentation only. Cloud and local authority still use their existing gates.
+    var requiresSignInForPresentation: Bool {
+        hasResolvedInitialSession && sessionInfo == nil && localMutationOwnerUserID == nil
+            && canSignIn && !isTransitioning
+    }
+
+    var isRestoringSessionForPresentation: Bool { !hasResolvedInitialSession }
+
+    var isSessionTemporarilyUnavailableForPresentation: Bool {
+        hasResolvedInitialSession && localMutationOwnerUserID != nil && !isSignedIn && !isTransitioning
     }
 
     var canSignIn: Bool {
@@ -156,6 +171,7 @@ final class SupabaseAuthViewModel: ObservableObject {
                 let info = result.info
                 sessionInfo = info
                 rememberLocalIdentity(info)
+                hasResolvedInitialSession = true
                 state = info.isExpired ? .signedOut : .signedIn
                 if !info.isExpired {
                     registerShopDeviceIfReady(reason: "auth_sign_in")
@@ -183,6 +199,7 @@ final class SupabaseAuthViewModel: ObservableObject {
                 let info = result.info
                 sessionInfo = info
                 rememberLocalIdentity(info)
+                hasResolvedInitialSession = true
                 state = info.isExpired ? .signedOut : .signedIn
                 if !info.isExpired {
                     registerShopDeviceIfReady(reason: "auth_sign_in_wechat")
@@ -209,6 +226,7 @@ final class SupabaseAuthViewModel: ObservableObject {
                 guard authOperationID == operationID, authService.authGeneration == generation else { return }
                 localIdentity = nil
                 sessionInfo = nil
+                hasResolvedInitialSession = true
                 state = .signedOut
             } catch let failure as SupabaseAuthOperationFailure {
                 guard authOperationID == operationID, authService.authGeneration == failure.generation else { return }
@@ -246,10 +264,16 @@ final class SupabaseAuthViewModel: ObservableObject {
             guard let failure = authService?.reauthenticationFailure(generation: change.generation) else { return }
             localIdentity = nil
             sessionInfo = nil
+            hasResolvedInitialSession = true
             state = .failed(failure)
             return
         }
         guard authService?.acceptsAuthEvent(change) == true else { return }
+        switch change.event {
+        case .initialSession, .tokenRefreshed, .signedIn, .signedOut:
+            if !hasResolvedInitialSession { hasResolvedInitialSession = true }
+        case .other, .reauthenticationRequired: break
+        }
         switch change.event {
         case .initialSession(let info), .tokenRefreshed(let info), .other(let info):
             if let info, hasUnchangedAcceptedSession(info) {
@@ -291,6 +315,7 @@ final class SupabaseAuthViewModel: ObservableObject {
                   authService.acceptsAuthGeneration(failure.generation) else { return }
             sessionInfo = currentSession
             rememberLocalIdentity(currentSession)
+            hasResolvedInitialSession = true
             state = .signedIn
             registerShopDeviceIfReady(reason: "auth_recovered")
             return

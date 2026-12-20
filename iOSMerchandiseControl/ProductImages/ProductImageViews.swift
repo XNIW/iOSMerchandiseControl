@@ -5,59 +5,82 @@ import UniformTypeIdentifiers
 import UIKit
 
 struct ProductImageRemoteView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @EnvironmentObject private var store: ProductImageStore
-
     let scope: ProductImageScope?
     let productID: UUID?
     let versionID: UUID?
     let variant: ProductImageVariant
 
-    private var reference: ProductImageReference? {
-        guard let scope, let productID, let versionID else { return nil }
-        return ProductImageReference(
-            scope: scope,
-            productID: productID,
-            versionID: versionID,
-            variant: variant
-        )
-    }
-
-    private var thumbnailReference: ProductImageReference? {
-        guard variant == .main, let reference else { return nil }
-        return ProductImageReference(
-            scope: reference.scope,
-            productID: reference.productID,
-            versionID: reference.versionID,
-            variant: .thumb
-        )
-    }
-
-    private var displayedReference: ProductImageReference? {
-        guard let reference else { return nil }
-        if store.image(for: reference) != nil {
-            return reference
+    @ViewBuilder
+    var body: some View {
+        if let scope, let productID, let versionID {
+            ReferencedProductImageView(reference: ProductImageReference(scope: scope,
+                productID: productID, versionID: versionID, variant: variant))
+        } else {
+            ProductImageSurface { ProductImagePlaceholder() }
+                .accessibilityLabel(Text(L(versionID == nil ? "product.image.placeholder" : "product.image.preview")))
+                .accessibilityValue(Text(L("product.image.state.empty")))
+                .accessibilityIdentifier("product.image.\(variant.rawValue)")
         }
-        if let thumbnailReference, store.image(for: thumbnailReference) != nil {
-            return thumbnailReference
-        }
-        return nil
     }
+}
+
+private struct ProductImagePlaceholder: View {
+    var body: some View {
+        Image(systemName: "photo")
+            .font(.title2)
+            .foregroundStyle(.secondary)
+    }
+}
+
+private struct ProductImageSurface<Content: View>: View {
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(.quaternary)
+            content()
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(.quaternary, lineWidth: 1)
+        }
+    }
+}
 
-            if let displayedReference,
-               let image = store.image(for: displayedReference) {
+// A product without a complete image reference has no image-store work or
+// observation to mount. A valid reference owns the existing loading, retry,
+// cache and cancellation behavior for its lifetime.
+private struct ReferencedProductImageView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var store: ProductImageStore
+    let reference: ProductImageReference
+
+    private var variant: ProductImageVariant { reference.variant }
+
+    private var thumbnailReference: ProductImageReference? {
+        guard variant == .main else { return nil }
+        return ProductImageReference(scope: reference.scope, productID: reference.productID,
+            versionID: reference.versionID, variant: .thumb)
+    }
+
+    private var displayedReference: ProductImageReference? {
+        if store.image(for: reference) != nil { return reference }
+        if let thumbnailReference, store.image(for: thumbnailReference) != nil { return thumbnailReference }
+        return nil
+    }
+
+    var body: some View {
+        ProductImageSurface {
+            if let displayedReference, let image = store.image(for: displayedReference) {
                 renderedImage(image)
                     .id(displayedReference.variant)
                     .transition(.opacity)
             } else if isLoading {
                 ProgressView()
                     .controlSize(.small)
-            } else if let reference, store.didFail(reference) {
+            } else if store.didFail(reference) {
                 Button {
                     Task { await store.load(reference) }
                 } label: {
@@ -68,47 +91,30 @@ struct ProductImageRemoteView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(L("product.image.retry_read")))
             } else {
-                Image(systemName: "photo")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
+                ProductImagePlaceholder()
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(.quaternary, lineWidth: 1)
-        }
         .overlay(alignment: .bottomTrailing) {
-            if let reference,
-               displayedReference != nil,
-               store.didFail(reference) {
+            if displayedReference != nil, store.didFail(reference) {
                 retryButton(reference)
                     .padding(8)
             }
         }
         .task(id: reference) {
-            guard let reference else { return }
             if variant == .main {
-                await store.loadProgressively(
-                    scope: reference.scope,
-                    productID: reference.productID,
-                    versionID: reference.versionID
-                )
+                await store.loadProgressively(scope: reference.scope, productID: reference.productID,
+                    versionID: reference.versionID)
             } else {
                 await store.load(reference)
             }
         }
-        .animation(
-            reduceMotion ? nil : .easeOut(duration: 0.18),
-            value: displayedReference?.variant
-        )
-        .accessibilityLabel(Text(L(versionID == nil ? "product.image.placeholder" : "product.image.preview")))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: displayedReference?.variant)
+        .accessibilityLabel(Text(L("product.image.preview")))
         .accessibilityValue(Text(L(accessibilityStateKey)))
         .accessibilityIdentifier("product.image.\(variant.rawValue)")
     }
 
     private var accessibilityStateKey: String {
-        guard let reference else { return "product.image.state.empty" }
         if isLoading { return "product.image.state.loading" }
         if store.didFail(reference) { return "product.image.state.error" }
         if let displayedReference {
@@ -120,7 +126,6 @@ struct ProductImageRemoteView: View {
     }
 
     private var isLoading: Bool {
-        guard let reference else { return false }
         if store.isLoading(reference) { return true }
         if let thumbnailReference, store.isLoading(thumbnailReference) { return true }
         return false
@@ -143,11 +148,8 @@ struct ProductImageRemoteView: View {
         Button {
             Task {
                 if variant == .main {
-                    await store.loadProgressively(
-                        scope: reference.scope,
-                        productID: reference.productID,
-                        versionID: reference.versionID
-                    )
+                    await store.loadProgressively(scope: reference.scope, productID: reference.productID,
+                        versionID: reference.versionID)
                 } else {
                     await store.load(reference)
                 }
