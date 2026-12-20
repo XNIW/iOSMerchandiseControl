@@ -7661,6 +7661,10 @@ extension LocalAvailabilityRootUITests {
                     let tabStart = ProcessInfo.processInfo.systemUptime
                     let tabDeadline = tabStart + 5
                     let coordinateIdentifier = cycles == 30 ? coordinateDrivenTabs[tab] : nil
+                    // The short Options case uses the ordinary native element tap.
+                    // Read its selection from the unique current tab bar so the
+                    // large Options form cannot delay the AX selected query.
+                    let selectionIdentifier = coordinateIdentifier ?? (tab == "Options" ? "gearshape" : nil)
                     let tabBar = app.tabBars.element
                     let buttons = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", tab))
                     func currentTabButton() -> XCUIElement {
@@ -7681,11 +7685,8 @@ extension LocalAvailabilityRootUITests {
                         return (target?.button, target?.offset)
                     }
                     func currentTabIsSelected() -> Bool {
-                        guard let coordinateIdentifier else { return currentTabButton().isSelected }
-                        // The coordinate driver already validates the exact native
-                        // bar subtree. Use a fresh instance of that same proof after
-                        // the tap, without resolving the entire selected Form.
-                        return nativeTabTarget(label: tab, identifier: coordinateIdentifier,
+                        guard let selectionIdentifier else { return currentTabButton().isSelected }
+                        return nativeTabTarget(label: tab, identifier: selectionIdentifier,
                             in: tabBar)?.button.isSelected == true
                     }
                     // Presence and the pre-tap selected flag come from one
@@ -7734,7 +7735,7 @@ extension LocalAvailabilityRootUITests {
                     }
                     // Root recreation may replace the bar after tap returns.
                     // Keep the original fresh selected flag and same total5s.
-                    diagnostic["postTapSelectionDriver"] = coordinateIdentifier == nil
+                    diagnostic["postTapSelectionDriver"] = selectionIdentifier == nil
                         ? "native-element-selected" : "unique-native-tab-bar-snapshot-selected"
                     diagnostic["postTapSelectedQueryStarted"] = ProcessInfo.processInfo.systemUptime
                     var selected = currentTabIsSelected()
