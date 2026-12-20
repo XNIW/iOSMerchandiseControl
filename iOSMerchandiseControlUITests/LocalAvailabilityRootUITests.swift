@@ -4253,6 +4253,65 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         for fact in expected { XCTAssertTrue(readback.contains(fact), "Missing actual controlled replay fact: \(fact)") }
     }
 
+    private func relatedInputFullyVisible(field: CGRect, viewport: CGRect, toolbar: CGRect,
+                                          keyboard: CGRect?, accessories: [CGRect]) -> Bool {
+        let obstructions = [keyboard].compactMap { $0 } + accessories
+        let frames = [field, viewport, toolbar] + obstructions
+        guard frames.allSatisfy({ frame in
+            frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+        }), viewport.contains(field), field.minY >= toolbar.maxY else { return false }
+        return obstructions.allSatisfy { field.maxY <= $0.minY }
+    }
+
+    private struct RelatedInputViewport {
+        let field: CGRect
+        let viewport: CGRect
+        let toolbar: CGRect
+        let keyboard: CGRect?
+        let accessories: [CGRect]
+    }
+
+    private func observeRelatedInputViewport(label: String) -> RelatedInputViewport? {
+        guard let root = try? app.snapshot(), root.elementType == .application else { return nil }
+        let frames = readinessFrames(from: root, target: .label(label), includeRelatedGeometry: true)
+        guard frames.complete, frames.fieldCount == 1, frames.keyboardCount <= 1,
+              frames.relatedSaveButtons.count == 1, let toolbar = frames.relatedSaveButtons.first else { return nil }
+        return RelatedInputViewport(field: frames.field, viewport: root.frame, toolbar: toolbar,
+            keyboard: frames.keyboardCount == 1 ? frames.keyboard : nil, accessories: frames.relatedKeyboardAccessories)
+    }
+
+    private func relatedInputFullyVisible(_ observation: RelatedInputViewport) -> Bool {
+        relatedInputFullyVisible(field: observation.field, viewport: observation.viewport,
+            toolbar: observation.toolbar, keyboard: observation.keyboard, accessories: observation.accessories)
+    }
+
+    func testRelationEditorVisibilityRejectsKeyboardAccessoryClipping() {
+        // Captured native Category field and keyboard/prediction strip from the
+        // failed real tap. The keyboard's own AX frame excludes the accessory.
+        let viewport = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let toolbar = CGRect(x: 307.7, y: 67, width: 62.3, height: 36)
+        let keyboard = CGRect(x: 0, y: 553, width: 390, height: 233)
+        let predictions = CGRect(x: 0, y: 509, width: 390, height: 44)
+        let category = CGRect(x: 32, y: 506.7, width: 326, height: 22)
+        XCTAssertTrue(viewport.contains(category) && !keyboard.intersects(category))
+        XCTAssertFalse(relatedInputFullyVisible(field: category, viewport: viewport, toolbar: toolbar,
+                                                keyboard: keyboard, accessories: [predictions]))
+        let revealed = CGRect(x: 32, y: 420, width: 326, height: 22)
+        XCTAssertTrue(relatedInputFullyVisible(field: revealed, viewport: viewport, toolbar: toolbar,
+                                               keyboard: keyboard, accessories: [predictions]))
+        XCTAssertTrue(relatedInputFullyVisible(field: category, viewport: viewport, toolbar: toolbar,
+                                               keyboard: nil, accessories: []))
+        let invalid = [CGRect(x: 32, y: 96, width: 326, height: 22),
+                       CGRect(x: 32, y: 560, width: 326, height: 22),
+                       CGRect(x: 32, y: 430, width: 0, height: 22),
+                       CGRect(x: 380, y: 420, width: 326, height: 22),
+                       CGRect(x: 32, y: 790, width: 326, height: 22)]
+        for frame in invalid {
+            XCTAssertFalse(relatedInputFullyVisible(field: frame, viewport: viewport, toolbar: toolbar,
+                                                    keyboard: keyboard, accessories: [predictions]))
+        }
+    }
+
     func testSaveWithNewSupplierAndCategoryKeepsPublicPendingAndOwnACKFeedback() {
         app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_RELATED_SAVE"] = "1"
         app.launch()
@@ -4264,23 +4323,40 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         replaceText(in: name, with: "Saved before network release")
         for (label, value) in [("Supplier name", "New related supplier"), ("Category name", "New related category")] {
             let field = app.textFields[label]
-            for _ in 0..<4 where !field.isHittable {
+            var observation = observeRelatedInputViewport(label: label)
+            var pans = 0
+            for _ in 0..<4 {
+                if let observation, relatedInputFullyVisible(observation), field.isHittable { break }
                 // Drag the Form's margin, not a TextField or keyboard key.
-                // Reverse direction if the preceding drag moved it above the toolbar.
-                let aboveToolbar = field.exists && field.frame.maxY < app.buttons["Save"].frame.maxY
+                // A partially clipped field can report isHittable even when the
+                // keyboard's prediction strip covers its activation region.
+                let aboveToolbar = observation.map { $0.field.minY < $0.toolbar.maxY }
+                    ?? (field.exists && field.frame.maxY < app.buttons["Save"].frame.maxY)
                 let startY = aboveToolbar ? 0.30 : 0.55
                 let endY = aboveToolbar ? 0.55 : 0.30
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: startY))
                     .press(forDuration: 0, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: endY)),
                            withVelocity: .slow, thenHoldForDuration: 0.2)
+                pans += 1
+                observation = observeRelatedInputViewport(label: label)
             }
-            if !field.isHittable {
+            let exists = field.waitForExistence(timeout: 5)
+            let final = observeRelatedInputViewport(label: label)
+            let fullyVisible = final.map { relatedInputFullyVisible($0) } ?? false
+            let hittable = fullyVisible && field.isHittable
+            if !exists || !hittable {
                 let input = XCTAttachment(screenshot: app.screenshot())
                 input.name = "Task144 relation input setup: \(label)"; input.lifetime = .keepAlways; add(input)
                 let hierarchy = XCTAttachment(string: app.debugDescription)
                 hierarchy.name = "Task144 relation input native hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
             }
-            XCTAssertTrue(field.waitForExistence(timeout: 5)); XCTAssertTrue(field.isHittable)
+            XCTAssertTrue(exists)
+            XCTAssertTrue(fullyVisible && hittable, "The entire native relation field must be above the keyboard and accessory strip before tap")
+            if let final {
+                let geometry = XCTAttachment(string: "field=\(label); pans=\(pans); frame=\(final.field); viewport=\(final.viewport); toolbar=\(final.toolbar); keyboard=\(String(describing: final.keyboard)); accessories=\(final.accessories); fullyVisible=\(fullyVisible); hittable=\(hittable)")
+                geometry.name = "Task144 relation input complete native viewport: \(label)"
+                geometry.lifetime = .keepAlways; add(geometry)
+            }
             field.tap()
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
             field.typeText(value)
@@ -4952,18 +5028,21 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         case label(String)
     }
 
-    private func readinessFrames(from root: XCUIElementSnapshot, target: TextFieldReadinessTarget) ->
+    private func readinessFrames(from root: XCUIElementSnapshot, target: TextFieldReadinessTarget,
+                                 includeRelatedGeometry: Bool = false) ->
         (field: CGRect, keyboard: CGRect, fieldCount: Int, keyboardCount: Int, complete: Bool,
-         nativeField: XCUIElementSnapshot?) {
+         nativeField: XCUIElementSnapshot?, relatedKeyboardAccessories: [CGRect], relatedSaveButtons: [CGRect]) {
         var pending = [root]
         var fieldFrames: [CGRect] = []
         var keyboardFrames: [CGRect] = []
+        var relatedKeyboardAccessories: [CGRect] = []
+        var relatedSaveButtons: [CGRect] = []
         var nativeField: XCUIElementSnapshot?
         var visited = 0
         while let node = pending.popLast() {
             visited += 1
             guard visited <= 1_024 else {
-                return (.zero, .zero, fieldFrames.count, keyboardFrames.count, false, nil)
+                return (.zero, .zero, fieldFrames.count, keyboardFrames.count, false, nil, [], [])
             }
             if node.elementType == .textField {
                 let matchesTarget: Bool
@@ -4977,11 +5056,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
             }
             if node.elementType == .keyboard { keyboardFrames.append(node.frame) }
+            if includeRelatedGeometry {
+                // The system can expose the predictive input strip as a sibling
+                // Other element rather than include it in the Keyboard frame.
+                if node.elementType == .other && node.label == "Typing Predictions" {
+                    relatedKeyboardAccessories.append(node.frame)
+                }
+                if node.elementType == .button && node.label == "Save" { relatedSaveButtons.append(node.frame) }
+            }
             pending.append(contentsOf: node.children)
         }
         return (fieldFrames.first ?? .zero, keyboardFrames.first ?? .zero,
                 fieldFrames.count, keyboardFrames.count, true,
-                fieldFrames.count == 1 ? nativeField : nil)
+                fieldFrames.count == 1 ? nativeField : nil, relatedKeyboardAccessories, relatedSaveButtons)
     }
 
     private func replaceText(in field: XCUIElement, with value: String,
