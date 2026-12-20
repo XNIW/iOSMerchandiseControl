@@ -6959,7 +6959,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             do { try t18EmitResult(groupID: groupID, failure: failure, cells: cells) }
             catch { print("TASK145_T18_RESULT_ENCODING_FAILURE " + groupID) }
             if app.state != .notRunning {
-                if (state == "idle" && failure?.hasSuffix("-tab-not-selected") == true)
+                if ((state == "idle" || state == "action") && failure?.hasSuffix("-tab-not-selected") == true)
                     || (state == "recovery" && failure == "inventory-tab-not-selected") {
                     let native = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
                     if let raw = native.value as? String, raw.utf8.count <= 8192 {

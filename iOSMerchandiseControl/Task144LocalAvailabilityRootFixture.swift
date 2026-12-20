@@ -655,7 +655,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     let shopContextStore: ShopContextStore
     let stateStore: SyncStateStore
     private let usesT18AutomaticHeldRecovery: Bool
-    private let observesT18IdleTabTransitions: Bool
+    private let observesT18TabTransitions: Bool
     private let observesT18OSOffline: Bool
     private var t18OSPathObserver: AutomaticSyncNetworkReachabilityObserver?
     private var t18OSPathSequence = 0
@@ -823,8 +823,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         namespace = runID
         emptyBootstrap = ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_EMPTY_BOOTSTRAP"] == "1"
         let t18Environment = ProcessInfo.processInfo.environment
-        observesT18IdleTabTransitions = t18Environment["TASK145_T18_OBSERVATION"] == "1"
-            && t18Environment["TASK145_SCOPE_INCREMENTAL_UI"] == "healthy-incremental"
+        observesT18TabTransitions = t18Environment["TASK145_T18_OBSERVATION"] == "1"
+            && ["healthy-incremental", "membership-refusal"].contains(t18Environment["TASK145_SCOPE_INCREMENTAL_UI"] ?? "")
         // This requests observation only; it never supplies a connectivity result.
         observesT18OSOffline = t18Environment["TASK145_T18_OBSERVATION"] == "1"
             && t18Environment["TASK146_T18_OS_OFFLINE"] == "1"
@@ -1403,7 +1403,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
 
     // TASK145_T18_INSERT_BEGIN passive-snapshot
     func recordT18TabTransition(_ stage: String, tab: Int, currentTab: Int, presentationID: String) {
-        guard usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions else { return }
+        guard usesT18AutomaticHeldRecovery || observesT18TabTransitions else { return }
         guard t18TabTransitions.count < 24 else {
             t18DroppedTabTransitions += 1
             return
@@ -1477,7 +1477,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         result["journalPresent"] = journalPresent
         result["journalPhase"] = journal?.phase.rawValue ?? "none"
         result["heldPage"] = facts.contains("task144.controlled.held") && transport.holdsProducts && !transport.isReleased
-        if usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions {
+        if usesT18AutomaticHeldRecovery || observesT18TabTransitions {
             result["tabTransitions"] = t18TabTransitions
             result["droppedTabTransitions"] = t18DroppedTabTransitions
         }
