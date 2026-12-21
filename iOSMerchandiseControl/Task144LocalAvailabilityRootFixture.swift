@@ -1915,10 +1915,15 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                         // root after its normal startup has already replayed A.
                         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
                         restartControl?.qualifiedReopen = try encoder.encode(restartControl!.state)
+                        // A terminal ledger was already checked above. A second
+                        // scan at root mount cannot witness the new wake. Only
+                        // the current runtime callback can qualify it again.
+                        let terminalSetup = isT19TerminalSetup
+                        if terminalSetup { refreshAutomaticObservation() }
                         transport.release()
                         hasStarted = true
                         isPreparedForRoot = true
-                        startRestartObservation()
+                        if !terminalSetup { startRestartObservation() }
                         return
                     }
                     if let domainControl {
@@ -3202,7 +3207,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             self?.recordAutomaticReadback(action: action, result: result, presentationID: lease?.presentationID, invocationID: invocationID)
         }
 // TASK145_T19_INSERT_BEGIN runtime-observer
-        observed.t19Begin = { [weak self] action, source in self?.t19Control?.begin(action: Self.actionKind(action), source: source.rawValue) }
+        observed.t19Begin = { [weak self] action, source in
+            guard let self else { return }
+            if self.isT19TerminalSetup {
+                NSLog("T19 restart wake source=%@ current=%d uptime=%.6f", source.rawValue,
+                      lease?.presentationID == self.controller.presentationID, ProcessInfo.processInfo.systemUptime)
+            }
+            self.t19Control?.begin(action: Self.actionKind(action), source: source.rawValue)
+        }
         observed.t19Observe = { [weak self] action, source, result in self?.t19Observe(action: action, source: source, result: result) }
 
 // TASK145_T19_INSERT_END runtime-observer
@@ -3304,12 +3316,13 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 facts.insert("task145.save-b.terminal-reopened-no-resend")
             } catch { recordSetupFailure(error, stage: .automaticTerminal) }
         }
+        var signalTerminalSetup = false
         if restartControl != nil, facts.contains("task145.restart.terminal-reopen-qualified"),
            presentationID == controller.presentationID, result.errorCode == nil,
            result.status == .success || result.status == .noWork {
             do {
                 guard try restartReadback() else { throw SyncStoreGenerationError.activationReadBackFailed }
-                facts.insert("task145.restart.terminal-reopened-no-resend")
+                signalTerminalSetup = facts.insert("task145.restart.terminal-reopened-no-resend").inserted && isT19TerminalSetup
             } catch { recordSetupFailure(error, stage: .automaticTerminal) }
         }
         if domainControl != nil, facts.contains("task145.domain.terminal-reopen-qualified"),
@@ -3324,6 +3337,15 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             automaticCompletionObservations.append(lastAutomaticResult + ".http-entries.\(catalogRemote.attemptCount)")
         }
         refreshAutomaticObservation()
+        if signalTerminalSetup {
+            // Wake the runner only after publishing the verified readback.
+            // This signal carries no result and never initiates sync.
+            let name = "com.niwcyber.t19.restart.\(namespace.uuidString.lowercased())"
+            NSLog("T19 restart callback status=%@ readback=verified uptime=%.6f",
+                  result.status.rawValue, ProcessInfo.processInfo.systemUptime)
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(name as CFString), nil, nil, true)
+        }
     }
 
 // TASK145_T14_INSERT_BEGIN passive-runtime-values
@@ -5439,6 +5461,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
         try Task126OwnerStoreGate.revalidateAutomaticScope(scope)
         return bytes
+    }
+
+    private var isT19TerminalSetup: Bool {
+        t19Control?.mode == "cycles" && t19Control?.collecting == false
+            && facts.contains("task145.restart.terminal-reopen-qualified")
     }
 
     private func startRestartObservation() {

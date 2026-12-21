@@ -3382,10 +3382,32 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         if collectRepeatedMaterialAtTerminalReopen {
             app.launchEnvironment["TASK145_T19_STAGE"] = "collect"
         }
-        app.launch()
-        try awaitRestartFact("terminal-reopened-no-resend", timeout: 40)
+        if app.launchEnvironment["TASK145_T19_UI"] == "cycles" {
+            // Register before launch so even a fast terminal callback is observed.
+            // An AX request during cold root construction has its own 30 s
+            // main-loop timeout. Charge both the signal and the original UI
+            // assertion to the same 40 s budget. Neither proves the ledger.
+            let published = XCTDarwinNotificationExpectation(notificationName: "com.niwcyber.t19.restart.\(runID)")
+            app.launch()
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = XCTWaiter.wait(for: [published], timeout: 40)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            guard result == .completed, elapsed < 40 else {
+                captureControlledAutomaticReadback()
+                throw NSError(domain: "Task145Restart", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Terminal callback missing or late after \(elapsed)s (\(result))"])
+            }
+            try awaitRestartFact("terminal-reopened-no-resend", timeout: 40 - elapsed)
+            let total = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertLessThanOrEqual(total, 40)
+            print("T19 restart signalSeconds=\(elapsed) nativeFactSeconds=\(total - elapsed) totalSeconds=\(total)")
+        } else {
+            app.launch()
+            try awaitRestartFact("terminal-reopened-no-resend", timeout: 40)
+        }
         let final = try restartLedgerAttachment("terminal reopen and successful normal wake without resend")
         XCTAssertNotEqual(terminal.pid, final.pid)
+        XCTAssertEqual(terminal.bytes, final.qualification, "Terminal ledger must match before the normal wake")
         XCTAssertEqual(terminal.bytes, final.bytes,
                        "Normal terminal wake must not create a business request, duplicate row or event RPC replay")
     }
