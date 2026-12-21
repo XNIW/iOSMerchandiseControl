@@ -1663,6 +1663,15 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         try control.note("c3-preparation-boundary", ["stage": stage])
     }
 
+    private var preparesT18Action: Bool {
+        observesT18TabTransitions && seq6Control?.state.scenario == .membershipRefusal
+    }
+
+    private func recordT18ActionPreparation(_ phase: String) {
+        guard preparesT18Action else { return }
+        NSLog("TASK146_T18_ACTION phase.%@ uptime_ns.%llu", phase, DispatchTime.now().uptimeNanoseconds)
+    }
+
     func prepareIfNeeded() {
         guard !hasPreparationStarted else { return }
         let cacheManifest = independentDomainPhase == .cache ? controller.activeManifest : nil
@@ -1678,6 +1687,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             ? "task144.controlled.content-size.accessibility-xxxl"
             : "task144.controlled.content-size.other")
         hasPreparationStarted = true
+        recordT18ActionPreparation("start")
         if observesT18OSOffline {
             // No scheduler and no state publication: this listener observes the real OS path only.
             let observer = AutomaticSyncNetworkReachabilityObserver { [weak self] _ in
@@ -1988,13 +1998,16 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 if !emptyBootstrap {
                     setupStage = .initialRecovery
                     try noteC3Preparation("initial-recovery-entry")
+                    recordT18ActionPreparation("recovery")
                     _ = try await recoveryService().recoverFromRemoteSnapshot(ownerUserID: owner)
                     try noteC3Preparation("initial-recovery-return")
+                    recordT18ActionPreparation("recovered")
                     setupStage = .postInitialScope
                     guard await controller.awaitLocalBodyQualification() else {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
                     try noteC3Preparation("local-qualification-return")
+                    recordT18ActionPreparation("qualified")
                 }
                 if independentDomainPhase == .seed {
                     let context = ModelContext(controller.modelContainer)
@@ -4940,6 +4953,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         if !control.state.scenario.isSafety { transport.release() }
         try control.note("qualified-initial-body", body)
         facts.insert("task145.seq6.ready")
+        recordT18ActionPreparation("ready")
+        if preparesT18Action {
+            // Solo un avviso al test dopo la verifica del corpo e del registro.
+            // La prova resta la presenza del testo nella gerarchia nativa.
+            let name = "com.niwcyber.t18.action.\(namespace.uuidString.lowercased())"
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(name as CFString), nil, nil, true)
+        }
         if !control.state.scenario.isSafety { startSeq6Observation() }
         refreshAutomaticObservation()
     }

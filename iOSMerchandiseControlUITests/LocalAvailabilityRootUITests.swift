@@ -7082,6 +7082,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             if state == "idle" { app.launchEnvironment["TASK145_SCOPE_INCREMENTAL_UI"] = "healthy-incremental" }
             if state == "action" { app.launchEnvironment["TASK145_SCOPE_INCREMENTAL_UI"] = "membership-refusal" }
             if state == "retrying" { app.launchEnvironment["TASK145_RETRY_UI"] = "mixed-real-cooldown" }
+            // Registrazione prima del lancio, anche se la preparazione termina molto presto.
+            let actionReady = state == "action"
+                ? XCTDarwinNotificationExpectation(notificationName: "com.niwcyber.t18.action.\(runID)") : nil
             app.launch()
             switch state {
             case "idle": try t18AwaitIdleTerminal(timeout: 45)
@@ -7102,8 +7105,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             case "retrying": try t18Await("task145.retry.cooldown-after-three", timeout: 45)
             case "action":
                 // Marker and native input admission share the original 30-second window.
-                let releaseDeadline = ProcessInfo.processInfo.systemUptime + 30
-                try t18Await("task145.seq6.ready", timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                let start = ProcessInfo.processInfo.systemUptime
+                let releaseDeadline = start + 30
+                guard let actionReady else { throw T18Stop(stage: "action-observer-missing") }
+                let published = XCTWaiter.wait(for: [actionReady],
+                    timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                let signaled = ProcessInfo.processInfo.systemUptime
+                print("TASK146_T18_ACTION signal=\(published) seconds=\(signaled - start)")
+                try t18Require(published == .completed && signaled < releaseDeadline,
+                    "producer-boundary-not-traversed-task145.seq6.ready-signal")
+                let marker = "task145.seq6.ready"
+                let readyText = app.staticTexts[marker]
+                if !readyText.exists {
+                    // SwiftUI può pubblicare il testo dopo la notifica del produttore.
+                    try t18Await(marker, timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                }
+                try t18Require(ProcessInfo.processInfo.systemUptime < releaseDeadline,
+                    "producer-boundary-not-traversed-" + marker)
                 let release = app.buttons.matching(NSPredicate(format: "identifier == %@", "task144.controlled.release")).element(boundBy: 0)
                 let releaseReady = try controlledReleaseInputIsReady(release,
                     identifier: "task144.controlled.release", stage: groupID + "-release-admission",
