@@ -553,6 +553,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let draft = "Unsaved second draft"
 
         for segment in 0..<30 {
+            let segmentEnd = startRunner + Double(segment + 1) * 20
             try t14Require(app.staticTexts["task144.controlled.held"].exists, "segment-\(segment)-still-held")
             if segment < 6 {
                 // These are actual shell visits before the final modal editor.
@@ -586,10 +587,36 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     format: "identifier == %@ AND label == %@", "delete", "delete")).element
                 try t14Require(deleteKey.isHittable, "segment-\(segment)-native-delete-key-reachable")
                 deleteKey.tap()
-                let restoredDraft = name.value as? String == draft
+                let firstRead = name.value as? String
+                var restoredDraft = firstRead == draft
+                if firstRead == draft + "x", ProcessInfo.processInfo.systemUptime < segmentEnd {
+                    // The single real key event can return before its text
+                    // mutation is published. Observe only during the remaining
+                    // existing pacing interval; do not extend it or tap again.
+                    let waitingStarted = ProcessInfo.processInfo.systemUptime
+                    var observations = 0
+                    let delivered = NSPredicate { _, _ in
+                        guard ProcessInfo.processInfo.systemUptime < segmentEnd else { return false }
+                        observations += 1
+                        let current = name.value as? String
+                        guard ProcessInfo.processInfo.systemUptime <= segmentEnd else { return false }
+                        restoredDraft = current == draft
+                        // Anything except the exact previous or restored value
+                        // is a terminal wrong input, never a successful retry.
+                        return current != draft + "x"
+                    }
+                    let immediatelyObserved = delivered.evaluate(with: nil)
+                    let remaining = segmentEnd - ProcessInfo.processInfo.systemUptime
+                    let completed = immediatelyObserved || (remaining > 0 && XCTWaiter.wait(for: [
+                        XCTNSPredicateExpectation(predicate: delivered, object: nil)], timeout: remaining) == .completed)
+                    restoredDraft = completed && restoredDraft && ProcessInfo.processInfo.systemUptime <= segmentEnd
+                    let evidence = XCTAttachment(string: "segment=\(segment); single-native-delete; first-read-still-original=true; wait-start=\(waitingStarted); observed-at=\(ProcessInfo.processInfo.systemUptime); original-segment-end=\(segmentEnd); observations=\(observations); restored=\(restoredDraft)")
+                    evidence.name = "T14 native key delivery observed within pacing window"
+                    evidence.lifetime = .keepAlways; add(evidence)
+                }
                 if !restoredDraft {
-                    let observer = app.otherElements.matching(identifier: "task145.t14.native-observation.editor").firstMatch
-                    let value = (try? observer.snapshot())?.value as? String ?? "NOT_OBSERVED"
+                    let observers = app.otherElements.matching(identifier: "task145.t14.native-observation.editor")
+                    let value = observers.count == 1 ? (observers.element.value as? String ?? "NOT_OBSERVED") : "NOT_OBSERVED"
                     let attachment = XCTAttachment(string: value.utf8.count <= 8192 ? value : "OBSERVATION_EXCEEDS_BOUND")
                     attachment.name = "T14 native editor after rejected backspace segment \(segment)"
                     attachment.lifetime = .keepAlways; add(attachment)
@@ -616,7 +643,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             }
             // Short bounded pacing between real actions is not the witness:
             // actual elapsed, native input and fresh observations are required.
-            let segmentEnd = startRunner + Double(segment + 1) * 20
             while ProcessInfo.processInfo.systemUptime < segmentEnd {
                 RunLoop.current.run(until: Date().addingTimeInterval(min(1, segmentEnd - ProcessInfo.processInfo.systemUptime)))
             }
