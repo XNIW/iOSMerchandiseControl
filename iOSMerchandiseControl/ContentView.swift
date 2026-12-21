@@ -138,7 +138,6 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
     @EnvironmentObject private var syncStoreGenerationController: SyncStoreGenerationController
-    @EnvironmentObject private var productImageStore: ProductImageStore
     @Environment(\.localRootPresentationState) private var localPresentation
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
     @StateObject private var excelSession: ExcelSessionViewModel
@@ -323,16 +322,15 @@ struct ContentView: View {
         .accessibilityHidden(true)
         }
         .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
-        .accountSyncDecisionDialog(
+        .modifier(RecoveryDecisionDialog(
             isPresented: $isCorruptJournalReviewPresented,
-            decision: Self.interruptedRecoveryDecision,
-            isCloudReplacementEnabled: isCorruptJournalReplacementEnabled,
-            onChoose: { choice in
+            canReview: isCorruptJournalReplacementEnabled,
+            onChoose: { choice, images in
                 if case .discardLocalAndBind = choice, let orchestrator = scopedSyncOrchestrator {
-                    beginCorruptJournalReplacement(using: orchestrator)
+                    beginCorruptJournalReplacement(using: orchestrator, productImageStore: images)
                 } else { isCorruptJournalReviewPresented = false }
             }
-        )
+        ))
         .alert(L("options.accountDecision.error.title"), isPresented: Binding(
             get: { corruptJournalReplacementError != nil },
             set: { if !$0 { corruptJournalReplacementError = nil } }
@@ -505,7 +503,25 @@ struct ContentView: View {
         )
     }
 
-    private var isCorruptJournalReplacementEnabled: Bool {
+    // Image progress changes the replacement button's availability, but
+    // must not rebuild the tabs and runtime host on every thumbnail update.
+    private struct RecoveryDecisionDialog: ViewModifier {
+        @EnvironmentObject private var images: ProductImageStore
+        @Binding var isPresented: Bool
+        let canReview: @MainActor (ProductImageStore) -> Bool
+        let onChoose: @MainActor (AccountSyncUserChoice, ProductImageStore) -> Void
+
+        func body(content: Content) -> some View {
+            content.accountSyncDecisionDialog(
+                isPresented: $isPresented,
+                decision: ContentView.interruptedRecoveryDecision,
+                isCloudReplacementEnabled: canReview(images),
+                onChoose: { onChoose($0, images) }
+            )
+        }
+    }
+
+    private func isCorruptJournalReplacementEnabled(_ productImageStore: ProductImageStore) -> Bool {
         isCorruptJournalReviewPresented
             && corruptJournalReplacementPreflight != nil
             && corruptJournalReplacementTask == nil
@@ -513,7 +529,7 @@ struct ContentView: View {
             && productImageStore.canBeginAccountStoreReplacement
     }
 
-    private func beginCorruptJournalReplacement(using runtime: SyncOrchestrator) {
+    private func beginCorruptJournalReplacement(using runtime: SyncOrchestrator, productImageStore: ProductImageStore) {
         isCorruptJournalReviewPresented = false
         guard corruptJournalReplacementTask == nil,
               let initialPreflight = corruptJournalReplacementPreflight,

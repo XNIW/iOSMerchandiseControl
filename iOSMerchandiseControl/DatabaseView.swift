@@ -1840,7 +1840,6 @@ struct DatabaseView: View {
     @EnvironmentObject private var generationController: SyncStoreGenerationController
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
     @EnvironmentObject private var shopContextStore: ShopContextStore
-    @EnvironmentObject private var productImageStore: ProductImageStore
     @EnvironmentObject private var storefrontAuthoringStore: StorefrontAuthoringStore
     @AppStorage("appLanguage") private var appLanguage: String = "system"
 
@@ -4129,6 +4128,18 @@ struct DatabaseView: View {
         }
     }
 
+    // Keep progress observation local to the image consumers. Scope changes
+    // still drive the task, with live authorization read at execution time.
+    private struct ActivateProductImages: ViewModifier {
+        @EnvironmentObject private var images: ProductImageStore
+        let scope: ProductImageScope?
+        let activate: @MainActor (ProductImageStore) -> Void
+
+        func body(content: Content) -> some View {
+            content.task(id: scope) { activate(images) }
+        }
+    }
+
     private var activeDatabase: some View {
         #if DEBUG
         Task144RootObservation.recordCachedCatalogPhase("database-construction-entry")
@@ -4196,9 +4207,9 @@ struct DatabaseView: View {
             guard previousScope != nextScope else { return }
             dismissProductPresentationsForImageScopeChange()
         }
-        .task(id: imageScope) {
-            productImageStore.activate(scope: imageScope)
-        }
+        .modifier(ActivateProductImages(scope: imageScope) { images in
+            images.activate(scope: imageScope)
+        })
         .toolbarBackground(Color(.systemGroupedBackground), for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .toolbar {
