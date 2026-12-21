@@ -902,11 +902,16 @@ private struct AppSyncRootHost<Content: View>: View {
         #endif
     }
 
-    var body: some View {
-        let rootBannerState = syncOrchestrator.rootPresentationState
-        let showsRootBanner = syncOrchestrator.shouldShowRootBanner(rootBannerState, selectedTab: selectedTab)
+    private var publishedPresentation: SyncRootPresentationState {
+        // Resolving the current phase validates the persisted sync receipt.
+        // No banner can be shown until this invocation becomes visible.
+        guard significantWorkVisible else { return .hidden }
+        let state = syncOrchestrator.rootPresentationState
+        return syncOrchestrator.shouldShowRootBanner(state, selectedTab: selectedTab) ? state : .hidden
+    }
 
-        let published = showsRootBanner && significantWorkVisible ? rootBannerState : .hidden
+    var body: some View {
+        let published = publishedPresentation
         content(syncOrchestrator)
             #if DEBUG
             .background {
