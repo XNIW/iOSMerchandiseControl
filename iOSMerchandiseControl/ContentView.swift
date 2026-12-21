@@ -931,7 +931,7 @@ private struct AppSyncRootHost<Content: View>: View {
                 #endif
                 await refreshShopContextAndResumeSync()
                 #if DEBUG
-                Task144LocalAvailabilityRootFixture.current?.startIfNeeded()
+                Task144LocalAvailabilityRootFixture.current?.rootBootstrapCompleted()
                 #endif
             }
             .onChange(of: scenePhase) { _, phase in
@@ -969,6 +969,9 @@ private struct AppSyncRootHost<Content: View>: View {
                 // Revoke the previous callback's authority synchronously.
                 // A suspended heartbeat must not invalidate a fresh run later.
                 syncOrchestrator.handleShopContextChanged()
+                #if DEBUG
+                Task144LocalAvailabilityRootFixture.current?.rootAppliedShopContext(context)
+                #endif
                 Task { @MainActor in
                     #if DEBUG
                     let heldPreviousHeartbeat = await Task144LocalAvailabilityRootFixture.current?.awaitControlledShopHeartbeatForOrderingProof() ?? false

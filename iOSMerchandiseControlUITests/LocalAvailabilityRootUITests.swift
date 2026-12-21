@@ -3880,13 +3880,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let card = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@",
             "Local History changes pending:", "History synchronized:")).firstMatch
         for _ in 0..<4 {
-            if historyFeedbackExists(card, timeout: 1), card.isHittable { break }
+            // Una lettura AX scaduta non dimostra che la scheda sia fuori schermo.
+            // Trascinare dall'inizio della lista chiuderebbe il foglio di cronologia.
+            guard historyFeedbackExists(card, timeout: 1), !card.isHittable else { break }
             app.swipeDown()
         }
-        let cardText = card.exists ? card.label : "MISSING_REAL_CLOUD_CARD"
-        let cardVisible = card.exists && card.isHittable
+        let cardExists = card.exists
+        let cardText = cardExists ? card.label : "MISSING_REAL_CLOUD_CARD"
+        let cardVisible = cardExists && card.isHittable
         let cloudScreen = XCTAttachment(screenshot: app.screenshot()); cloudScreen.name = "History feedback cloud card: " + stage
         cloudScreen.lifetime = .keepAlways; add(cloudScreen)
+        XCTAssertTrue(app.buttons["task145.history-feedback.close"].exists, "La cronologia deve essere ancora aperta")
         XCTAssertTrue(cardVisible, "Actual cloud card must be available and visible before a semantic assertion")
         XCTAssertFalse(app.staticTexts["Cloud history is not available on this device."].exists)
         if !pending { XCTAssertTrue(cardText.hasPrefix("History synchronized:")) }

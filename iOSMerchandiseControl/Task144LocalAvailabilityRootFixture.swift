@@ -706,6 +706,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private let shopFetcher: Task144ControlledShopFetcher
     private let session: URLSession
     private let emptyBootstrap: Bool
+    private var emptyBootstrapCompleted = false
+    private var appliedEmptyShopContext: ShopContext?
     @Published private(set) var performanceExport = ""
     @Published private(set) var performanceSeedManifest = ""
     @Published private(set) var performanceWarmReady = false
@@ -2108,6 +2110,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     stateStore.reconcilePendingRecoveryJournal()
                     hasStarted = true
                 }
+                // Il primo valore è già presente quando la radice entra nella gerarchia.
+                // SwiftUI può accorpare le notifiche se il valore finale è identico.
+                if emptyBootstrap { appliedEmptyShopContext = shopContextStore.context }
                 try prepareHistoryFeedbackLocalSuccess()
                 // The initial controlled snapshot seeds the isolated persisted fixture only.
                 // The ordinary coordinator must derive offline from its own OS input.
@@ -2124,9 +2129,19 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }
 
-    /// Called after the real root has completed its ordinary shop refresh and
-    /// bootstrap. This fixture never manually submits or drains a business run.
-    func startIfNeeded() {
+    func rootBootstrapCompleted() {
+        if emptyBootstrap { emptyBootstrapCompleted = true }
+        startIfNeeded()
+    }
+
+    /// Solo dopo la revoca sincrona dell'autorizzazione precedente nella radice.
+    func rootAppliedShopContext(_ context: ShopContext) {
+        guard emptyBootstrap, !hasStarted else { return }
+        appliedEmptyShopContext = context
+        if emptyBootstrapCompleted { startIfNeeded() }
+    }
+
+    private func startIfNeeded() {
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-root-startup
         if scopeSwitchControl != nil {
             guard isPreparedForRoot, !hasStarted else { return }
@@ -2135,6 +2150,12 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
 // TASK145_SCOPE_SWITCH_INSERT_END C-root-startup
         guard isPreparedForRoot, !hasStarted else { return }
+        // Il refresh può terminare prima di onChange. Se la radice ha osservato
+        // il blocco intermedio, la notifica finale deve precedere la prima lease.
+        if emptyBootstrap {
+            guard emptyBootstrapCompleted, shopContextStore.context.syncAllowed,
+                  appliedEmptyShopContext == shopContextStore.context else { return }
+        }
         // This ordering proof starts fresh recovery only after the old
         // heartbeat has crossed the real shop-change lease invalidation.
         guard !provesShopCallbackOrder || callbackHeartbeatEntered else { return }
