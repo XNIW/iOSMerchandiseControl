@@ -294,7 +294,8 @@ struct ContentView: View {
         let presentationID = syncStoreGenerationController.presentationID
         let hostPresentationID = currentSyncOrchestrator?.retainedSameScopeRecoveryHostPresentationID ?? presentationID
         let runtimeModelContainer = syncStoreGenerationController.modelContainer
-        let hidesBusinessData = hidesBusinessDataForPendingRecovery
+        let localAccess = localBusinessAccess
+        let hidesBusinessData = localAccess.hidesBusinessDataForPendingRecovery
         return ZStack {
             tabContent(syncOrchestrator: scopedSyncOrchestrator, hidesBusinessData: hidesBusinessData)
             AppSyncRootHost(
@@ -345,8 +346,8 @@ struct ContentView: View {
         }
         .environment(\.foregroundCloudWorkflowActivityCenter, foregroundActivityCenter)
         .environment(\.catalogConflictResolutionService, catalogConflictResolutionService)
-        .environment(\.localBusinessReadIsAllowed, canReadLocalDomain)
-        .environment(\.localBusinessWriteIsAllowed, canWriteLocalStore)
+        .environment(\.localBusinessReadIsAllowed, localAccess)
+        .environment(\.localBusinessWriteIsAllowed, localAccess)
         .environmentObject(shopContextStore)
         .localeOverride(for: appLanguage)
         .preferredColorScheme(resolvedColorScheme)
@@ -399,29 +400,14 @@ struct ContentView: View {
         modelGenerationIsCurrent()
     }
 
-    private func canReadLocalDomain(_ domain: Task126LocalReadDomain) -> Bool {
-        #if DEBUG
-        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
-        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-read", startedAt: cachedCost) }
-        #endif
-        guard isCurrentModelGeneration else { return false }
-        let owner = supabaseAuthViewModel.localMutationOwnerUserID
-        if domain != .priceHistory, syncStoreGenerationController.permitsScopedEmptyRoot(ownerUserID: owner) {
-            return true
-        }
-        return Task126OwnerStoreGate.permitsSameScopeLocalRead(
-            domain, modelContainer: modelContext.container, ownerUserID: owner)
+    private var localBusinessAccess: LocalBusinessAccessGate {
+        syncStoreGenerationController.rootBusinessAccessGate(fence: modelGenerationIsCurrent,
+            displayedContainer: modelContext.container, authViewModel: supabaseAuthViewModel,
+            authorizationState: localAuthorizationRevisionState, shopContext: shopContextStore.context)
     }
 
-    private func canWriteLocalStore() -> Bool {
-        #if DEBUG
-        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
-        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-write", startedAt: cachedCost) }
-        #endif
-        guard isCurrentModelGeneration, !hidesBusinessDataForPendingRecovery else { return false }
-        guard syncStoreGenerationController.activeManifest != nil else { return true }
-        guard let owner = supabaseAuthViewModel.localMutationOwnerUserID else { return false }
-        return SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner))?.canWrite == true
+    private func canReadLocalDomain(_ domain: Task126LocalReadDomain) -> Bool {
+        localBusinessAccess(domain)
     }
 
     private func restoreLocalPresentation() {
@@ -448,72 +434,8 @@ struct ContentView: View {
     }
 
     private var hidesBusinessDataForPendingRecovery: Bool {
-        #if DEBUG
-        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
-        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-privacy-choice", startedAt: cachedCost) }
-        #endif
-        #if DEBUG
-        if Task144RootObservation.enabled { return observeTask144RootPrivacyChoice() }
-        #endif
-        _ = localAuthorizationRevisionState.revision
-        // The active generation gate validates the selected shop, durable
-        // device identity and explicit denial together under the same lease.
-        if syncStoreGenerationController.activeManifest != nil {
-            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
-            )
-        }
-        if let owner = supabaseAuthViewModel.localMutationOwnerUserID,
-           let shop = SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)),
-           let device = try? DeviceInstallIDStore().requireDeviceInstallID(),
-           SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
-             shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) {
-            return true
-        }
-        if syncStoreGenerationController.permitsScopedEmptyRoot(ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID) {
-            return false
-        }
-        return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID
-            )
+        localBusinessAccess.hidesBusinessDataForPendingRecovery
     }
-
-    #if DEBUG
-    private func observeTask144RootPrivacyChoice() -> Bool {
-        let observation = Task144RootObservation.Evaluation("root-privacy", callsite: "ContentView.hidesBusinessDataForPendingRecovery")
-        var hidden = false
-        var branch = "NOT_SELECTED"
-        defer { observation.finish(hidden, branch: branch, firstFalseLabel: "first-false-branch-condition") }
-        _ = localAuthorizationRevisionState.revision
-        if observation.check(syncStoreGenerationController.activeManifest != nil, "active-manifest-present") {
-            branch = "active-local-access"
-            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                modelContainer: modelContext.container,
-                ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "existing-local-access")
-            return hidden
-        }
-        if let owner = observation.optional(supabaseAuthViewModel.localMutationOwnerUserID, "owner"),
-           let shop = observation.optional(SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)), "selected-shop"),
-           let device = observation.attempt("device", { try DeviceInstallIDStore().requireDeviceInstallID() }),
-           observation.check(SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
-             shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)), "confirmed-denial") {
-            branch = "confirmed-device-denial"; hidden = true
-            return true
-        }
-        if observation.check(syncStoreGenerationController.permitsScopedEmptyRoot(
-            ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "scoped-empty-admitted") {
-            branch = "scoped-empty"; hidden = false
-            return false
-        }
-        branch = "unqualified-local-access"
-        hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-            modelContainer: modelContext.container,
-            ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID), "fallback-local-access")
-        return hidden
-    }
-    #endif
 
     private var hasUndecodableRecoveryJournal: Bool {
         let store = AccountBindingStore()

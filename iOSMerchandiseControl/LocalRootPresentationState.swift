@@ -294,16 +294,218 @@ struct LocalAuthorizationRevisionObservation: View {
     }
 }
 
+/// A displayed root remains current only for its originally admitted container.
+/// Stable value equality avoids invalidating the environment on every root
+/// reconstruction. Weak references retain the original retirement semantics.
+nonisolated final class LocalModelGenerationFence: Equatable {
+    private let requiresMatch: Bool
+    private weak var controller: SyncStoreGenerationController?
+    private weak var displayedContainer: ModelContainer?
+
+    static let unrestricted = LocalModelGenerationFence()
+
+    private init() {
+        requiresMatch = false
+    }
+
+    init(controller: SyncStoreGenerationController, displayedContainer: ModelContainer) {
+        requiresMatch = true
+        self.controller = controller
+        self.displayedContainer = displayedContainer
+    }
+
+    static func == (lhs: LocalModelGenerationFence, rhs: LocalModelGenerationFence) -> Bool {
+        lhs.requiresMatch == rhs.requiresMatch
+            && lhs.controller === rhs.controller
+            && lhs.displayedContainer === rhs.displayedContainer
+    }
+
+    func matches(controller: SyncStoreGenerationController, displayedContainer: ModelContainer) -> Bool {
+        requiresMatch && self.controller === controller && self.displayedContainer === displayedContainer
+    }
+
+    @MainActor func admits(controller: SyncStoreGenerationController, displayedContainer: ModelContainer) -> Bool {
+        guard controller.modelContainer === displayedContainer else { return false }
+        return !requiresMatch || matches(controller: controller, displayedContainer: displayedContainer)
+    }
+
+    @MainActor func callAsFunction() -> Bool {
+        guard requiresMatch else { return true }
+        guard let controller, let displayedContainer else { return false }
+        return controller.modelContainer === displayedContainer
+    }
+}
+
+/// Environment identity follows the actual authority inputs. Every call still
+/// reads the live owner, binding and physical proof; permission is never cached.
+nonisolated final class LocalBusinessAccessGate: Equatable {
+    struct Revision: Equatable {
+        let ownerUserID: UUID?
+        let authorizationRevision: Int
+        let bodyQualificationRevision: Int
+        let scopeLeaseGeneration: UInt64
+        let manifest: SyncStoreGenerationManifest?
+        let shopContext: ShopContext
+    }
+
+    private let requiresMatch: Bool
+    private let generationFence: LocalModelGenerationFence?
+    private weak var controller: SyncStoreGenerationController?
+    private weak var displayedContainer: ModelContainer?
+    private weak var authViewModel: SupabaseAuthViewModel?
+    private weak var authorizationState: LocalAuthorizationRevisionState?
+    private let revision: Revision?
+
+    static let unrestricted = LocalBusinessAccessGate()
+
+    private init() {
+        requiresMatch = false
+        generationFence = nil
+        revision = nil
+    }
+
+    init(fence: LocalModelGenerationFence, controller: SyncStoreGenerationController,
+         displayedContainer: ModelContainer, authViewModel: SupabaseAuthViewModel,
+         authorizationState: LocalAuthorizationRevisionState, revision: Revision) {
+        requiresMatch = true
+        generationFence = fence
+        self.controller = controller
+        self.displayedContainer = displayedContainer
+        self.authViewModel = authViewModel
+        self.authorizationState = authorizationState
+        self.revision = revision
+    }
+
+    static func == (lhs: LocalBusinessAccessGate, rhs: LocalBusinessAccessGate) -> Bool {
+        lhs === rhs
+    }
+
+    func matches(fence: LocalModelGenerationFence, controller: SyncStoreGenerationController,
+                 displayedContainer: ModelContainer, authViewModel: SupabaseAuthViewModel,
+                 authorizationState: LocalAuthorizationRevisionState, revision: Revision) -> Bool {
+        requiresMatch && generationFence === fence && self.controller === controller
+            && self.displayedContainer === displayedContainer && self.authViewModel === authViewModel
+            && self.authorizationState === authorizationState && self.revision == revision
+    }
+
+    @MainActor func callAsFunction(_ domain: Task126LocalReadDomain) -> Bool {
+        guard requiresMatch else { return true }
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-read", startedAt: cachedCost) }
+        #endif
+        guard let generationFence, let controller, let displayedContainer, let authViewModel,
+              generationFence.admits(controller: controller, displayedContainer: displayedContainer) else { return false }
+        let owner = authViewModel.localMutationOwnerUserID
+        if domain != .priceHistory, controller.permitsScopedEmptyRoot(ownerUserID: owner) {
+            return true
+        }
+        return Task126OwnerStoreGate.permitsSameScopeLocalRead(
+            domain, modelContainer: displayedContainer, ownerUserID: owner)
+    }
+
+    @MainActor func callAsFunction() -> Bool {
+        guard requiresMatch else { return true }
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-can-write", startedAt: cachedCost) }
+        #endif
+        guard let generationFence, let controller, let displayedContainer, let authViewModel,
+              generationFence.admits(controller: controller, displayedContainer: displayedContainer),
+              !hidesBusinessDataForPendingRecovery else { return false }
+        guard controller.activeManifest != nil else { return true }
+        guard let owner = authViewModel.localMutationOwnerUserID else { return false }
+        return SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner))?.canWrite == true
+    }
+
+    @MainActor var hidesBusinessDataForPendingRecovery: Bool {
+        guard requiresMatch else { return false }
+        guard let generationFence, let controller, let displayedContainer, let authViewModel, let authorizationState,
+              generationFence.admits(controller: controller, displayedContainer: displayedContainer) else { return true }
+        #if DEBUG
+        let cachedCost = Task144RootObservation.beginCachedCatalogSynchronousCost()
+        defer { Task144RootObservation.finishCachedCatalogSynchronousCost("content-privacy-choice", startedAt: cachedCost) }
+        #endif
+        #if DEBUG
+        if Task144RootObservation.enabled {
+            return observeTask144RootPrivacyChoice(controller: controller, displayedContainer: displayedContainer,
+                authViewModel: authViewModel, authorizationState: authorizationState)
+        }
+        #endif
+        _ = authorizationState.revision
+        // The active generation gate validates the selected shop, durable
+        // device identity and explicit denial together under the same lease.
+        if controller.activeManifest != nil {
+            return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: displayedContainer,
+                ownerUserID: authViewModel.localMutationOwnerUserID
+            )
+        }
+        if let owner = authViewModel.localMutationOwnerUserID,
+           let shop = SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)),
+           let device = try? DeviceInstallIDStore().requireDeviceInstallID(),
+           SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
+             shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) {
+            return true
+        }
+        if controller.permitsScopedEmptyRoot(ownerUserID: authViewModel.localMutationOwnerUserID) {
+            return false
+        }
+        return !Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: displayedContainer,
+                ownerUserID: authViewModel.localMutationOwnerUserID
+            )
+    }
+
+    #if DEBUG
+    @MainActor private func observeTask144RootPrivacyChoice(controller: SyncStoreGenerationController,
+            displayedContainer: ModelContainer, authViewModel: SupabaseAuthViewModel,
+            authorizationState: LocalAuthorizationRevisionState) -> Bool {
+        let observation = Task144RootObservation.Evaluation("root-privacy", callsite: "ContentView.hidesBusinessDataForPendingRecovery")
+        var hidden = false
+        var branch = "NOT_SELECTED"
+        defer { observation.finish(hidden, branch: branch, firstFalseLabel: "first-false-branch-condition") }
+        _ = authorizationState.revision
+        if observation.check(controller.activeManifest != nil, "active-manifest-present") {
+            branch = "active-local-access"
+            hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: displayedContainer,
+                ownerUserID: authViewModel.localMutationOwnerUserID), "existing-local-access")
+            return hidden
+        }
+        if let owner = observation.optional(authViewModel.localMutationOwnerUserID, "owner"),
+           let shop = observation.optional(SelectedShopStore().selectedShop(accountHash: AccountBindingStore.accountHash(for: owner)), "selected-shop"),
+           let device = observation.attempt("device", { try DeviceInstallIDStore().requireDeviceInstallID() }),
+           observation.check(SelectedShopStore().hasConfirmedDeviceDenial(accountHash: AccountBindingStore.accountHash(for: owner),
+             shopID: shop.shopID, deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)), "confirmed-denial") {
+            branch = "confirmed-device-denial"; hidden = true
+            return true
+        }
+        if observation.check(controller.permitsScopedEmptyRoot(
+            ownerUserID: authViewModel.localMutationOwnerUserID), "scoped-empty-admitted") {
+            branch = "scoped-empty"; hidden = false
+            return false
+        }
+        branch = "unqualified-local-access"
+        hidden = !observation.check(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+            modelContainer: displayedContainer,
+            ownerUserID: authViewModel.localMutationOwnerUserID), "fallback-local-access")
+        return hidden
+    }
+    #endif
+
+}
+
 private struct LocalModelGenerationFenceKey: EnvironmentKey {
-    static let defaultValue: () -> Bool = { true }
+    static let defaultValue = LocalModelGenerationFence.unrestricted
 }
 
 private struct LocalBusinessReadGateKey: EnvironmentKey {
-    static let defaultValue: @MainActor (Task126LocalReadDomain) -> Bool = { _ in true }
+    static let defaultValue = LocalBusinessAccessGate.unrestricted
 }
 
 private struct LocalBusinessWriteGateKey: EnvironmentKey {
-    static let defaultValue: @MainActor () -> Bool = { true }
+    static let defaultValue = LocalBusinessAccessGate.unrestricted
 }
 
 extension EnvironmentValues {
@@ -311,17 +513,17 @@ extension EnvironmentValues {
         get { self[LocalRootPresentationStateKey.self] }
         set { self[LocalRootPresentationStateKey.self] = newValue }
     }
-    var localModelGenerationIsCurrent: () -> Bool {
+    var localModelGenerationIsCurrent: LocalModelGenerationFence {
         get { self[LocalModelGenerationFenceKey.self] }
         set { self[LocalModelGenerationFenceKey.self] = newValue }
     }
 
-    var localBusinessReadIsAllowed: @MainActor (Task126LocalReadDomain) -> Bool {
+    var localBusinessReadIsAllowed: LocalBusinessAccessGate {
         get { self[LocalBusinessReadGateKey.self] }
         set { self[LocalBusinessReadGateKey.self] = newValue }
     }
 
-    var localBusinessWriteIsAllowed: @MainActor () -> Bool {
+    var localBusinessWriteIsAllowed: LocalBusinessAccessGate {
         get { self[LocalBusinessWriteGateKey.self] }
         set { self[LocalBusinessWriteGateKey.self] = newValue }
     }

@@ -9092,13 +9092,36 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [row]
             )).recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
             let oldGenerationID = try XCTUnwrap(fixture.controller.activeManifest?.generationID)
+            let retiredContainer = fixture.controller.modelContainer
+            let displayedFence = fixture.controller.rootGenerationFence
+            XCTAssertTrue(displayedFence())
+            XCTAssertTrue(displayedFence === fixture.controller.rootGenerationFence)
+            let gateAuth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
+            defer { gateAuth.close() }
+            let authorizationState = LocalAuthorizationRevisionState(defaults: fixture.defaults)
+            func accessGate() -> LocalBusinessAccessGate {
+                fixture.controller.rootBusinessAccessGate(fence: fixture.controller.rootGenerationFence,
+                    displayedContainer: fixture.controller.modelContainer, authViewModel: gateAuth.viewModel,
+                    authorizationState: authorizationState, shopContext: .legacy)
+            }
+            let firstGate = accessGate()
+            XCTAssertTrue(firstGate === accessGate())
+            authorizationState.observe(authorizationState.revision + 1)
+            let revisedGate = accessGate()
+            XCTAssertFalse(firstGate === revisedGate, "An authorization revision must invalidate the environment identity")
+            XCTAssertTrue(revisedGate === accessGate())
             closure.observe(fixture.controller.modelContainer, role: "held-page-pre-cutover-container")
             let binding = try XCTUnwrap(AccountBindingStore(defaults: fixture.defaults).currentBinding)
+            let admissionBeforeJournal = Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
             XCTAssertTrue(AccountBindingStore(defaults: fixture.defaults).beginSameScopeRecovery(
                 accountHash: binding.accountHash, storeIdentity: binding.storeIdentity,
                 reason: "TASK144_LOCAL_AVAILABILITY_HELD_PAGE",
                 deviceIdentityHash: DeviceInstallIDStore.identityHash(for: fixture.deviceInstallID)
             ))
+            XCTAssertNotEqual(Task126OwnerStoreGate.localBodyProofAdmissionGeneration(), admissionBeforeJournal)
+            let recoveryGate = accessGate()
+            XCTAssertFalse(recoveryGate === revisedGate, "The physical scope lease must invalidate the environment identity")
+            XCTAssertTrue(recoveryGate === accessGate())
             let pageEntered = expectation(description: "same-scope recovery products page is held")
             let hold = AtomicRecoveryHeldPage()
             let transport = AtomicRecoveryTestTransport(
@@ -9141,6 +9164,25 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertNil(recoveryFailure, "Cutover must reconcile the committed local operation rather than reject all pending work")
             XCTAssertEqual(recoverySummary?.completedRecoveryJournal, true)
             XCTAssertNotEqual(fixture.controller.activeManifest?.generationID, oldGenerationID)
+            let nextFence = fixture.controller.rootGenerationFence
+            XCTAssertFalse(displayedFence(), "A reconstructed or retained old view must reject the retired container")
+            XCTAssertTrue(nextFence())
+            XCTAssertFalse(displayedFence === nextFence)
+            XCTAssertTrue(nextFence === fixture.controller.rootGenerationFence)
+            XCTAssertNotEqual(displayedFence, nextFence)
+            XCTAssertFalse(firstGate(.catalog))
+            XCTAssertFalse(firstGate())
+            XCTAssertFalse(revisedGate(.catalog))
+            XCTAssertFalse(revisedGate(), "A retained business gate cannot authorize a retired generation")
+            XCTAssertFalse(recoveryGate(.catalog))
+            XCTAssertFalse(recoveryGate())
+            let mismatchedGate = fixture.controller.rootBusinessAccessGate(fence: nextFence,
+                displayedContainer: retiredContainer, authViewModel: gateAuth.viewModel,
+                authorizationState: authorizationState, shopContext: .legacy)
+            XCTAssertFalse(mismatchedGate(.catalog))
+            XCTAssertFalse(mismatchedGate(), "Even a current fence cannot authorize a different displayed container")
+            XCTAssertFalse(revisedGate === accessGate())
+            XCTAssertTrue(accessGate() === accessGate())
             _ = await fixture.controller.awaitLocalBodyQualification()
             closure.observe(fixture.controller.modelContainer, role: "held-page-published-container")
             try closure.captureBeforeRelease(fixture)

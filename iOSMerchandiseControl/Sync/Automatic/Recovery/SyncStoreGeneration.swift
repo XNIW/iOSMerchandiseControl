@@ -1829,6 +1829,40 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     private var emptyRootProof: EmptyRootProof?
     private var emptyPublicationSuccessorBudget = 0
 
+    private var displayedRootFence: LocalModelGenerationFence?
+
+    /// The environment reference is stable until the displayed physical
+    /// container changes. Retained old views still evaluate the live fence.
+    var rootGenerationFence: LocalModelGenerationFence {
+        if let displayedRootFence, displayedRootFence.matches(controller: self, displayedContainer: modelContainer) {
+            return displayedRootFence
+        }
+        let next = LocalModelGenerationFence(controller: self, displayedContainer: modelContainer)
+        displayedRootFence = next
+        return next
+    }
+
+    private var displayedBusinessAccess: LocalBusinessAccessGate?
+
+    func rootBusinessAccessGate(fence: LocalModelGenerationFence, displayedContainer: ModelContainer,
+                                authViewModel: SupabaseAuthViewModel,
+                                authorizationState: LocalAuthorizationRevisionState,
+                                shopContext: ShopContext) -> LocalBusinessAccessGate {
+        let revision = LocalBusinessAccessGate.Revision(ownerUserID: authViewModel.localMutationOwnerUserID,
+            authorizationRevision: authorizationState.revision, bodyQualificationRevision: localBodyQualificationRevision,
+            scopeLeaseGeneration: Task126OwnerStoreGate.localBodyProofAdmissionGeneration(),
+            manifest: activeManifest, shopContext: shopContext)
+        if let displayedBusinessAccess, displayedBusinessAccess.matches(fence: fence, controller: self,
+            displayedContainer: displayedContainer, authViewModel: authViewModel,
+            authorizationState: authorizationState, revision: revision) {
+            return displayedBusinessAccess
+        }
+        let next = LocalBusinessAccessGate(fence: fence, controller: self, displayedContainer: displayedContainer,
+            authViewModel: authViewModel, authorizationState: authorizationState, revision: revision)
+        if fence.admits(controller: self, displayedContainer: displayedContainer) { displayedBusinessAccess = next }
+        return next
+    }
+
     var modelContainer: ModelContainer { active.container }
     var activeManifest: SyncStoreGenerationManifest? { active.manifest }
     var presentationID: String { active.presentationID }

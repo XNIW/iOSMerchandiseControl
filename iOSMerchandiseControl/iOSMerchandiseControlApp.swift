@@ -269,18 +269,10 @@ struct iOSMerchandiseControlApp: App {
             workbookPreparationOverride: workbookPreparation
         )
         .environment(\.localRootPresentationState, localRootPresentationState)
-        .environment(\.localModelGenerationIsCurrent, currentRootGenerationFence(controller))
+        .environment(\.localModelGenerationIsCurrent, controller.rootGenerationFence)
         .environmentObject(supabaseAuthViewModel)
         .environmentObject(productImageStore)
         .environmentObject(storefrontAuthoringStore))
-    }
-
-    private func currentRootGenerationFence(_ syncStoreGenerationController: SyncStoreGenerationController) -> () -> Bool {
-        let displayedContainer = syncStoreGenerationController.modelContainer
-        return { [weak controller = syncStoreGenerationController, weak displayedContainer] in
-            guard let controller, let displayedContainer else { return false }
-            return controller.modelContainer === displayedContainer
-        }
     }
 
     private var controlledShopContext: ShopContextStore? {
