@@ -207,92 +207,72 @@ struct iOSMerchandiseControlApp: App {
         }
     }
 
-    @ViewBuilder
     private func openedRoot(_ controller: SyncStoreGenerationController) -> some View {
-        Group {
-            #if DEBUG
-            if let controlledRoot = Task144LocalAvailabilityRootFixture.current {
-                if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache",
-                   controlledRoot.isPreparedForRoot {
-                    // Cache App.init already admitted this persisted fixture.
-                    // Ordinary root has no fixture-wide facts observer.
-                    standardRootView(controller)
-                } else {
-                    Task144ControlledRootAdmission(fixture: controlledRoot) { standardRootView(controller) }
-                }
-            } else if let task138VisualState = Self.task138ProductImageVisualState {
-                Task138ProductImageVisualHarness(state: task138VisualState)
-            } else if Self.task139AtomicCrashHarnessRequested || Self.task139PreboundHarnessRequested {
-                HostedXCTestRootView()
-            } else { standardRootView(controller) }
-            #else
-            standardRootView(controller)
-            #endif
-        }
-        .environmentObject(controller)
-        .modelContainer(controller.modelContainer)
+        openedRootContent(controller)
+            .environmentObject(controller)
+            .modelContainer(controller.modelContainer)
     }
 
-    @ViewBuilder
-    private func standardRootView(_ syncStoreGenerationController: SyncStoreGenerationController) -> some View {
-        if let failureCode = syncStoreGenerationController.loadFailureCode {
-            SyncStoreGenerationFailureView(failure: SafeLocalCatalogFailure(code: failureCode))
-                .environmentObject(supabaseAuthViewModel)
-        } else if let task126SmokeKind = Self.task126UISmokeKind {
-            Task126ReviewInteractionSmokeView(kind: task126SmokeKind)
-        } else {
-            storefrontHarnessOrStandardRoot(syncStoreGenerationController)
+    // Only the selected root enters the view graph. Keep the inactive harness
+    // and failure alternatives out of the application's root type descriptor.
+    private func openedRootContent(_ controller: SyncStoreGenerationController) -> AnyView {
+        #if DEBUG
+        if let controlledRoot = Task144LocalAvailabilityRootFixture.current {
+            if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache",
+               controlledRoot.isPreparedForRoot {
+                // Cache App.init already admitted this persisted fixture.
+                // Ordinary root has no fixture-wide facts observer.
+                return standardRootView(controller)
+            }
+            return AnyView(Task144ControlledRootAdmission(fixture: controlledRoot) { standardRootView(controller) })
         }
+        if let task138VisualState = Self.task138ProductImageVisualState {
+            return AnyView(Task138ProductImageVisualHarness(state: task138VisualState))
+        }
+        if Self.task139AtomicCrashHarnessRequested || Self.task139PreboundHarnessRequested {
+            return AnyView(HostedXCTestRootView())
+        }
+        #endif
+        return standardRootView(controller)
     }
 
-    @ViewBuilder
-    private func storefrontHarnessOrStandardRoot(_ controller: SyncStoreGenerationController) -> some View {
+    private func standardRootView(_ controller: SyncStoreGenerationController) -> AnyView {
+        if let failureCode = controller.loadFailureCode {
+            return AnyView(SyncStoreGenerationFailureView(failure: SafeLocalCatalogFailure(code: failureCode))
+                .environmentObject(supabaseAuthViewModel))
+        }
+        if let task126SmokeKind = Self.task126UISmokeKind {
+            return AnyView(Task126ReviewInteractionSmokeView(kind: task126SmokeKind))
+        }
         #if DEBUG
         if Self.task143StorefrontUITestRequested {
-            Task143StorefrontUITestHarness()
+            return AnyView(Task143StorefrontUITestHarness()
                 .environmentObject(supabaseAuthViewModel)
                 .environmentObject(productImageStore)
-                .environmentObject(storefrontAuthoringStore)
-        } else {
-            hostedXCTestOrContentRoot(controller)
+                .environmentObject(storefrontAuthoringStore))
         }
-        #else
-        hostedXCTestOrContentRoot(controller)
         #endif
-    }
-
-    @ViewBuilder
-    private func hostedXCTestOrContentRoot(_ controller: SyncStoreGenerationController) -> some View {
         if Self.isRunningHostedXCTest {
-            HostedXCTestRootView()
-        } else {
-            ContentView(
-                supabaseTransportClient: supabaseTransportClient,
-                supabasePullPreviewService: supabasePullPreviewService,
-                syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
-                syncEventSignalWatcher: syncEventSignalWatcher,
-                shopDeviceRegistrationService: shopDeviceRegistrationService,
-                shopContextOverride: controlledShopContext,
-                syncStateOverride: controlledSyncState,
-                catalogConflictResolutionServiceOverride: controlledConflictResolutionService,
-                excelSessionOverride: excelSession, foregroundActivityCenterOverride: foregroundActivityCenter,
-                selectedTabOverride: tabBinding, storeGenerationController: controller,
-                workbookPreparationOverride: workbookPreparation
-            )
-            .environment(\.localRootPresentationState, localRootPresentationState)
-            .environment(\.localModelGenerationIsCurrent, currentRootGenerationFence(controller))
-            .environmentObject(supabaseAuthViewModel)
-            .environmentObject(productImageStore)
-            .environmentObject(storefrontAuthoringStore)
+            return AnyView(HostedXCTestRootView())
         }
-    }
-
-    private func currentRootGenerationFence(_ syncStoreGenerationController: SyncStoreGenerationController) -> () -> Bool {
-        let displayedContainer = syncStoreGenerationController.modelContainer
-        return { [weak controller = syncStoreGenerationController, weak displayedContainer] in
-            guard let controller, let displayedContainer else { return false }
-            return controller.modelContainer === displayedContainer
-        }
+        return AnyView(ContentView(
+            supabaseTransportClient: supabaseTransportClient,
+            supabasePullPreviewService: supabasePullPreviewService,
+            syncEventOutboxDrainRecorder: syncEventOutboxDrainRecorder,
+            syncEventSignalWatcher: syncEventSignalWatcher,
+            shopDeviceRegistrationService: shopDeviceRegistrationService,
+            shopContextOverride: controlledShopContext,
+            syncStateOverride: controlledSyncState,
+            catalogConflictResolutionServiceOverride: controlledConflictResolutionService,
+            excelSessionOverride: excelSession, foregroundActivityCenterOverride: foregroundActivityCenter,
+            selectedTabOverride: tabBinding, storeGenerationController: controller,
+            workbookPreparationOverride: workbookPreparation
+        )
+        .environment(\.localRootPresentationState, localRootPresentationState)
+        .environment(\.localModelGenerationIsCurrent, controller.rootGenerationFence)
+        .environmentObject(supabaseAuthViewModel)
+        .environmentObject(productImageStore)
+        .environmentObject(storefrontAuthoringStore))
     }
 
     private var controlledShopContext: ShopContextStore? {

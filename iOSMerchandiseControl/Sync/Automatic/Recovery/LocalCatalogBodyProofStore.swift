@@ -1285,15 +1285,38 @@ nonisolated enum LocalCatalogPhysicalProofStore {
     /// lease publication. A latest-binding change cannot race the admission.
     /// No await, DB read or authorization is performed by this lock itself.
     static func withLatestBinding(_ token: ReuseToken?, publication: () -> Bool) -> Bool {
-        keyLock.lock(); defer { keyLock.unlock() }
+        #if DEBUG
+        var probe = B2QualificationTimingProbe("latest-binding", active: token != nil)
+        #endif
+        keyLock.lock()
+        #if DEBUG
+        probe.mark("lock-acquired")
+        #endif
+        defer {
+            keyLock.unlock()
+            #if DEBUG
+            probe.mark("unlocked")
+            probe.emit()
+            #endif
+        }
         guard let token else { return publication() } // REAL full-validation path.
         do {
-            guard let current = try key(account: token.keyAccount, create: false),
-                  try protectedRecordDigest(current) == token.protectedRecordSHA256,
+            guard let current = try key(account: token.keyAccount, create: false) else { return false }
+            #if DEBUG
+            probe.mark("protected-key-read")
+            #endif
+            guard try protectedRecordDigest(current) == token.protectedRecordSHA256,
                   current.latestCapsuleSHA256 == token.capsuleSHA256,
                   current.latestContextSHA256 == token.contextSHA256,
                   current.latestGenerationID == token.generationID else { return false }
-            return publication()
+            #if DEBUG
+            probe.mark("binding-verified")
+            #endif
+            let result = publication()
+            #if DEBUG
+            probe.mark("publication-return")
+            #endif
+            return result
         } catch { return false }
     }
 
@@ -1637,3 +1660,45 @@ nonisolated enum LocalCatalogPhysicalProofStore {
     }
     #endif
 }
+
+#if DEBUG
+nonisolated struct B2QualificationTimingProbe {
+    private static let enabled = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
+    private let active: Bool
+    private let label: String
+    private var stamps: [(name: String, wall: UInt64, cpu: UInt64?)] = []
+
+    init(_ label: String, active: Bool = true) {
+        self.label = label
+        self.active = active && Self.enabled
+        mark("start")
+    }
+
+    mutating func mark(_ name: String) {
+        guard active else { return }
+        var clock = timespec()
+        let result = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &clock)
+        let cpu: UInt64? = result == 0 && clock.tv_sec >= 0 && clock.tv_nsec >= 0
+            ? UInt64(clock.tv_sec) * 1_000_000_000 + UInt64(clock.tv_nsec) : nil
+        stamps.append((name, DispatchTime.now().uptimeNanoseconds, cpu))
+    }
+
+    func emit() {
+        guard active, let first = stamps.first else { return }
+        var values: [String: [String: UInt64]] = [:]
+        for stamp in stamps {
+            var point = ["wallNs": stamp.wall &- first.wall]
+            if let start = first.cpu, let end = stamp.cpu, end >= start {
+                point["cpuNs"] = end - start
+            }
+            values[stamp.name] = point
+        }
+        // Export these closed numeric facts after the original render, with
+        // the existing B2 observation. No logging dependency in the hot path.
+        Task144RootObservation.recordCachedCatalogWorkerProfile([
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "main": Thread.isMainThread, "kind": label,
+            "startNs": first.wall, "points": values])
+    }
+}
+#endif

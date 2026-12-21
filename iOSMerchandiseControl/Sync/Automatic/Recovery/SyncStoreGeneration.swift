@@ -170,9 +170,96 @@ nonisolated struct SyncStoreActiveMutationFence: Equatable, Sendable {
     let files: [SyncStoreGenerationMutationFence.FileState]
 }
 
+private nonisolated struct PhysicalProofContextInput: Equatable, Sendable {
+    let bindingData: Data?
+    let selectedShopData: Data?
+    let activeAccountUTF8: Data?
+    let hasPendingReplacementJournal: Bool
+    let confirmedDeviceDenial: Bool
+    let files: [Data?]
+
+    // Defaults data may bridge through Foundation storage. Keep an independent
+    // byte identity for the captured input, including a distinct nil or empty.
+    static func owned(_ data: Data?) -> Data? {
+        data.map { value in
+            value.withUnsafeBytes { buffer -> Data in
+                guard let address = buffer.baseAddress else { return Data() }
+                return Data(bytes: address, count: buffer.count)
+            }
+        }
+    }
+
+    func canRetain(contextSize: Int) -> Bool {
+        var remaining = 128 * 1_024 - contextSize
+        guard remaining >= 0 else { return false }
+        for data in [bindingData, selectedShopData, activeAccountUTF8] + files {
+            let count = data?.count ?? 0
+            guard count <= remaining else { return false }
+            remaining -= count
+        }
+        return true
+    }
+}
+
+private nonisolated final class PhysicalProofContextEncoding: @unchecked Sendable {
+    private let manifest: SyncStoreGenerationManifest
+    private let lock = NSLock()
+    private var encodedManifest: Data?
+    private var readback: (input: PhysicalProofContextInput, bytes: Data)?
+
+    init(manifest: SyncStoreGenerationManifest) { self.manifest = manifest }
+
+    func encoded(_ input: PhysicalProofContextInput) throws -> Data {
+        // Only deterministic encodings of captured, immutable inputs are
+        // performed under this lock. All authority/file reads happen outside.
+        lock.lock(); defer { lock.unlock() }
+        if let readback, readback.input == input { return readback.bytes }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let manifestBytes: Data
+        if let encodedManifest {
+            manifestBytes = encodedManifest
+        } else {
+            manifestBytes = try encoder.encode(manifest)
+            encodedManifest = manifestBytes
+        }
+        let binding = AccountBindingStore.decodeBindingData(input.bindingData)
+        let selected = SelectedShopStore.decodeSelectedShopData(input.selectedShopData).map { shop in
+            PhysicalBodyProofSelectedShopAuthority(shopID: shop.shopID,
+                code: shop.code, name: shop.name, role: shop.role,
+                status: shop.status, selectable: shop.selectable, canWrite: shop.canWrite)
+        }
+        let activeAccount = input.activeAccountUTF8.map { String(decoding: $0, as: UTF8.self) }
+        let parts: [Data?] = [manifestBytes, try encoder.encode(binding),
+            try encoder.encode(selected), try encoder.encode(activeAccount),
+            try encoder.encode(input.hasPendingReplacementJournal),
+            try encoder.encode(input.confirmedDeviceDenial)] + input.files
+        let context = try encoder.encode(parts)
+        // Larger contexts remain fully supported with the historical encoding.
+        readback = input.canRetain(contextSize: context.count) ? (input, context) : nil
+        return context
+    }
+}
+
 nonisolated struct SyncStoreActiveGeneration: @unchecked Sendable {
     let container: ModelContainer
     let manifest: SyncStoreGenerationManifest?
+    // Encoding reuse belongs to this exact immutable manifest value and
+    // byte-identical fresh context captures of this active generation.
+    private let physicalContextEncoding: PhysicalProofContextEncoding?
+
+    init(container: ModelContainer, manifest: SyncStoreGenerationManifest?) {
+        self.container = container
+        self.manifest = manifest
+        physicalContextEncoding = manifest.map { PhysicalProofContextEncoding(manifest: $0) }
+    }
+
+    fileprivate func encodedContextForPhysicalProof(_ input: PhysicalProofContextInput) throws -> Data {
+        guard let physicalContextEncoding else {
+            throw LocalCatalogPhysicalProofStore.Failure.unavailable
+        }
+        return try physicalContextEncoding.encoded(input)
+    }
 
     var presentationID: String {
         manifest?.generationID.uuidString.lowercased() ?? "legacy-default-store"
@@ -603,7 +690,12 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
 
     func storeURLForLocalBodyReadback(_ manifest: SyncStoreGenerationManifest) throws -> URL {
         lock.lock(); defer { lock.unlock() }
-        guard try decodeAndValidateManifestIfPresent() == manifest else { throw ShopSyncRecoveryContractError.checkpointChanged }
+        // The active fence memo rereads and copies the full pointer bytes on
+        // every access. Reuse its validated decoding, then check the live
+        // generation directory and store path as before.
+        guard try decodeActiveFenceManifestWithLockHeld() == manifest else {
+            throw ShopSyncRecoveryContractError.checkpointChanged
+        }
         return try resolvedStoreURL(for: manifest)
     }
 
@@ -705,7 +797,7 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         captureFrontier = .contextBefore
 #endif
 // TASK145_CAPTURE_FRONTIER_END contextBefore
-        let context = try physicalBodyProofContext(manifest: manifest)
+        let context = try physicalBodyProofContext(for: active, manifest: manifest)
         var files: [LocalCatalogPhysicalProofStore.File] = []
         var total = 0
         for state in fence.files {
@@ -748,7 +840,7 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         captureFrontier = .contextAfter
 #endif
 // TASK145_CAPTURE_FRONTIER_END context-after
-        let finalContext = try physicalBodyProofContext(manifest: manifest)
+        let finalContext = try physicalBodyProofContext(for: active, manifest: manifest)
 // TASK145_CAPTURE_FRONTIER_BEGIN context-equality
 #if DEBUG
         captureFrontier = .contextEquality
@@ -831,43 +923,40 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
         }
     }
 
-    private func physicalBodyProofContext(manifest: SyncStoreGenerationManifest) throws -> Data {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+    private func physicalBodyProofContext(
+        for active: SyncStoreActiveGeneration, manifest: SyncStoreGenerationManifest
+    ) throws -> Data {
         let binding = AccountBindingStore(defaults: defaults)
         let shops = SelectedShopStore(defaults: defaults)
-        // Full manifest covers account/shop/device/store/generation/schema,
-        // protocol, checkpoint, baseline and immutable verification metadata.
-        // selectedAt refreshes do not change authority. Every other selected
-        // field remains attested exactly, and publication rechecks live authority.
-        // Discovery loading is not body provenance. Publication still requires
-        // current resolution readiness under the original scope lease.
-        var parts: [Data?] = [try encoder.encode(manifest),
-            try encoder.encode(binding.currentBinding),
-            try encoder.encode(shops.selectedShop(accountHash: manifest.accountHash).map { selected in
-                PhysicalBodyProofSelectedShopAuthority(shopID: selected.shopID,
-                    code: selected.code, name: selected.name, role: selected.role,
-                    status: selected.status, selectable: selected.selectable, canWrite: selected.canWrite)
-            }),
-            try encoder.encode(defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1")),
-            try encoder.encode(binding.hasPendingReplacementJournal),
-            try encoder.encode(shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
-                shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash))]
+        // Capture every live source of the historical context before considering
+        // encoding reuse. In particular selection refresh timestamps remain in
+        // the byte identity even though the authority projection omits them.
+        let bindingData = PhysicalProofContextInput.owned(binding.currentBindingData)
+        let selectedShopData = PhysicalProofContextInput.owned(
+            shops.selectedShopData(accountHash: manifest.accountHash))
+        let activeAccount = defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1").map { Data($0.utf8) }
+        let pendingJournal = binding.hasPendingReplacementJournal
+        let denied = shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
+            shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash)
+        var files: [Data?] = []
         for url in [manifestURL, recoveryJournalURL, recoveryFinalizationURL] {
             // Missing versus empty is distinct. Permission/layout/read errors
             // cannot be converted into an absent journal or finalization.
             var isDirectory: ObjCBool = false
             if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
                 guard !isDirectory.boolValue else { throw LocalCatalogPhysicalProofStore.Failure.unavailable }
-                parts.append(try LocalCatalogPhysicalProofStore.readData(url, maximumBytes: 512 * 1_024))
+                files.append(try LocalCatalogPhysicalProofStore.readData(url, maximumBytes: 512 * 1_024))
             } else {
                 let parent = url.deletingLastPathComponent()
                 guard try fileManager.contentsOfDirectory(atPath: parent.path).contains(url.lastPathComponent) == false else {
                     throw LocalCatalogPhysicalProofStore.Failure.unavailable
                 }
-                parts.append(nil)
+                files.append(nil)
             }
         }
-        return try encoder.encode(parts)
+        return try active.encodedContextForPhysicalProof(.init(bindingData: bindingData,
+            selectedShopData: selectedShopData, activeAccountUTF8: activeAccount,
+            hasPendingReplacementJournal: pendingJournal, confirmedDeviceDenial: denied, files: files))
     }
 
     func activate(
@@ -1711,6 +1800,7 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     private var manifestQualificationLaunch: (id: UUID, started: Bool, drainsPredecessor: Bool)?
     #if DEBUG
     private var rootQualificationObservationTicket: UInt64 = 0
+    private var qualificationRetiredForTesting = false
     // Tests hold the real detached readback before its existing publication guards.
     var localBodyQualificationBeforePublicationForTesting: (@MainActor () async -> Void)? {
         didSet {
@@ -1738,6 +1828,40 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     }
     private var emptyRootProof: EmptyRootProof?
     private var emptyPublicationSuccessorBudget = 0
+
+    private var displayedRootFence: LocalModelGenerationFence?
+
+    /// The environment reference is stable until the displayed physical
+    /// container changes. Retained old views still evaluate the live fence.
+    var rootGenerationFence: LocalModelGenerationFence {
+        if let displayedRootFence, displayedRootFence.matches(controller: self, displayedContainer: modelContainer) {
+            return displayedRootFence
+        }
+        let next = LocalModelGenerationFence(controller: self, displayedContainer: modelContainer)
+        displayedRootFence = next
+        return next
+    }
+
+    private var displayedBusinessAccess: LocalBusinessAccessGate?
+
+    func rootBusinessAccessGate(fence: LocalModelGenerationFence, displayedContainer: ModelContainer,
+                                authViewModel: SupabaseAuthViewModel,
+                                authorizationState: LocalAuthorizationRevisionState,
+                                shopContext: ShopContext) -> LocalBusinessAccessGate {
+        let revision = LocalBusinessAccessGate.Revision(ownerUserID: authViewModel.localMutationOwnerUserID,
+            authorizationRevision: authorizationState.revision, bodyQualificationRevision: localBodyQualificationRevision,
+            scopeLeaseGeneration: Task126OwnerStoreGate.localBodyProofAdmissionGeneration(),
+            manifest: activeManifest, shopContext: shopContext)
+        if let displayedBusinessAccess, displayedBusinessAccess.matches(fence: fence, controller: self,
+            displayedContainer: displayedContainer, authViewModel: authViewModel,
+            authorizationState: authorizationState, revision: revision) {
+            return displayedBusinessAccess
+        }
+        let next = LocalBusinessAccessGate(fence: fence, controller: self, displayedContainer: displayedContainer,
+            authViewModel: authViewModel, authorizationState: authorizationState, revision: revision)
+        if fence.admits(controller: self, displayedContainer: displayedContainer) { displayedBusinessAccess = next }
+        return next
+    }
 
     var modelContainer: ModelContainer { active.container }
     var activeManifest: SyncStoreGenerationManifest? { active.manifest }
@@ -1943,6 +2067,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     }
 
     private func scheduleDurableQualificationRefresh(generationID: UUID, ownerUserID: UUID?) {
+        #if DEBUG
+        guard !qualificationRetiredForTesting else { return }
+        #endif
         guard active.manifest?.generationID == generationID else { return }
         durableQualificationRefreshTask?.cancel()
         durableQualificationRefreshTask = Task { [weak self] in
@@ -1961,6 +2088,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
 
     func startLocalBodyQualification(ownerUserID: UUID? = nil, refreshingDurableProof: Bool = false,
                                      allowsCachedStartupRead: Bool = false) {
+        #if DEBUG
+        guard !qualificationRetiredForTesting else { return }
+        #endif
         guard let repository else {
             #if DEBUG
             Task144RootObservation.record("body-start", "branch.repository-absent", callsite: "SyncStoreGeneration.startLocalBodyQualification")
@@ -2212,12 +2342,21 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             guard rejected.isEmpty else { throw SyncStoreGenerationError.activationReadBackFailed }
                         }
                         stage = "capture-after"
+                        #if DEBUG
+                        var probe = B2QualificationTimingProbe("worker-after-reuse", active: reused)
+                        #endif
                         let after = try repository.captureActiveMutationFence(for: captured)
+                        #if DEBUG
+                        probe.mark("fence-after")
+                        #endif
                         guard before == after else { throw ShopSyncRecoveryContractError.checkpointChanged }
                         var physicalAfter: LocalCatalogPhysicalProofStore.Snapshot?
                         if physicalBefore != nil {
                             physicalAfter = try? repository.capturePhysicalBodyProof(for: captured, fence: after)
                         }
+                        #if DEBUG
+                        probe.mark("snapshot-after")
+                        #endif
                         if reused, physicalBefore != physicalAfter {
                             throw ShopSyncRecoveryContractError.checkpointChanged
                         }
@@ -2229,13 +2368,34 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             // Contention or a revoked permit simply leaves the
                             // original MainActor publication to decide admission.
                             let accepted = LocalCatalogPhysicalProofStore.withLatestBinding(reuseToken) {
-                                Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
+                                #if DEBUG
+                                probe.mark("protected-binding-ready")
+                                #endif
+                                let admitted = Task126OwnerStoreGate.acceptCachedLocalReadProofs(container: container, manifest: manifest,
                                     publication: earlyMemoPublication, fence: after) {
-                                    (try? repository.capturePhysicalBodyProof(for: captured, fence: after)) == verified
-                                        && LocalCatalogPhysicalProofStore.capsuleStillMatches(reuseToken,
-                                            capsuleURL: repository.physicalBodyProofURL)
+                                    #if DEBUG
+                                    probe.mark("lease-validation-entry")
+                                    #endif
+                                    let snapshotMatches = (try? repository.capturePhysicalBodyProof(for: captured, fence: after)) == verified
+                                    #if DEBUG
+                                    probe.mark("snapshot-under-lease")
+                                    #endif
+                                    guard snapshotMatches else { return false }
+                                    let capsuleMatches = LocalCatalogPhysicalProofStore.capsuleStillMatches(reuseToken,
+                                        capsuleURL: repository.physicalBodyProofURL)
+                                    #if DEBUG
+                                    probe.mark("capsule-under-lease")
+                                    #endif
+                                    return capsuleMatches
                                 }
+                                #if DEBUG
+                                probe.mark("lease-return")
+                                #endif
+                                return admitted
                             }
+                            #if DEBUG
+                            probe.mark("publication-return")
+                            #endif
                             #if DEBUG
                             if accepted { Task144RootObservation.recordCachedCatalogRowStage("memo-read-authority") }
                             #else
@@ -2243,6 +2403,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             #endif
                         }
                         let sealCandidate = !reused && physicalBefore == physicalAfter ? physicalAfter : nil
+                        #if DEBUG
+                        probe.mark("eligibility")
+                        probe.emit()
+                        #endif
 // TASK145_PHYSICAL_FRONTIER_BEGIN eligibility
 #if DEBUG
                         var contextSame = -1, identitySame = -1, membershipSame = -1
@@ -2324,8 +2488,12 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                     var cachedReadsPublished = false
                     #if DEBUG
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-entry")
+                    var mainProbe = B2QualificationTimingProbe("main-publication", active: readback.reuseToken != nil)
                     #endif
                     published = LocalCatalogPhysicalProofStore.withLatestBinding(readback.reuseToken) {
+                        #if DEBUG
+                        mainProbe.mark("protected-binding-ready")
+                        #endif
                         var canPublishCachedReads = false
                         let acceptedBody = Task126OwnerStoreGate.acceptLocalBodyProof(container: container, fence: fence, didAcceptProof: {
                             if let snapshot = readback.reusableSnapshot {
@@ -2343,6 +2511,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                 return false
                             }
                         }
+                        #if DEBUG
+                        mainProbe.mark("physical-snapshot-verified")
+                        #endif
                         let selectedStore = SelectedShopStore(defaults: self.defaults)
                         let currentBinding = AccountBindingStore(defaults: self.defaults)
                         let currentJournal = currentBinding.pendingRecoveryJournal
@@ -2379,6 +2550,9 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                               observeAuthority(device.map(DeviceInstallIDStore.identityHash(for:)) == manifest.deviceIdentityHash, "device-manifest-mismatch"),
                               observeAuthority((ownerUserID == nil || !selectedStore.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
                                 shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash)), "confirmed-device-denial") else { return false }
+                        #if DEBUG
+                        mainProbe.mark("base-scope-authority-verified")
+                        #endif
                         if expectedPendingJournal {
                             guard let journal = observeOptional(currentJournal, "journal-absent"),
                                   observeAuthority(journal.mode == .sameScopeRecovery, "journal-not-same-scope"),
@@ -2391,8 +2565,14 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             return false
                         }
                         authorityClosurePassed = true
+                        #if DEBUG
+                        mainProbe.mark("resolution-ready")
+                        #endif
                         return true
                     }
+                        #if DEBUG
+                        mainProbe.mark("body-proof-return")
+                        #endif
                         // The exact local archive can serve reads during shop
                         // discovery. The full proof and writers still require
                         // a resolved shop. Recheck the current lease and fence.
@@ -2408,6 +2588,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         return acceptedBody
                     }
                     #if DEBUG
+                    mainProbe.mark("publication-return")
+                    mainProbe.emit()
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-return")
                     #endif
                     if published { return true }
@@ -2791,6 +2973,25 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
             return false
         }
     }
+
+    #if DEBUG
+    /// Model the end of one test-owned controller's lifetime before another
+    /// controller opens its files. Drain the actual workers and reject even a
+    /// didCommit maintenance callback still queued to MainActor.
+    func retireLocalQualificationsForTesting() async {
+        qualificationRetiredForTesting = true
+        manifestQualificationRequested = false
+        revokeCachedReadPublication()
+        let refresh = durableQualificationRefreshTask
+        let qualification = localBodyQualificationTask
+        refresh?.cancel()
+        qualification?.cancel()
+        _ = await qualification?.value
+        await refresh?.value
+        durableQualificationRefreshTask = nil
+        localBodyQualificationTask = nil
+    }
+    #endif
 
     func awaitLocalBodyQualification() async -> Bool {
         if let localBodyQualificationTask { return await localBodyQualificationTask.value }

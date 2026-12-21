@@ -123,6 +123,20 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     // process/main CPU at five closed boundaries; no sampling task is added.
     private var cachedCatalogResources: [String: [String: UInt64]] = [:]
     private var cachedCatalogStartupBoundaries: [String: [String: UInt64]] = [:]
+    private var cachedCatalogWorkerProfiles: [[String: Any]] = []
+    private var cachedCatalogWorkerProfilesDropped = 0
+
+    // Preserve the actual sampled times in the existing closed readback. A
+    // synchronous OS log can stall the worker after the lease has returned.
+    static func recordCachedCatalogWorkerProfile(_ profile: [String: Any]) {
+        guard observesCachedCatalogCosts else { return }
+        shared.lock.lock(); defer { shared.lock.unlock() }
+        guard shared.cachedCatalogWorkerProfiles.count < 8 else {
+            shared.cachedCatalogWorkerProfilesDropped += 1
+            return
+        }
+        shared.cachedCatalogWorkerProfiles.append(profile)
+    }
 
     static func recordCachedCatalogStartupBoundary(_ phase: String) {
         guard observesCachedCatalogCosts else { return }
@@ -238,7 +252,9 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
             "firstRowStages": shared.cachedCatalogRowStages,
             "mainSynchronousCostsInclusive": shared.cachedCatalogSynchronousCosts,
             "cumulativeResourceSnapshots": shared.cachedCatalogResources,
-            "startupBoundaries": shared.cachedCatalogStartupBoundaries]
+            "startupBoundaries": shared.cachedCatalogStartupBoundaries,
+            "workerProfiles": shared.cachedCatalogWorkerProfiles,
+            "workerProfilesDropped": shared.cachedCatalogWorkerProfilesDropped]
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }
@@ -655,7 +671,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     let shopContextStore: ShopContextStore
     let stateStore: SyncStateStore
     private let usesT18AutomaticHeldRecovery: Bool
-    private let observesT18IdleTabTransitions: Bool
+    private let observesT18TabTransitions: Bool
     private let observesT18OSOffline: Bool
     private var t18OSPathObserver: AutomaticSyncNetworkReachabilityObserver?
     private var t18OSPathSequence = 0
@@ -823,8 +839,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         namespace = runID
         emptyBootstrap = ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_EMPTY_BOOTSTRAP"] == "1"
         let t18Environment = ProcessInfo.processInfo.environment
-        observesT18IdleTabTransitions = t18Environment["TASK145_T18_OBSERVATION"] == "1"
-            && t18Environment["TASK145_SCOPE_INCREMENTAL_UI"] == "healthy-incremental"
+        observesT18TabTransitions = t18Environment["TASK145_T18_OBSERVATION"] == "1"
+            && ["healthy-incremental", "membership-refusal"].contains(t18Environment["TASK145_SCOPE_INCREMENTAL_UI"] ?? "")
         // This requests observation only; it never supplies a connectivity result.
         observesT18OSOffline = t18Environment["TASK145_T18_OBSERVATION"] == "1"
             && t18Environment["TASK146_T18_OS_OFFLINE"] == "1"
@@ -1403,7 +1419,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
 
     // TASK145_T18_INSERT_BEGIN passive-snapshot
     func recordT18TabTransition(_ stage: String, tab: Int, currentTab: Int, presentationID: String) {
-        guard usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions else { return }
+        guard usesT18AutomaticHeldRecovery || observesT18TabTransitions else { return }
         guard t18TabTransitions.count < 24 else {
             t18DroppedTabTransitions += 1
             return
@@ -1477,7 +1493,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         result["journalPresent"] = journalPresent
         result["journalPhase"] = journal?.phase.rawValue ?? "none"
         result["heldPage"] = facts.contains("task144.controlled.held") && transport.holdsProducts && !transport.isReleased
-        if usesT18AutomaticHeldRecovery || observesT18IdleTabTransitions {
+        if usesT18AutomaticHeldRecovery || observesT18TabTransitions {
             result["tabTransitions"] = t18TabTransitions
             result["droppedTabTransitions"] = t18DroppedTabTransitions
         }
@@ -3755,7 +3771,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         guard payload != lastObservationPayload else { return }
         lastObservationPayload = payload
         observationSequence += 1
-        automaticReadback = payload + ";sequence=\(observationSequence);captured-uptime=\(ProcessInfo.processInfo.systemUptime)"
+        // The native AX snapshot bounds the value to 512 characters. Publish
+        // a digest of the same complete T19 state first, so the passive driver
+        // only retrieves the long live value when that exact state changes.
+        var t19Prefix = ""
+        if t19Control != nil, let state = diagnostic.first(where: { $0.hasPrefix("task145.t19.") }) {
+            t19Prefix = "task146.t19.state-sha256.\(ShopSyncRecoveryCanonical.sha256(state));"
+        }
+        automaticReadback = t19Prefix + payload + ";sequence=\(observationSequence);captured-uptime=\(ProcessInfo.processInfo.systemUptime)"
     }
 
     private static func phaseKind(_ phase: SyncPhase) -> String {

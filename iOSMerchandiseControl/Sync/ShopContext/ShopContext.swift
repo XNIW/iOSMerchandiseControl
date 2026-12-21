@@ -269,9 +269,17 @@ nonisolated final class SelectedShopStore: @unchecked Sendable {
         }
     }
 
-    func selectedShop(accountHash: String) -> SelectedShop? {
-        guard let data = defaults.data(forKey: key(accountHash: accountHash)) else { return nil }
+    func selectedShopData(accountHash: String) -> Data? {
+        defaults.data(forKey: key(accountHash: accountHash))
+    }
+
+    static func decodeSelectedShopData(_ data: Data?) -> SelectedShop? {
+        guard let data else { return nil }
         return try? JSONDecoder().decode(SelectedShop.self, from: data)
+    }
+
+    func selectedShop(accountHash: String) -> SelectedShop? {
+        Self.decodeSelectedShopData(selectedShopData(accountHash: accountHash))
     }
 
     func readSelectionStamp(accountHash: String) -> String? {
@@ -285,19 +293,24 @@ nonisolated final class SelectedShopStore: @unchecked Sendable {
     }
 
     @discardableResult
-    func save(_ selectedShop: SelectedShop, accountHash: String) -> Bool {
+    func save(_ selectedShop: SelectedShop, accountHash: String, resolutionReady: Bool = true) -> Bool {
         guard let data = try? JSONEncoder().encode(selectedShop) else { return false }
         Task126OwnerStoreGate.withAutomaticScopeLeaseInvalidated {
             let previous = self.selectedShop(accountHash: accountHash)
             if previous?.shopID != selectedShop.shopID || previous?.selectable != selectedShop.selectable
-                || previous?.status != selectedShop.status {
+                || previous?.status != selectedShop.status || previous?.canWrite != selectedShop.canWrite
+                || previous?.role != selectedShop.role {
                 defaults.set(UUID().uuidString, forKey: selectionStampKey(accountHash: accountHash))
             }
             defaults.set(data, forKey: key(accountHash: accountHash))
-            defaults.set(true, forKey: resolutionKey(accountHash: accountHash))
+            if resolutionReady {
+                defaults.set(true, forKey: resolutionKey(accountHash: accountHash))
+            } else {
+                defaults.removeObject(forKey: resolutionKey(accountHash: accountHash))
+            }
         }
         return self.selectedShop(accountHash: accountHash) == selectedShop
-            && isResolutionReady(accountHash: accountHash)
+            && isResolutionReady(accountHash: accountHash) == resolutionReady
     }
 
     @discardableResult
@@ -450,8 +463,12 @@ actor MobileLinkedShopService: LinkedShopFetching {
             throw await remote.mapDecodingError(error)
         } catch let error as PostgrestError {
             throw await remote.mapPostgrestError(error)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as URLError {
-            throw await remote.networkError(error)
+            // Preserve the typed distinction between cancellation, unavailable
+            // transport and permanent failure before the legacy wrapper loses it.
+            throw AutomaticSyncFailure.classify(error)
         } catch {
             throw SupabaseTransportClientError.unknown(message: String(describing: error))
         }
@@ -603,6 +620,26 @@ final class ShopContextStore: ObservableObject {
     private let accountBindingStore: AccountBindingStore
     private let now: () -> Date
     private var refreshGeneration = 0
+    private struct TransientDiscoveryRetry {
+        let ownerUserID: UUID
+        let selection: SelectedShop
+        let selectionStamp: String?
+        let authorizationRevision: Int
+        let binding: AccountBinding?
+        let journal: AccountRecoveryJournalSnapshot?
+        var notBefore: Date?
+        var remainingAttempts: Int
+    }
+    // One finite window per real network/foreground opportunity; the existing
+    // 30-second safety poll must not issue unbounded discovery retries.
+    private static let maximumDiscoveryAttempts = 3
+    private var transientDiscoveryRetry: TransientDiscoveryRetry?
+    private struct InFlightDiscoveryRetry {
+        let scope: TransientDiscoveryRetry
+        let generation: Int
+        var renewRequested = false
+    }
+    private var inFlightDiscoveryRetry: InFlightDiscoveryRetry?
 
     init(
         fetcher: any LinkedShopFetching = EmptyLinkedShopFetcher(),
@@ -618,8 +655,22 @@ final class ShopContextStore: ObservableObject {
     }
 
     func refresh(ownerUserID: UUID?) async {
+        await refresh(ownerUserID: ownerUserID, retryAdmission: nil)
+    }
+
+    private func refresh(ownerUserID: UUID?, retryAdmission: (@MainActor () -> Bool)?) async {
+        let previousRetry = transientDiscoveryRetry
+        transientDiscoveryRetry = nil
         refreshGeneration &+= 1
         let expectedGeneration = refreshGeneration
+        if let previousRetry, retryAdmission != nil {
+            inFlightDiscoveryRetry = InFlightDiscoveryRetry(scope: previousRetry, generation: expectedGeneration)
+        } else {
+            inFlightDiscoveryRetry = nil
+        }
+        defer {
+            if inFlightDiscoveryRetry?.generation == expectedGeneration { inFlightDiscoveryRetry = nil }
+        }
         guard let ownerUserID else {
             selectedStore.noteActiveAccount(nil)
             context = .legacy
@@ -637,15 +688,65 @@ final class ShopContextStore: ObservableObject {
             linkedShops: context.accountHash == accountHash ? context.linkedShops : [],
             selectedShop: localSelection, syncAllowed: false, errorMessage: nil)
 
+        // The current retry must still own its original account and local
+        // selection after a suspended RPC; even a late successful response
+        // cannot publish a resolution from a canceled or retired root.
+        func originalRetryScopeIsCurrent() -> Bool {
+            guard let previousRetry else { return false }
+            return retryScopeIsCurrent(previousRetry, ownerUserID: ownerUserID)
+        }
+
+        func applyingCoalescedRenewal(to retry: TransientDiscoveryRetry) -> TransientDiscoveryRetry {
+            guard inFlightDiscoveryRetry?.generation == expectedGeneration,
+                  inFlightDiscoveryRetry?.renewRequested == true else { return retry }
+            var renewed = retry
+            renewed.remainingAttempts = Self.maximumDiscoveryAttempts
+            return renewed
+        }
+
+        func keepRetryUnresolved() {
+            if let previousRetry, originalRetryScopeIsCurrent() {
+                transientDiscoveryRetry = applyingCoalescedRenewal(to: previousRetry)
+            }
+        }
+
         do {
             let linkedShops = try await fetcher.fetchLinkedShops()
             guard refreshGeneration == expectedGeneration else { return }
+            if let retryAdmission, !retryAdmission() || !originalRetryScopeIsCurrent() {
+                keepRetryUnresolved()
+                return
+            }
             let resolution = ShopContextResolver.resolve(
                 accountHash: accountHash,
                 linkedShops: linkedShops,
                 persistedSelection: persistedSelection,
                 now: now()
             )
+            if retryAdmission != nil, let localSelection {
+                // The ordinary resolver may select the only other shop. An
+                // automatic retry may only restore the original bound scope.
+                guard let restored = resolution.selectedShopToPersist,
+                      restored.shopID == localSelection.shopID else {
+                    guard selectedStore.clear(accountHash: accountHash) else {
+                        context = .blocked(accountHash: accountHash, message: nil)
+                        return
+                    }
+                    context = ShopContext(accountHash: accountHash,
+                        linkedShops: resolution.context.linkedShops, selectedShop: nil, syncAllowed: false)
+                    return
+                }
+                if !restored.canWrite {
+                    // Persist the real membership downgrade without publishing
+                    // online-ready authority, including during the write itself.
+                    guard selectedStore.save(restored, accountHash: accountHash, resolutionReady: false) else {
+                        context = .blocked(accountHash: accountHash, message: nil)
+                        return
+                    }
+                    context = resolution.context.blocked(message: nil)
+                    return
+                }
+            }
             let persisted: Bool
             if let selectedShop = resolution.selectedShopToPersist {
                 persisted = selectedStore.save(selectedShop, accountHash: accountHash)
@@ -659,6 +760,10 @@ final class ShopContextStore: ObservableObject {
             context = resolution.context
         } catch {
             guard refreshGeneration == expectedGeneration else { return }
+            if let retryAdmission, !retryAdmission() || !originalRetryScopeIsCurrent() {
+                keepRetryUnresolved()
+                return
+            }
             let restoredSelection: SelectedShop?
             if Self.isConfirmedPermissionRefusal(error) {
                 _ = selectedStore.clear(accountHash: accountHash)
@@ -669,6 +774,19 @@ final class ShopContextStore: ObservableObject {
                 ) ? persistedSelection : nil
             } else {
                 restoredSelection = nil
+            }
+            let failure = AutomaticSyncFailure.classify(error)
+            if let restoredSelection, failure.disposition == .transient {
+                if var retry = previousRetry, retryAdmission != nil {
+                    retry.notBefore = failure.retryAfterUntil
+                    transientDiscoveryRetry = applyingCoalescedRenewal(to: retry)
+                } else {
+                    transientDiscoveryRetry = TransientDiscoveryRetry(ownerUserID: ownerUserID,
+                        selection: restoredSelection, selectionStamp: selectedStore.readSelectionStamp(accountHash: accountHash),
+                        authorizationRevision: selectedStore.localAuthorizationRevision,
+                        binding: accountBindingStore.currentBinding, journal: accountBindingStore.pendingRecoveryJournal,
+                        notBefore: failure.retryAfterUntil, remainingAttempts: Self.maximumDiscoveryAttempts)
+                }
             }
             if context.accountHash == accountHash {
                 context = ShopContext(
@@ -688,6 +806,53 @@ final class ShopContextStore: ObservableObject {
                 )
             }
         }
+    }
+
+    /// Only retry a failed discovery for the same locally authorized selection.
+    /// A successful server discovery is still required before online writes.
+    private func retryScopeIsCurrent(_ retry: TransientDiscoveryRetry, ownerUserID: UUID) -> Bool {
+        let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
+        guard retry.ownerUserID == ownerUserID, context.accountHash == accountHash,
+              !context.syncAllowed, !selectedStore.isResolutionReady(accountHash: accountHash),
+              context.selectedShop == retry.selection,
+              selectedStore.selectedShop(accountHash: accountHash) == retry.selection,
+              selectedStore.readSelectionStamp(accountHash: accountHash) == retry.selectionStamp,
+              selectedStore.localAuthorizationRevision == retry.authorizationRevision,
+              accountBindingStore.currentBinding == retry.binding,
+              accountBindingStore.pendingRecoveryJournal == retry.journal else { return false }
+        return accountBindingStore.permitsLocalShopSelection(ownerUserID: ownerUserID, selectedShop: retry.selection)
+    }
+
+    func needsTransientDiscoveryRetry(ownerUserID: UUID) -> Bool {
+        guard let retry = transientDiscoveryRetry, retry.remainingAttempts > 0,
+              retry.notBefore.map({ now() >= $0 }) ?? true else { return false }
+        return retryScopeIsCurrent(retry, ownerUserID: ownerUserID)
+    }
+
+    func renewTransientDiscoveryBudget(ownerUserID: UUID) {
+        if var retry = transientDiscoveryRetry, retryScopeIsCurrent(retry, ownerUserID: ownerUserID) {
+            retry.remainingAttempts = Self.maximumDiscoveryAttempts
+            transientDiscoveryRetry = retry
+        } else if var inFlight = inFlightDiscoveryRetry, inFlight.generation == refreshGeneration,
+                  retryScopeIsCurrent(inFlight.scope, ownerUserID: ownerUserID) {
+            // Do not lose a real reconnect while the finite window's final
+            // request is suspended. Coalesce one renewal, never a second RPC.
+            inFlight.renewRequested = true
+            inFlightDiscoveryRetry = inFlight
+        }
+    }
+
+    func retryTransientDiscoveryIfNeeded(ownerUserID: UUID,
+        isStillAdmitted: @escaping @MainActor () -> Bool = { true }) async {
+        guard !Task.isCancelled, isStillAdmitted(),
+              needsTransientDiscoveryRetry(ownerUserID: ownerUserID), var retry = transientDiscoveryRetry else { return }
+        // Decrement before suspension. refresh clears the marker synchronously,
+        // so overlapping real opportunities cannot start another discovery.
+        retry.remainingAttempts -= 1
+        transientDiscoveryRetry = retry
+        await refresh(ownerUserID: ownerUserID, retryAdmission: {
+            !Task.isCancelled && isStillAdmitted()
+        })
     }
 
     private static func isConfirmedPermissionRefusal(_ error: Error) -> Bool {
@@ -712,6 +877,7 @@ final class ShopContextStore: ObservableObject {
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
         let selected = SelectedShop(linkedShop: linkedShop, selectedAt: now())
         guard selectedStore.save(selected, accountHash: accountHash) else { return }
+        transientDiscoveryRetry = nil
         refreshGeneration &+= 1
         context = ShopContext(accountHash: accountHash, linkedShops: context.linkedShops, selectedShop: selected)
     }
@@ -723,6 +889,7 @@ final class ShopContextStore: ObservableObject {
         }
         let selected = SelectedShop(linkedShop: linkedShop, selectedAt: now())
         guard selectedStore.save(selected, accountHash: accountHash) else { return }
+        transientDiscoveryRetry = nil
         refreshGeneration &+= 1
         context = ShopContext(accountHash: accountHash, linkedShops: context.linkedShops, selectedShop: selected)
     }

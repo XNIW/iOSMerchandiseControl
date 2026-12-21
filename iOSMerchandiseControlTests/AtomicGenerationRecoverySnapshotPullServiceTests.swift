@@ -3913,7 +3913,14 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     func testPopulatedManifestQualificationSurvivesNormalSameShopRefreshWithoutManualRestart() async throws {
-        let proof = try await makeRealContinuationProof()
+        var initialCleanup: Task146HeldPreparationCleanup?
+        let proof = try await makeRealContinuationProof(beforeRecovery: { fixture in
+            let cleanup = Task146HeldPreparationCleanup {
+                await fixture.controller.retireLocalQualificationsForTesting()
+            }
+            initialCleanup = cleanup
+            self.addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
+        })
         let fixture = proof.fixture
         let manifest = try XCTUnwrap(fixture.controller.activeManifest)
         let bodyBefore = try completedRecoveryBusinessSnapshot(fixture)
@@ -3934,6 +3941,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let readbackGate = Task144ManifestQualificationGate(entered: readbackEntered)
         reopened.controller.localBodyQualificationBeforePublicationForTesting = { await readbackGate.wait() }
         defer { readbackGate.release() }
+        let qualificationCleanup = Task146HeldPreparationCleanup {
+            readbackGate.release()
+            await reopened.controller.retireLocalQualificationsForTesting()
+        }
+        addTeardownBlock { @MainActor [qualificationCleanup] in await qualificationCleanup.run() }
         let auth = try RI08SyntheticAuth(ownerUserID: reopened.ownerUserID)
         defer { auth.close() }
         XCTAssertTrue(auth.viewModel.isSignedIn)
@@ -3947,7 +3959,16 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: reopened.controller, storeGenerationLease: lease,
             defaults: fixture.defaults, decisionInputProvider: completedRecoveryDecisionProvider(reopened),
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        defer { orchestrator.stop() }
+        let cleanup = Task146HeldPreparationCleanup {
+            readbackGate.release()
+            orchestrator.stop()
+            await runtime.cancelAndWait()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await qualificationCleanup.run()
+            await initialCleanup?.run()
+            await runtime.resumeAfterStoreReplacement()
+        }
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
         await orchestrator.bootstrap(scenePhase: .active)
         await fulfillment(of: [readbackEntered], timeout: 2)
         XCTAssertEqual(state.state.phase, phaseBefore)
@@ -4039,6 +4060,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertNil(binding.pendingRecoveryJournal)
         XCTAssertEqual(auth.networkBlocker.requestCount, 0)
         print("TASK144_MANIFEST_REFRESH current-proof=\(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container)) same-generation=\(reopened.controller.activeManifest == manifest)")
+        await cleanup.run()
     }
 
     func testPopulatedManifestQualificationResumesWhenNormalResolverReadinessArrivesAfterTerminalFalse() async throws {
@@ -4625,38 +4647,65 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     private func assertPopulatedQualificationPendingCatalogResume(change: String) async throws {
         let shouldResume = ["current", "editing", "busy-save", "busy-poll"].contains(change)
-        let setup = try await makePendingAutomaticSequenceFixture()
-        let proof = setup.proof
-        if change == "busy-save" {
-            // Configure this MainActor test remote before any Catalog request;
-            // the later Save must send exactly 2, while all legacy cases use 1.
-            XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
-            proof.remote.prepareProductForPush(ordinaryContinuationProduct(
-                fixture: proof.fixture, id: proof.productID, stock: 0), expectedUpdateStockQuantity: 2)
+        typealias Prepared = (seed: Task145ReleasedFixtureSeed, manifest: SyncStoreGenerationManifest,
+            originalBinding: AccountBinding, scope: Task126VerifiedOwnerStoreScope,
+            journal: AccountRecoveryJournalSnapshot, remote: RI08OrdinaryIncrementalRemote,
+            checkpoint: ShopSyncRecoveryCheckpoint, productID: UUID, changeID: String)
+        weak var previousController: SyncStoreGenerationController?
+        func prepareAndRelease() async throws -> Prepared {
+            var initialCleanup: Task146HeldPreparationCleanup?
+            let setup = try await makePendingAutomaticSequenceFixture(beforeRecovery: { fixture in
+                let cleanup = Task146HeldPreparationCleanup {
+                    await fixture.controller.retireLocalQualificationsForTesting()
+                }
+                initialCleanup = cleanup
+                self.addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
+            })
+            let proof = setup.proof
+            if change == "busy-save" {
+                // Configure this MainActor test remote before any Catalog request;
+                // the later Save must send exactly 2, while all legacy cases use 1.
+                XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
+                proof.remote.prepareProductForPush(ordinaryContinuationProduct(
+                    fixture: proof.fixture, id: proof.productID, stock: 0), expectedUpdateStockQuantity: 2)
+            }
+            let manifest = try XCTUnwrap(proof.fixture.controller.activeManifest)
+            let binding = AccountBindingStore(defaults: proof.fixture.defaults)
+            let originalBinding = try XCTUnwrap(binding.currentBinding)
+            XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
+                storeIdentity: manifest.storeIdentity, reason: "populated-qualification-auto-resume",
+                deviceIdentityHash: proof.scope.deviceIdentityHash))
+            var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: proof.fixture.ownerUserID,
+                defaults: proof.fixture.defaults, allowsPendingSameScopeRecovery: true)
+            XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
+                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+                generationID: manifest.generationID, scope: scope))
+            scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: proof.fixture.ownerUserID,
+                defaults: proof.fixture.defaults, allowsPendingSameScopeRecovery: true)
+            XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
+                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+                generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
+                watermark: try XCTUnwrap(manifest.checkpoint.maxEventID),
+                baselineRunID: manifest.baselineRunID, scope: scope))
+            let journal = try XCTUnwrap(binding.pendingRecoveryJournal)
+            previousController = proof.fixture.controller
+            // A real process reopen cannot leave the prior generation's
+            // scheduled post-Save maintenance running in another controller.
+            let cleanup = try XCTUnwrap(initialCleanup)
+            await cleanup.run()
+            return (Task145ReleasedFixtureSeed(proof.fixture), manifest, originalBinding,
+                scope, journal, proof.remote, proof.checkpoint, proof.productID, setup.changeID)
         }
-        let manifest = try XCTUnwrap(proof.fixture.controller.activeManifest)
-        let binding = AccountBindingStore(defaults: proof.fixture.defaults)
-        let originalBinding = try XCTUnwrap(binding.currentBinding)
-        XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
-            storeIdentity: manifest.storeIdentity, reason: "populated-qualification-auto-resume",
-            deviceIdentityHash: proof.scope.deviceIdentityHash))
-        var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: proof.fixture.ownerUserID,
-            defaults: proof.fixture.defaults, allowsPendingSameScopeRecovery: true)
-        XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
-            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-            generationID: manifest.generationID, scope: scope))
-        scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: proof.fixture.ownerUserID,
-            defaults: proof.fixture.defaults, allowsPendingSameScopeRecovery: true)
-        XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
-            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-            generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
-            watermark: try XCTUnwrap(manifest.checkpoint.maxEventID),
-            baselineRunID: manifest.baselineRunID, scope: scope))
-        let journal = try XCTUnwrap(binding.pendingRecoveryJournal)
+        let prepared = try await prepareAndRelease()
+        guard previousController == nil else {
+            return XCTFail("The controller from before the reopen must be released")
+        }
+        let (seed, manifest, originalBinding, scope, journal, remote, checkpoint, productID, changeID) = prepared
 
         // The reopened production controller starts its own real file readback.
         // Hold only publication, so ordinary bootstrap races the unqualified body.
-        let fixture = try reopenFixture(proof.fixture)
+        let fixture = try reopenFixture(seed)
+        let binding = AccountBindingStore(defaults: fixture.defaults)
         let controller = fixture.controller
         let container = controller.modelContainer
         let entered = expectation(description: "Populated readback held before publication: \(change)")
@@ -4667,6 +4716,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             await gate.wait()
         }
         defer { gate.release(); controller.localBodyQualificationBeforePublicationForTesting = nil }
+        let qualificationCleanup = Task146HeldPreparationCleanup {
+            gate.release()
+            await controller.retireLocalQualificationsForTesting()
+        }
+        addTeardownBlock { @MainActor [qualificationCleanup] in await qualificationCleanup.run() }
         // This waits for preparation of the real cold file readback, before
         // exercising the recovery/editor contract. Keep the two-second
         // negative control below; no application startup deadline is moved.
@@ -4681,18 +4735,18 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         state.recordRunResult(.recoveryRequired())
         let lease = try XCTUnwrap(controller.captureLease(for: container))
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
-            checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(
-                fixture: fixture, id: proof.productID, stock: 0)])
+            checkpoints: [checkpoint], productRows: [ordinaryContinuationProduct(
+                fixture: fixture, id: productID, stock: 0)])
         let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: container,
-                remote: proof.remote, defaults: fixture.defaults),
+                remote: remote, defaults: fixture.defaults),
             productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: SyncEventIncrementalPullService(modelContainer: container,
-                remote: proof.remote, defaults: fixture.defaults, storeGenerationController: controller),
+                remote: remote, defaults: fixture.defaults, storeGenerationController: controller),
             recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: SyncActivityRegistrationService(modelContainer: container,
-                recorder: proof.remote, defaults: fixture.defaults),
+                recorder: remote, defaults: fixture.defaults),
             deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
             defaults: fixture.defaults,
             runAdmissionValidator: { try await MainActor.run { try controller.validateLease(lease) } }))
@@ -4702,7 +4756,15 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: controller, storeGenerationLease: lease,
             defaults: fixture.defaults, decisionInputProvider: completedRecoveryDecisionProvider(fixture),
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        defer { orchestrator.stop() }
+        let cleanup = Task146HeldPreparationCleanup {
+            gate.release()
+            orchestrator.stop()
+            await runtime.cancelAndWait()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await qualificationCleanup.run()
+            await runtime.resumeAfterStoreReplacement()
+        }
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
         let premature = expectation(description: "No runtime attempt before actual body proof: \(change)")
         premature.isInverted = true
         runtime.expectedCompletions = [premature]
@@ -4710,12 +4772,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let budgetBefore = fixture.defaults.data(forKey: budgetKey)
         await orchestrator.bootstrap(scenePhase: .active)
         await fulfillment(of: [premature], timeout: 2)
-        print("TASK144_POPULATED_RESUME case=\(change) before-proof-runs=\(runtime.results.count) errors=\(runtime.results.map { $0.errorCode ?? "none" }) remote=\(proof.remote.catalogPushCallCount)")
+        print("TASK144_POPULATED_RESUME case=\(change) before-proof-runs=\(runtime.results.count) errors=\(runtime.results.map { $0.errorCode ?? "none" }) remote=\(remote.catalogPushCallCount)")
         XCTAssertTrue(runtime.actions.isEmpty, "An unqualified body must defer before runtime admission")
         XCTAssertEqual(fixture.defaults.data(forKey: budgetKey), budgetBefore,
             "Waiting for body qualification must not consume the recovery retry budget")
-        XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
-        XCTAssertEqual(proof.remote.recordRequests.count, 0)
+        XCTAssertEqual(remote.catalogPushCallCount, 0)
+        XCTAssertEqual(remote.recordRequests.count, 0)
         XCTAssertEqual(try completedRecoveryBusinessSnapshot(fixture), bodyBefore)
 
         if change == "stopped" { orchestrator.stop() }
@@ -4760,9 +4822,19 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         finished.isInverted = !shouldResume
         // Preserve indexes if RED already recorded the real premature failure.
         runtime.expectedCompletions = Array(repeating: premature, count: runtime.results.count) + [finished]
+        let started = ProcessInfo.processInfo.systemUptime
+        func phase(_ name: String) {
+            print("TASK146_POPULATED_RESUME_PHASE case=\(change) phase=\(name) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
+        }
+        runtime.beforeRunForTesting = { phase("runtime-entered") }
+        runtime.afterRunForTesting = { _ in phase("runtime-terminal") }
+        remote.beforeCatalogResponse = { phase("catalog-response") }
+        phase("publication-released")
         gate.release()
         let qualified = await controller.awaitLocalBodyQualification()
+        phase("qualification-returned")
         await orchestrator.awaitLocalQualificationEventForTesting()
+        phase("event-consumer-returned")
         XCTAssertEqual(qualified, !["owner", "shop", "device"].contains(change), change)
         if change == "busy-save" {
             XCTAssertTrue(activities.isBusy)
@@ -4781,7 +4853,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             defer { saves.cancel(); activity.cancel() }
             let savedID = try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
                 ownerUserID: fixture.ownerUserID, defaults: fixture.defaults) { context in
-                let id = proof.productID
+                let id = productID
                 let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(
                     predicate: #Predicate { $0.remoteID == id })).first)
                 let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
@@ -4793,7 +4865,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 try context.save()
                 return pending.changeID
             }
-            XCTAssertEqual(savedID, setup.changeID, "The unattempted local intent coalesces normally")
+            XCTAssertEqual(savedID, changeID, "The unattempted local intent coalesces normally")
             XCTAssertEqual(saveNotifications, 1)
             // Observe the actual asynchronous notification consumer reaching
             // its busy gate before releasing the mutation critical section; no trigger is injected.
@@ -4803,7 +4875,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 SyncAutomaticTriggerSource.localMutation.rawValue)
             XCTAssertEqual(UserDefaults.standard.string(forKey: "sync.runtime.foreground.outcome"), "deferred_busy")
             XCTAssertTrue(runtime.actions.isEmpty)
-            XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
+            XCTAssertEqual(remote.catalogPushCallCount, 0)
             XCTAssertTrue(activities.isBusy)
             activities.setActive(.localProgress, false, token: editingToken)
         }
@@ -4823,11 +4895,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 SyncAutomaticTriggerSource.foregroundPoll.rawValue)
             XCTAssertEqual(UserDefaults.standard.string(forKey: "sync.runtime.foreground.outcome"), "deferred_busy")
             XCTAssertTrue(runtime.actions.isEmpty)
-            XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
+            XCTAssertEqual(remote.catalogPushCallCount, 0)
             XCTAssertEqual(fixture.defaults.data(forKey: budgetKey), budgetBefore)
             activities.setActive(.localProgress, false, token: editingToken)
         }
         await fulfillment(of: [finished], timeout: 2)
+        phase("completion-observed")
 
         print("TASK144_POPULATED_RESUME_RESULT case=\(change) results=\(runtime.results.map { "status.\($0.status.rawValue)/error.\($0.errorCode ?? "none")/block.\(String(describing: $0.blockReason))" }) state-error=\(fixture.defaults.string(forKey: "\(prefix).lastRunErrorCode") ?? "none")")
         if shouldResume {
@@ -4839,10 +4912,10 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(runtime.results.count, 1)
             XCTAssertTrue(runtime.results.last?.verifiedConvergence == true)
             XCTAssertNil(binding.pendingRecoveryJournal)
-            XCTAssertEqual(proof.remote.catalogPushCallCount, 1)
-            XCTAssertEqual(proof.remote.recordRequests.count, 1)
+            XCTAssertEqual(remote.catalogPushCallCount, 1)
+            XCTAssertEqual(remote.recordRequests.count, 1)
             let context = ModelContext(container)
-            let changes = try context.fetch(FetchDescriptor<LocalPendingChange>()).filter { $0.changeID == setup.changeID }
+            let changes = try context.fetch(FetchDescriptor<LocalPendingChange>()).filter { $0.changeID == changeID }
             XCTAssertEqual(changes.count, 1)
             XCTAssertEqual(changes.first?.status, .acknowledged)
             let events = try context.fetch(FetchDescriptor<SyncEventOutboxEntry>()).filter { $0.domain == "catalog" }
@@ -4850,7 +4923,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(events.first?.status, .sent)
             XCTAssertEqual(ordinaryWatermark(fixture: fixture), 41)
             if change == "busy-save" {
-                let id = proof.productID
+                let id = productID
                 let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(
                     predicate: #Predicate { $0.remoteID == id })).first)
                 XCTAssertEqual(product.stockQuantity, 2)
@@ -4861,8 +4934,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertTrue(runtime.actions.isEmpty, change)
             XCTAssertEqual(binding.pendingRecoveryJournal, journal, change)
             XCTAssertEqual(fixture.defaults.data(forKey: budgetKey), budgetAtPublication, change)
-            XCTAssertEqual(proof.remote.catalogPushCallCount, 0, change)
-            XCTAssertEqual(proof.remote.recordRequests.count, 0, change)
+            XCTAssertEqual(remote.catalogPushCallCount, 0, change)
+            XCTAssertEqual(remote.recordRequests.count, 0, change)
             XCTAssertEqual(try completedRecoveryBusinessSnapshot(fixture), bodyBefore, change)
         }
         // Duplicate notifications carry no new qualification revision or authority.
@@ -4880,7 +4953,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(transport.counts().checkpoints, 0)
         XCTAssertEqual(transport.counts().pages, 0)
         XCTAssertEqual(auth.networkBlocker.requestCount, 0)
-        print("TASK144_POPULATED_RESUME case=\(change) qualified=\(qualified) runs=\(runtime.results.count) catalog-ack=\(proof.remote.catalogPushCallCount) journal-complete=\(binding.pendingRecoveryJournal == nil)")
+        print("TASK144_POPULATED_RESUME case=\(change) qualified=\(qualified) runs=\(runtime.results.count) catalog-ack=\(remote.catalogPushCallCount) journal-complete=\(binding.pendingRecoveryJournal == nil)")
+        await cleanup.run()
     }
 
     func testPendingFinalizedRecoveryWithRealCatalogACKAutomaticallyResumesForForegroundAndReconnect() async throws {
@@ -6463,6 +6537,42 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         }
     }
 
+    private func historicalPhysicalContextHash(
+        repository: SyncStoreGenerationRepository,
+        manifest: SyncStoreGenerationManifest, defaults: UserDefaults
+    ) throws -> String {
+        struct SelectedAuthority: Encodable {
+            let shopID: UUID
+            let code: String?
+            let name: String
+            let role: String
+            let status: String
+            let selectable: Bool
+            let canWrite: Bool
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let binding = AccountBindingStore(defaults: defaults)
+        let shops = SelectedShopStore(defaults: defaults)
+        let selected = shops.selectedShop(accountHash: manifest.accountHash).map {
+            SelectedAuthority(shopID: $0.shopID, code: $0.code, name: $0.name,
+                role: $0.role, status: $0.status, selectable: $0.selectable, canWrite: $0.canWrite)
+        }
+        // Independently reproduce the format used in version-one authenticated
+        // physical capsules before the encoding memo existed.
+        var parts: [Data?] = [try encoder.encode(manifest),
+            try encoder.encode(binding.currentBinding), try encoder.encode(selected),
+            try encoder.encode(defaults.string(forKey: "mobile.shopContext.activeAccountHash.v1")),
+            try encoder.encode(binding.hasPendingReplacementJournal),
+            try encoder.encode(shops.hasConfirmedDeviceDenial(accountHash: manifest.accountHash,
+                shopID: manifest.shopID, deviceIdentityHash: manifest.deviceIdentityHash))]
+        for url in [repository.manifestURL, repository.recoveryJournalURL,
+                    repository.recoveryFinalizationURL] {
+            parts.append(FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil)
+        }
+        return LocalCatalogPhysicalProofStore.hash(try encoder.encode(parts))
+    }
+
     func testPhysicalProofIgnoresResolutionLoadingWhileFreshPublicationStillRequiresReady() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
@@ -6499,6 +6609,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(controller.localBodyPhysicalSealCountForTesting, 0)
         let readyFence = try repository.captureActiveMutationFence(for: controller.active)
         let readySnapshot = try repository.capturePhysicalBodyProof(for: controller.active, fence: readyFence)
+        XCTAssertEqual(readySnapshot.contextSHA256, try historicalPhysicalContextHash(
+            repository: repository, manifest: manifest, defaults: current.defaults))
         defer { LocalCatalogPhysicalProofStore.removeOwnedKeyForTesting(account: readySnapshot.keyAccount) }
 
         // Use the same ordinary refresh API as the observed process. Only the
@@ -6557,6 +6669,71 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(freshScope.shopID, manifest.shopID)
         XCTAssertEqual(freshScope.storeIdentity, manifest.storeIdentity)
         XCTAssertEqual(freshScope.deviceIdentityHash, manifest.deviceIdentityHash)
+
+        // Reuse is based on byte-identical fresh inputs, including changes
+        // that normalize to the same historical authority projection.
+        func currentPhysicalSnapshot() throws -> LocalCatalogPhysicalProofStore.Snapshot {
+            let fence = try repository.captureActiveMutationFence(for: controller.active)
+            let snapshot = try repository.capturePhysicalBodyProof(for: controller.active, fence: fence)
+            XCTAssertEqual(snapshot.contextSHA256, try historicalPhysicalContextHash(
+                repository: repository, manifest: manifest, defaults: current.defaults))
+            return snapshot
+        }
+        let selectionKey = "mobile.shopContext.selected.v1.account." + manifest.accountHash
+        let originalSelectionBytes = try XCTUnwrap(current.defaults.data(forKey: selectionKey))
+        let bindingKey = "sync.accountBinding.v1"
+        let originalBindingBytes = try XCTUnwrap(current.defaults.data(forKey: bindingKey))
+        defer {
+            current.defaults.set(originalSelectionBytes, forKey: selectionKey)
+            current.defaults.set(originalBindingBytes, forKey: bindingKey)
+        }
+        let refreshed = SelectedShop(shopID: selected.shopID, code: selected.code,
+            name: selected.name, role: selected.role, status: selected.status,
+            selectable: selected.selectable, canWrite: selected.canWrite,
+            selectedAt: selected.selectedAt.addingTimeInterval(1))
+        current.defaults.set(try JSONEncoder().encode(refreshed), forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot,
+            "A refresh timestamp change re-encodes the same authority projection")
+        let revoked = SelectedShop(shopID: selected.shopID, code: selected.code,
+            name: selected.name, role: "viewer", status: "revoked",
+            selectable: false, canWrite: false, selectedAt: selected.selectedAt)
+        current.defaults.set(try JSONEncoder().encode(revoked), forKey: selectionKey)
+        XCTAssertNotEqual(try currentPhysicalSnapshot().contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.set(Data("malformed".utf8), forKey: selectionKey)
+        let malformedSelection = try currentPhysicalSnapshot()
+        XCTAssertNotEqual(malformedSelection.contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.removeObject(forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), malformedSelection)
+        current.defaults.set(originalSelectionBytes, forKey: selectionKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
+
+        let originalBinding = try XCTUnwrap(binding)
+        var changedBinding = originalBinding
+        let identity = originalBinding.storeIdentity
+        changedBinding.storeIdentity = LocalStoreIdentity(rawValue: identity.rawValue,
+            defaultStoreId: identity.defaultStoreId, localStoreId: identity.localStoreId,
+            schemaVersion: identity.schemaVersion, syncProtocolVersion: identity.syncProtocolVersion,
+            storeEpoch: identity.storeEpoch + 1)
+        XCTAssertFalse(changedBinding.storeIdentity.hasSameProvenance(as: identity))
+        current.defaults.set(try JSONEncoder().encode(changedBinding), forKey: bindingKey)
+        XCTAssertNotEqual(try currentPhysicalSnapshot().contextSHA256, publishedSnapshot.contextSHA256)
+        current.defaults.set(originalBindingBytes, forKey: bindingKey)
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
+
+        let finalizationURL = repository.recoveryFinalizationURL
+        let originalFinalization = FileManager.default.fileExists(atPath: finalizationURL.path)
+            ? try Data(contentsOf: finalizationURL) : nil
+        defer {
+            if let originalFinalization { try? originalFinalization.write(to: finalizationURL, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: finalizationURL) }
+        }
+        try Data().write(to: finalizationURL, options: .atomic)
+        let emptyFinalization = try currentPhysicalSnapshot()
+        try FileManager.default.removeItem(at: finalizationURL)
+        let missingFinalization = try currentPhysicalSnapshot()
+        XCTAssertNotEqual(emptyFinalization.contextSHA256, missingFinalization.contextSHA256)
+        if let originalFinalization { try originalFinalization.write(to: finalizationURL, options: .atomic) }
+        XCTAssertEqual(try currentPhysicalSnapshot(), publishedSnapshot)
     }
 
     func testCleanCanonicalPriceSemanticTamperCannotQualifyLocalAccessAfterReopen() async throws {
@@ -7053,6 +7230,13 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         // A warmed byte-exact manifest readback must never grant authority
         // after an in-place, same-size replacement, even with its timestamp restored.
         let initialFence = try repository.captureActiveMutationFence(for: current.controller.active)
+        let manifest = try XCTUnwrap(current.controller.activeManifest)
+        let urlReader = try SyncStoreGenerationRepository(baseDirectory: repository.baseDirectory,
+            defaults: current.defaults)
+        let originalStoreURL = try urlReader.storeURLForLocalBodyReadback(manifest)
+        XCTAssertEqual(try repository.capturePhysicalBodyProof(for: current.controller.active,
+            fence: initialFence).contextSHA256,
+            try historicalPhysicalContextHash(repository: repository, manifest: manifest, defaults: current.defaults))
         let liveManifest = try Data(contentsOf: repository.manifestURL)
         let manifestFD = Darwin.open(repository.manifestURL.path, O_RDWR)
         guard manifestFD >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -7076,6 +7260,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(changedState.st_mtimespec.tv_sec, originalState.st_mtimespec.tv_sec)
             XCTAssertEqual(changedState.st_mtimespec.tv_nsec, originalState.st_mtimespec.tv_nsec)
             XCTAssertThrowsError(try repository.captureActiveMutationFence(for: current.controller.active))
+            XCTAssertThrowsError(try urlReader.storeURLForLocalBodyReadback(manifest))
         } catch {
             try liveManifest.write(to: repository.manifestURL)
             throw error
@@ -7085,6 +7270,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         XCTAssertEqual(try repository.captureActiveMutationFence(for: current.controller.active), initialFence)
+        XCTAssertEqual(try urlReader.storeURLForLocalBodyReadback(manifest), originalStoreURL)
         for variant in ["old-authentic-capsule-replay", "forged", "truncated-crash", "authenticated-old-version", "authenticated-foreign-scope", "key-unavailable", "SHM-metadata-drift", "changed-membership"] {
             let before = try Data(contentsOf: repository.physicalBodyProofURL)
             let fence = try repository.captureActiveMutationFence(for: current.controller.active)
@@ -8906,13 +9092,36 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [row]
             )).recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
             let oldGenerationID = try XCTUnwrap(fixture.controller.activeManifest?.generationID)
+            let retiredContainer = fixture.controller.modelContainer
+            let displayedFence = fixture.controller.rootGenerationFence
+            XCTAssertTrue(displayedFence())
+            XCTAssertTrue(displayedFence === fixture.controller.rootGenerationFence)
+            let gateAuth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
+            defer { gateAuth.close() }
+            let authorizationState = LocalAuthorizationRevisionState(defaults: fixture.defaults)
+            func accessGate() -> LocalBusinessAccessGate {
+                fixture.controller.rootBusinessAccessGate(fence: fixture.controller.rootGenerationFence,
+                    displayedContainer: fixture.controller.modelContainer, authViewModel: gateAuth.viewModel,
+                    authorizationState: authorizationState, shopContext: .legacy)
+            }
+            let firstGate = accessGate()
+            XCTAssertTrue(firstGate === accessGate())
+            authorizationState.observe(authorizationState.revision + 1)
+            let revisedGate = accessGate()
+            XCTAssertFalse(firstGate === revisedGate, "An authorization revision must invalidate the environment identity")
+            XCTAssertTrue(revisedGate === accessGate())
             closure.observe(fixture.controller.modelContainer, role: "held-page-pre-cutover-container")
             let binding = try XCTUnwrap(AccountBindingStore(defaults: fixture.defaults).currentBinding)
+            let admissionBeforeJournal = Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
             XCTAssertTrue(AccountBindingStore(defaults: fixture.defaults).beginSameScopeRecovery(
                 accountHash: binding.accountHash, storeIdentity: binding.storeIdentity,
                 reason: "TASK144_LOCAL_AVAILABILITY_HELD_PAGE",
                 deviceIdentityHash: DeviceInstallIDStore.identityHash(for: fixture.deviceInstallID)
             ))
+            XCTAssertNotEqual(Task126OwnerStoreGate.localBodyProofAdmissionGeneration(), admissionBeforeJournal)
+            let recoveryGate = accessGate()
+            XCTAssertFalse(recoveryGate === revisedGate, "The physical scope lease must invalidate the environment identity")
+            XCTAssertTrue(recoveryGate === accessGate())
             let pageEntered = expectation(description: "same-scope recovery products page is held")
             let hold = AtomicRecoveryHeldPage()
             let transport = AtomicRecoveryTestTransport(
@@ -8955,6 +9164,25 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertNil(recoveryFailure, "Cutover must reconcile the committed local operation rather than reject all pending work")
             XCTAssertEqual(recoverySummary?.completedRecoveryJournal, true)
             XCTAssertNotEqual(fixture.controller.activeManifest?.generationID, oldGenerationID)
+            let nextFence = fixture.controller.rootGenerationFence
+            XCTAssertFalse(displayedFence(), "A reconstructed or retained old view must reject the retired container")
+            XCTAssertTrue(nextFence())
+            XCTAssertFalse(displayedFence === nextFence)
+            XCTAssertTrue(nextFence === fixture.controller.rootGenerationFence)
+            XCTAssertNotEqual(displayedFence, nextFence)
+            XCTAssertFalse(firstGate(.catalog))
+            XCTAssertFalse(firstGate())
+            XCTAssertFalse(revisedGate(.catalog))
+            XCTAssertFalse(revisedGate(), "A retained business gate cannot authorize a retired generation")
+            XCTAssertFalse(recoveryGate(.catalog))
+            XCTAssertFalse(recoveryGate())
+            let mismatchedGate = fixture.controller.rootBusinessAccessGate(fence: nextFence,
+                displayedContainer: retiredContainer, authViewModel: gateAuth.viewModel,
+                authorizationState: authorizationState, shopContext: .legacy)
+            XCTAssertFalse(mismatchedGate(.catalog))
+            XCTAssertFalse(mismatchedGate(), "Even a current fence cannot authorize a different displayed container")
+            XCTAssertFalse(revisedGate === accessGate())
+            XCTAssertTrue(accessGate() === accessGate())
             _ = await fixture.controller.awaitLocalBodyQualification()
             closure.observe(fixture.controller.modelContainer, role: "held-page-published-container")
             try closure.captureBeforeRelease(fixture)
@@ -10637,10 +10865,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     private func makePendingAutomaticSequenceFixture(
         cancelAfterProvider: Bool = false, blockedSupplier: Bool = false,
-        transform: ((SyncIncrementalPullSummary) -> SyncIncrementalPullSummary)? = nil
+        transform: ((SyncIncrementalPullSummary) -> SyncIncrementalPullSummary)? = nil,
+        beforeRecovery: ((AtomicRecoveryFixture) -> Void)? = nil
     ) async throws
         -> RI08PendingAutomaticSequenceFixture {
-        let proof = try await makeRealContinuationProof()
+        let proof = try await makeRealContinuationProof(beforeRecovery: beforeRecovery)
         proof.stateStore.recordRunResult(proof.result)
         proof.remote.prepareProductForPush(ordinaryContinuationProduct(fixture: proof.fixture,
             id: proof.productID, stock: 0))
@@ -15735,12 +15964,14 @@ private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
     private(set) var actions: [SyncAction] = []
     private(set) var sources: [SyncAutomaticTriggerSource] = []
     var expectedCompletions: [XCTestExpectation] = []
+    var beforeRunForTesting: (() -> Void)?
     var afterRunForTesting: ((SyncAutomaticRunResult) -> Void)?
     init(facade: AutomaticSyncRuntimeFacade) { self.facade = facade }
     var isRunning: Bool { facade.isRunning }
     func run(action: SyncAction, source: SyncAutomaticTriggerSource) async -> SyncAutomaticRunResult {
         actions.append(action)
         sources.append(source)
+        beforeRunForTesting?()
         let result = await facade.run(action: action, source: source)
         results.append(result)
         afterRunForTesting?(result)

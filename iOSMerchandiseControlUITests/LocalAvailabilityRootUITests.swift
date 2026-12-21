@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import UIKit
 import ObjectiveC
 
@@ -552,6 +553,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let draft = "Unsaved second draft"
 
         for segment in 0..<30 {
+            let segmentEnd = startRunner + Double(segment + 1) * 20
             try t14Require(app.staticTexts["task144.controlled.held"].exists, "segment-\(segment)-still-held")
             if segment < 6 {
                 // These are actual shell visits before the final modal editor.
@@ -585,10 +587,36 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     format: "identifier == %@ AND label == %@", "delete", "delete")).element
                 try t14Require(deleteKey.isHittable, "segment-\(segment)-native-delete-key-reachable")
                 deleteKey.tap()
-                let restoredDraft = name.value as? String == draft
+                let firstRead = name.value as? String
+                var restoredDraft = firstRead == draft
+                if firstRead == draft + "x", ProcessInfo.processInfo.systemUptime < segmentEnd {
+                    // The single real key event can return before its text
+                    // mutation is published. Observe only during the remaining
+                    // existing pacing interval; do not extend it or tap again.
+                    let waitingStarted = ProcessInfo.processInfo.systemUptime
+                    var observations = 0
+                    let delivered = NSPredicate { _, _ in
+                        guard ProcessInfo.processInfo.systemUptime < segmentEnd else { return false }
+                        observations += 1
+                        let current = name.value as? String
+                        guard ProcessInfo.processInfo.systemUptime <= segmentEnd else { return false }
+                        restoredDraft = current == draft
+                        // Anything except the exact previous or restored value
+                        // is a terminal wrong input, never a successful retry.
+                        return current != draft + "x"
+                    }
+                    let immediatelyObserved = delivered.evaluate(with: nil)
+                    let remaining = segmentEnd - ProcessInfo.processInfo.systemUptime
+                    let completed = immediatelyObserved || (remaining > 0 && XCTWaiter.wait(for: [
+                        XCTNSPredicateExpectation(predicate: delivered, object: nil)], timeout: remaining) == .completed)
+                    restoredDraft = completed && restoredDraft && ProcessInfo.processInfo.systemUptime <= segmentEnd
+                    let evidence = XCTAttachment(string: "segment=\(segment); single-native-delete; first-read-still-original=true; wait-start=\(waitingStarted); observed-at=\(ProcessInfo.processInfo.systemUptime); original-segment-end=\(segmentEnd); observations=\(observations); restored=\(restoredDraft)")
+                    evidence.name = "T14 native key delivery observed within pacing window"
+                    evidence.lifetime = .keepAlways; add(evidence)
+                }
                 if !restoredDraft {
-                    let observer = app.otherElements.matching(identifier: "task145.t14.native-observation.editor").firstMatch
-                    let value = (try? observer.snapshot())?.value as? String ?? "NOT_OBSERVED"
+                    let observers = app.otherElements.matching(identifier: "task145.t14.native-observation.editor")
+                    let value = observers.count == 1 ? (observers.element.value as? String ?? "NOT_OBSERVED") : "NOT_OBSERVED"
                     let attachment = XCTAttachment(string: value.utf8.count <= 8192 ? value : "OBSERVATION_EXCEEDS_BOUND")
                     attachment.name = "T14 native editor after rejected backspace segment \(segment)"
                     attachment.lifetime = .keepAlways; add(attachment)
@@ -615,7 +643,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             }
             // Short bounded pacing between real actions is not the witness:
             // actual elapsed, native input and fresh observations are required.
-            let segmentEnd = startRunner + Double(segment + 1) * 20
             while ProcessInfo.processInfo.systemUptime < segmentEnd {
                 RunLoop.current.run(until: Date().addingTimeInterval(min(1, segmentEnd - ProcessInfo.processInfo.systemUptime)))
             }
@@ -815,6 +842,49 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         } else {
             keyboardFrame = []
         }
+        return try t14ValidateObservation(text, stage: stage, context: context,
+            captureStarted: captureStarted, captureFinished: captureFinished, valueSource: valueSource,
+            keyboardFrame: keyboardFrame, hasAlert: nodes.contains(where: { $0.elementType == .alert }))
+    }
+
+    // The full application AX snapshot can consume the whole selection budget.
+    // Select All needs the uniquely scoped live editor sample and current
+    // public keyboard/modal geometry, not a second traversal of unrelated tabs.
+    private func t14ObserveSelection(_ stage: String) throws -> [String: Any] {
+        try t14Require(t14EditorOpen && t14ReadCount < 96, stage + "-explicit-editor-observation-cap96")
+        t14ReadCount += 1
+        let captureStarted = ProcessInfo.processInfo.systemUptime
+        let observers = app.otherElements.matching(identifier: "task145.t14.native-observation.editor")
+        try t14Require(observers.count == 1, stage + "-unique-passive-editor-observer")
+        let getterStarted = ProcessInfo.processInfo.systemUptime
+        let text = try XCTUnwrap(observers.element.value as? String)
+        let getterReturned = ProcessInfo.processInfo.systemUptime
+        try t14Require(text.utf8.count <= 8192, stage + "-observer-byte-cap")
+        let sample = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let produced = try t14Number(sample["uptime"], stage + "-direct-getter-clock")
+        // The uniqueness query may itself evaluate the native getter. Either
+        // way the sample must originate after this scoped observation began.
+        try t14Require(produced >= captureStarted && produced <= getterReturned,
+            stage + "-fresh-native-direct-getter")
+        let keyboardFrame: [Double]
+        if let keyboard = try? app.keyboards.firstMatch.snapshot(), keyboard.elementType == .keyboard {
+            let frame = keyboard.frame
+            keyboardFrame = [Double(frame.minX), Double(frame.minY), Double(frame.width), Double(frame.height)]
+        } else {
+            keyboardFrame = []
+        }
+        let hasAlert = app.alerts.count != 0
+        let captureFinished = ProcessInfo.processInfo.systemUptime
+        return try t14ValidateObservation(text, stage: stage, context: "editor",
+            captureStarted: captureStarted, captureFinished: captureFinished,
+            valueSource: "direct-scoped-native-selection-getter \(getterStarted)...\(getterReturned)",
+            keyboardFrame: keyboardFrame, hasAlert: hasAlert)
+    }
+
+    private func t14ValidateObservation(_ text: String, stage: String, context: String,
+                                         captureStarted: TimeInterval, captureFinished: TimeInterval,
+                                         valueSource: String, keyboardFrame: [Double],
+                                         hasAlert: Bool) throws -> [String: Any] {
         let attachment = XCTAttachment(string: "stage=\(stage); capture-start=\(captureStarted); capture-end=\(captureFinished); value-source=\(valueSource); runner-uptime=\(ProcessInfo.processInfo.systemUptime); runner-UTC=\(Date().timeIntervalSince1970); runner-pid=\(ProcessInfo.processInfo.processIdentifier); keyboard-frame-from-public-snapshot=\(keyboardFrame); \(text)")
         attachment.name = "T14 passive observation \(t14ReadCount) \(stage)"
         attachment.lifetime = .keepAlways
@@ -834,7 +904,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(runtime["bodyProof"] as? Bool == true
             && (value["activeManifestGeneration"] as? String).map({ !$0.isEmpty && $0 != "missing" }) == true,
             stage + "-current-file-backed-body-and-generation")
-        try t14Require(app.state == .runningForeground && !nodes.contains(where: { $0.elementType == .alert }),
+        try t14Require(app.state == .runningForeground && !hasAlert,
             stage + "-foreground-without-network-modal")
         t14LastAppUptime = uptime; t14AppPID = Int(pid)
         var observed = value
@@ -992,7 +1062,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         add(evidence)
         for sample in 0..<4 {
             guard ProcessInfo.processInfo.systemUptime < selectionDeadline else { break }
-            let native = try t14Observe("after-native-select-all-\(sample)")
+            let native = try t14ObserveSelection("after-native-select-all-\(sample)")
             try t14Editor(native, expected: expected, stage: "after-native-select-all")
             if try t14Number(native["selectionStart"], "native-select-all-start") == 0,
                try t14Number(native["selectionEnd"], "native-select-all-end") == Double(expected.utf16.count),
@@ -1580,15 +1650,22 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let adopt = app.buttons["task145.product.resolution.adopt-remote"]
         r4Reveal(adopt, resolution: true)
         let adoptionDeadline = ProcessInfo.processInfo.systemUptime + 15
-        guard adopt.waitForExistence(timeout: max(0, adoptionDeadline - ProcessInfo.processInfo.systemUptime)) else {
-            captureControlledAutomaticReadback()
-            XCTFail("Options must route into the real editor and actual service.prepare"); return
+        var adoptionTiming: [String] = []
+        defer {
+            let evidence = XCTAttachment(string: adoptionTiming.joined(separator: "\n"))
+            evidence.name = "R4 native adoption dispatch and outcome timing"
+            evidence.lifetime = .keepAlways; add(evidence)
         }
         let expectedPID = try XCTUnwrap((rejected["processIDs"] as? [Int])?.last)
         let expectedGeneration = try XCTUnwrap(rejected["generationID"] as? String).lowercased()
         let nativeWriter = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
-        let adoptedFact = app.staticTexts["task145.r4.adopted-durable"]
-        let ownerBusy = app.staticTexts["Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."]
+        let adoptedIdentifier = "task145.r4.adopted-durable"
+        let ownerBusyLabel = "Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."
+        // Both the root and editor can expose the same durable fixture fact.
+        // This is a status observation, not the action control's unique admission.
+        let adoptedFact = app.staticTexts.matching(identifier: adoptedIdentifier).firstMatch
+        let outcomeFact = app.staticTexts.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+            adoptedIdentifier, ownerBusyLabel)).firstMatch
         var adoptedObserved = false
         for attempt in 0..<2 {
             let requestedAt = ProcessInfo.processInfo.systemUptime
@@ -1618,30 +1695,52 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             let remaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
             guard (immediatelyIdle || (remaining > 0 && XCTWaiter.wait(for: [
                 XCTNSPredicateExpectation(predicate: idle, object: nil)], timeout: remaining) == .completed)),
-                  adopt.isEnabled, adopt.isHittable, ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
+                  ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption requires a fresh current idle writer within the same15second budget"); return
             }
             let admission = XCTAttachment(data: try XCTUnwrap(admittedLedger), uniformTypeIdentifier: "public.json")
             admission.name = "R4 current idle writer before native adoption attempt \(attempt + 1)"
             admission.lifetime = .keepAlways; add(admission)
-            guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else {
+            let geometryStarted = ProcessInfo.processInfo.systemUptime
+            guard let target = r4AdoptionTapTarget(deadline: adoptionDeadline) else {
+                captureControlledAutomaticReadback()
+                XCTFail("R4 adoption requires the unique, enabled and hittable control in the current resolution sheet"); return
+            }
+            let coordinate = target.window.coordinate(withNormalizedOffset: target.offset)
+            let tapStarted = ProcessInfo.processInfo.systemUptime
+            guard tapStarted < adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption deadline reached before the single native tap"); return
             }
-            adopt.tap()
+            coordinate.tap()
+            adoptionTiming.append("attempt=\(attempt + 1); geometry-start=\(geometryStarted); tap-start=\(tapStarted); tap-return=\(ProcessInfo.processInfo.systemUptime); deadline=\(adoptionDeadline); target=\(target.frame)")
             var ownerBusyObserved = false
+            var observations = 0
             let outcome = NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else { return false }
-                if adoptedFact.exists { adoptedObserved = true }
-                else { ownerBusyObserved = ownerBusy.exists }
+                observations += 1
+                let present = outcomeFact.exists
+                guard present, ProcessInfo.processInfo.systemUptime <= adoptionDeadline,
+                      let native = try? outcomeFact.snapshot(), native.elementType == .staticText,
+                      ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
+                if native.identifier == adoptedIdentifier {
+                    adoptedObserved = true
+                } else if native.label == ownerBusyLabel {
+                    // Preserve the original success-first precedence before an
+                    // actual ownerBusy result can admit the sole fresh retry.
+                    adoptedObserved = adoptedFact.exists
+                    guard ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
+                    ownerBusyObserved = !adoptedObserved
+                }
                 return (adoptedObserved || ownerBusyObserved) && ProcessInfo.processInfo.systemUptime <= adoptionDeadline
             }
             let immediatelyObserved = outcome.evaluate(with: nil)
             let outcomeRemaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
-            guard (immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
-                XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)),
-                  ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
+            let completed = immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
+                XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)
+            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            guard completed, ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption outcome not observed within the same15second budget"); return
             }
@@ -1695,6 +1794,61 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         XCTAssertEqual(final["catalogIngressCount"] as? Int, 2)
         XCTAssertEqual(final["priceIngressCount"] as? Int, 1)
         XCTAssertEqual((final["processIDs"] as? [Int])?.count, 3)
+    }
+
+    private func r4AdoptionTapTarget(deadline: TimeInterval)
+        -> (window: XCUIElement, offset: CGVector, frame: CGRect)? {
+        // Reobserve the actual resolution sheet after the fresh writer sample.
+        // A coordinate from the earlier reveal must never drive this gesture.
+        let identifier = "task145.product.resolution"
+        let sheets = app.otherElements.matching(identifier: identifier)
+        let sheet = sheets.element(boundBy: 0)
+        guard ProcessInfo.processInfo.systemUptime < deadline, sheets.count == 1,
+              let root = try? sheet.snapshot(),
+              let nodes = try? c3OptionsSnapshotNodes(root, stage: "R4-adoption-dispatch", downstream: []),
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let owners = nodes.filter { $0.elementType == .other && $0.identifier == identifier }
+        guard owners.count == 1 else { return nil }
+        let forms = nodes.filter { $0.elementType == .collectionView && $0.path.starts(with: owners[0].path) }
+        let bars = nodes.filter { $0.elementType == .navigationBar && $0.path.starts(with: owners[0].path) }
+        let buttons = nodes.filter { $0.elementType == .button && $0.identifier == "task145.product.resolution.adopt-remote" }
+        guard forms.count == 1, bars.count == 1, bars[0].identifier == "Review saved change",
+              buttons.count == 1, buttons[0].label == "Adopt current remote version",
+              buttons[0].path.starts(with: forms[0].path) else { return nil }
+        let windows = app.windows.containing(.other, identifier: identifier)
+        guard windows.count == 1 else { return nil }
+        let window = windows.element(boundBy: 0)
+        let windowFrame = window.frame
+        let sheetFrame = owners[0].frame
+        let formFrame = forms[0].frame.intersection(windowFrame)
+        let button = buttons[0].frame
+        let top = max(formFrame.minY, bars[0].frame.maxY) + 12
+        let bottom = formFrame.maxY - 16
+        let viewport = CGRect(x: formFrame.minX, y: top, width: formFrame.width, height: bottom - top)
+        let center = CGPoint(x: button.midX, y: button.midY)
+        let competingButton = nodes.contains { node in
+            node.elementType == .button && node.path != buttons[0].path
+                && !node.path.starts(with: buttons[0].path) && !buttons[0].path.starts(with: node.path)
+                && node.frame.contains(center)
+        }
+        guard [windowFrame.minX, windowFrame.minY, windowFrame.width, windowFrame.height,
+               sheetFrame.minX, sheetFrame.minY, sheetFrame.width, sheetFrame.height,
+               viewport.minX, viewport.minY, viewport.width, viewport.height,
+               button.minX, button.minY, button.width, button.height].allSatisfy({ $0.isFinite }),
+              windowFrame.width > 0, windowFrame.height > 0, sheetFrame.width > 0, sheetFrame.height > 0,
+              viewport.width > 24, viewport.height > 24, button.width > 0, button.height > 0,
+              viewport.contains(button), sheetFrame.contains(button), windowFrame.contains(button),
+              !competingButton, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        // Reacquire the scoped element and reject any geometry change during
+        // the live enable/hit checks before a coordinate can be dispatched.
+        let currentButtons = sheet.buttons.matching(identifier: "task145.product.resolution.adopt-remote")
+        let adopt = currentButtons.element
+        guard currentButtons.count == 1, adopt.label == "Adopt current remote version",
+              adopt.isEnabled, adopt.isHittable, adopt.frame == button,
+              window.frame == windowFrame, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        let offset = CGVector(dx: (center.x - windowFrame.minX) / windowFrame.width,
+                              dy: (center.y - windowFrame.minY) / windowFrame.height)
+        return (window, offset, button)
     }
 
     private func r4Reveal(_ element: XCUIElement, optionsIdentifier: String? = nil,
@@ -5771,14 +5925,13 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             "options.local-database-summary", "Products, 1")
         let summaryRows = app.staticTexts.matching(summaryPredicate)
         let summary = summaryRows.firstMatch
-        let sync = app.descendants(matching: .any).matching(identifier: "options.sync-business-summary").firstMatch
         let form = try c3OptionsForm(stage: "C3-A", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         try c3OptionsRewindToTop(form, stage: "C3-A-top", privacy: false,
             downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
-        try c3OptionsReveal(sync, form: form, stage: "C3-A-cloud", downstream: ["select-B", "administrative-privacy", "explicit-return-A"], velocity: .fast)
-        try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable,
-            stage: "C3-actual-qualified-A-cloud-summary-loaded", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
-        let admittedSyncAX = sync.debugDescription
+        try c3OptionsRevealCloudSummary(form, stage: "C3-A-cloud",
+            downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
+        let admittedSyncAX = try c3RequireCloudSummary(form, stage: "C3-actual-qualified-A-cloud-summary-loaded",
+            downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
         // Search the admitted Form during the drag. The app-wide query still qualifies the revealed row.
         try c3OptionsRevealLocalProduct(form.staticTexts.matching(summaryPredicate).firstMatch, form: form,
             stage: "C3-A-local", downstream: ["select-B", "administrative-privacy", "explicit-return-A"])
@@ -5854,8 +6007,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         options.tap()
         let returnedForm = try c3OptionsForm(stage: "C3-return-A", downstream: ["qualified-summary-return"])
         try c3OptionsRewindToTop(returnedForm, stage: "C3-return-A-top", privacy: false, downstream: ["qualified-summary-return"], halfStepFraction: 0.45, velocity: .fast)
-        try c3OptionsReveal(sync, form: returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"], velocity: .fast)
-        try scopeRequire(sync.waitForExistence(timeout: 10) && sync.isHittable && !unavailable.exists,
+        try c3OptionsRevealCloudSummary(returnedForm, stage: "C3-return-A-cloud", downstream: ["qualified-summary-return"])
+        _ = try c3RequireCloudSummary(returnedForm, stage: "C3-current-A-cloud-return",
+            requiresAvailableSummary: true, downstream: ["qualified-summary-return"])
+        try scopeRequire(!unavailable.exists,
             stage: "C3-current-A-cloud-return", downstream: ["qualified-summary-return"])
         try c3OptionsRevealLocalProduct(returnedForm.staticTexts.matching(summaryPredicate).firstMatch, form: returnedForm,
             stage: "C3-return-A-local", downstream: ["qualified-summary-return"])
@@ -6184,13 +6339,97 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         }
     }
 
+    private struct C3CloudSummaryObservation {
+        let globalDiagnosticsButtons: Int
+        let formDiagnosticsButtons: Int
+        let containingCells: Int
+        let publicValues: [String]
+        let visibleStatusRows: [String]
+        let diagnosticsFrame: CGRect?
+        let viewport: CGRect
+        let unavailableRows: Int
+
+        var hasVisibleCloudCard: Bool {
+            globalDiagnosticsButtons == 1 && formDiagnosticsButtons == 1 && containingCells == 1
+                && publicValues.count == 3 && !visibleStatusRows.isEmpty
+                && diagnosticsFrame.map {
+                    [$0.minX, $0.minY, $0.maxX, $0.maxY].allSatisfy { $0.isFinite }
+                        && $0.width > 0 && $0.height > 0 && viewport.contains($0)
+                } == true
+        }
+
+        func diagnostic() -> [String: Any] {
+            ["globalDiagnosticsButtons": globalDiagnosticsButtons, "formDiagnosticsButtons": formDiagnosticsButtons,
+             "containingCells": containingCells, "publicValues": publicValues, "visibleStatusRows": visibleStatusRows,
+             "diagnosticsFrame": diagnosticsFrame.map { NSCoder.string(for: $0) } ?? "absent",
+             "viewport": NSCoder.string(for: viewport), "unavailableRows": unavailableRows,
+             "hasVisibleCloudCard": hasVisibleCloudCard]
+        }
+    }
+
+    private func c3CloudSummaryObservation(nodes: [C3OptionsSnapshotNode], formNodes: [C3OptionsSnapshotNode],
+                                           viewport: CGRect, unavailableRows: Int) -> C3CloudSummaryObservation {
+        // SwiftUI propagates the card identifier to multiple static texts and
+        // controls. The Diagnostics button is the actual unique hit target.
+        let identifier = "options.sync-business-summary"
+        let isDiagnostics: (C3OptionsSnapshotNode) -> Bool = {
+            $0.elementType == .button && $0.identifier == identifier && $0.label == "Diagnostics"
+        }
+        let globalButtons = nodes.filter(isDiagnostics)
+        let formButtons = formNodes.filter(isDiagnostics)
+        let button = formButtons.count == 1 ? formButtons.first : nil
+        let cells = button.map { button in
+            formNodes.filter { cell in
+                cell.elementType == .cell && cell.path.count < button.path.count
+                    && button.path.starts(with: cell.path) && cell.frame.contains(button.frame)
+            }
+        } ?? []
+        let cardTexts = cells.count == 1 ? formNodes.filter { row in
+            row.elementType == .staticText && row.identifier == identifier
+                && !row.label.isEmpty && row.path.starts(with: cells[0].path)
+                && cells[0].frame.contains(row.frame)
+        } : []
+        let isFullyVisible: (C3OptionsSnapshotNode) -> Bool = { row in
+            let frame = row.frame
+            return [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy { $0.isFinite }
+                && frame.width > 0 && frame.height > 0 && viewport.contains(frame)
+        }
+        let titles = ["Last data sync", "Cloud event check", "Local changes waiting"]
+        func isSummaryRow(_ label: String, title: String) -> Bool {
+            label == title || label.hasPrefix(title + ",")
+        }
+        let values = titles.compactMap { title -> String? in
+            let prefix = title + ", "
+            let globalRows = nodes.filter {
+                $0.elementType == .staticText && $0.identifier == identifier
+                    && isSummaryRow($0.label, title: title)
+            }
+            let rows = cardTexts.filter { isSummaryRow($0.label, title: title) }
+            guard globalRows.count == 1, rows.count == 1,
+                  globalRows[0].path == rows[0].path, isFullyVisible(rows[0]),
+                  rows[0].label.hasPrefix(prefix),
+                  !String(rows[0].label.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return rows[0].label
+        }
+        let visibleRows = cardTexts.filter { row in
+            isFullyVisible(row) && !titles.contains { isSummaryRow(row.label, title: $0) }
+        }.map(\.label)
+        return C3CloudSummaryObservation(globalDiagnosticsButtons: globalButtons.count,
+            formDiagnosticsButtons: formButtons.count, containingCells: cells.count,
+            publicValues: values, visibleStatusRows: visibleRows, diagnosticsFrame: button?.frame,
+            viewport: viewport, unavailableRows: unavailableRows)
+    }
+
     @discardableResult
     private func c3OptionsViewport(_ form: XCUIElement, stage: String, ordinal: Int,
                                    deadline: TimeInterval, collectContentAnchors: Bool = true,
+                                   collectCloudSummary: Bool = false,
                                    footerLabelForBottomWitness: String? = nil, downstream: [String]) throws -> (
                                     anchors: [String: C3OptionsContentAnchor], viewport: CGRect, applicationOrigin: CGPoint,
                                     decisionReviewFrame: CGRect?, scrollValues: [String], localProductIsVisible: Bool,
                                     localSummaryObservation: C3LocalSummaryObservation,
+                                    cloudSummaryObservation: C3CloudSummaryObservation?,
                                     bottomFooterExists: Bool, deferredScreenshot: String?) {
         try scopeRequire(ProcessInfo.processInfo.systemUptime < deadline,
             stage: stage + "-traversal-deadline-before-viewport", downstream: downstream)
@@ -6277,6 +6516,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             productFrame: product?.frame, cellFrame: containingCells.count == 1 ? containingCells.first?.frame : nil,
             viewport: viewportFrame, captureStarted: captureStarted, captureFinished: captureFinished,
             productVisible: localProductIsVisible)
+        let cloudObservation = collectCloudSummary ? c3CloudSummaryObservation(nodes: nodes,
+            formNodes: formNodes, viewport: viewportFrame, unavailableRows: summaryObservation.unavailableRows) : nil
         if !collectContentAnchors {
             // Use this same fresh hierarchy for Review geometry; the caller
             // still requires its actual live hit point before the sole tap.
@@ -6289,7 +6530,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 .map { $0.value ?? "UNAVAILABLE" }
             return (anchors: [:], viewport: viewportFrame, applicationOrigin: root.frame.origin,
                 decisionReviewFrame: reviews.first?.frame, scrollValues: scrollValues, localProductIsVisible: localProductIsVisible,
-                localSummaryObservation: summaryObservation, bottomFooterExists: false, deferredScreenshot: nil)
+                localSummaryObservation: summaryObservation, cloudSummaryObservation: cloudObservation,
+                bottomFooterExists: false, deferredScreenshot: nil)
         }
         // These eight source-unique OptionRow roles are Buttons in Section bodies,
         // never Theme/Language/Cloud headers. Titles and subtitles are the pinned English UI.
@@ -6498,7 +6740,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         screenshotHandedOff = true
         return (anchors: anchors, viewport: viewportFrame, applicationOrigin: root.frame.origin,
             decisionReviewFrame: nil, scrollValues: snapshotScrollValues, localProductIsVisible: localProductIsVisible,
-            localSummaryObservation: summaryObservation, bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
+            localSummaryObservation: summaryObservation, cloudSummaryObservation: cloudObservation,
+            bottomFooterExists: bottomFooterExists, deferredScreenshot: deferredScreenshot)
     }
     private func c3OptionsDrag(_ form: XCUIElement, viewport: CGRect, applicationOrigin: CGPoint, upward: Bool,
                                halfStepFraction: CGFloat = 0.29, velocity: XCUIGestureVelocity = .slow) {
@@ -6578,6 +6821,80 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 halfStepFraction: halfStepFraction, velocity: velocity)
         }
     }
+    private func c3CloudSummaryHit(_ observation: C3CloudSummaryObservation,
+                                   form: XCUIElement, stage: String, ordinal: Int,
+                                   deadline: TimeInterval, requiresAvailableSummary: Bool = false) throws -> String? {
+        var facts = observation.diagnostic()
+        facts["remainingSeconds"] = deadline - ProcessInfo.processInfo.systemUptime
+        let before = try JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        let evidence = XCTAttachment(data: before, uniformTypeIdentifier: "public.json")
+        evidence.name = "TASK145 C3 cloud summary before native hit " + stage + " #\(ordinal)"
+        evidence.lifetime = .keepAlways; add(evidence)
+        guard observation.hasVisibleCloudCard,
+              !requiresAvailableSummary || observation.unavailableRows == 0,
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+
+        // Resolve the unique current action in the admitted native Form only.
+        // Never ask the Accessibility service for an activation point on a
+        // passive status Text or a recycled arbitrary first matching descendant.
+        let diagnostics = form.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@",
+            "options.sync-business-summary", "Diagnostics"))
+        let count = diagnostics.count
+        let hit = count == 1 && ProcessInfo.processInfo.systemUptime < deadline && diagnostics.element.isHittable
+        let hitObservedAt = ProcessInfo.processInfo.systemUptime
+        facts["liveDiagnosticsCount"] = count
+        facts["liveDiagnosticsHittable"] = hit
+        facts["hitObservedUptime"] = hitObservedAt
+        facts["remainingSeconds"] = deadline - hitObservedAt
+        let after = try JSONSerialization.data(withJSONObject: facts, options: [.sortedKeys])
+        let result = XCTAttachment(data: after, uniformTypeIdentifier: "public.json")
+        result.name = "TASK145 C3 cloud summary qualified native decision " + stage + " #\(ordinal)"
+        result.lifetime = .keepAlways; add(result)
+        guard hit, hitObservedAt < deadline else { return nil }
+        return String(decoding: after, as: UTF8.self)
+    }
+
+    private func c3OptionsRevealCloudSummary(_ form: XCUIElement, stage: String,
+                                              downstream: [String]) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        var drags = 0
+        var ordinal = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let observation = try c3OptionsViewport(form, stage: stage, ordinal: ordinal,
+                deadline: deadline, collectContentAnchors: false, collectCloudSummary: true,
+                downstream: downstream)
+            let cloud = try XCTUnwrap(observation.cloudSummaryObservation)
+            if try c3CloudSummaryHit(cloud, form: form, stage: stage, ordinal: ordinal,
+                deadline: deadline) != nil { return }
+            ordinal += 1
+            if cloud.hasVisibleCloudCard { continue }
+            try scopeRequire(drags < 5 && ProcessInfo.processInfo.systemUptime < deadline,
+                stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
+            c3OptionsDrag(form, viewport: observation.viewport, applicationOrigin: observation.applicationOrigin,
+                upward: true, halfStepFraction: 0.29, velocity: .fast)
+            drags += 1
+        }
+        try scopeRequire(false, stage: stage + "-visible-target-NOT_QUALIFIED", downstream: downstream)
+    }
+
+    private func c3RequireCloudSummary(_ form: XCUIElement, stage: String,
+                                       requiresAvailableSummary: Bool = false,
+                                       downstream: [String]) throws -> String {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        var ordinal = 0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let observation = try c3OptionsViewport(form, stage: stage, ordinal: ordinal,
+                deadline: deadline, collectContentAnchors: false, collectCloudSummary: true,
+                downstream: downstream)
+            let cloud = try XCTUnwrap(observation.cloudSummaryObservation)
+            if let facts = try c3CloudSummaryHit(cloud, form: form, stage: stage, ordinal: ordinal,
+                deadline: deadline, requiresAvailableSummary: requiresAvailableSummary) { return facts }
+            ordinal += 1
+        }
+        try scopeRequire(false, stage: stage, downstream: downstream)
+        throw ScopeSwitchUIStop.semanticGate
+    }
+
     private func c3OptionsReveal(_ target: XCUIElement, form: XCUIElement, stage: String,
                                 downstream: [String], velocity: XCUIGestureVelocity = .slow,
                                 halfStepFraction: CGFloat = 0.29) throws {
@@ -6741,7 +7058,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             if state == "retrying" { app.launchEnvironment["TASK145_RETRY_UI"] = "mixed-real-cooldown" }
             app.launch()
             switch state {
-            case "idle": try t18Await("task145.seq6.automatic-terminal", timeout: 45)
+            case "idle": try t18AwaitIdleTerminal(timeout: 45)
             case "offline":
                 try t18AwaitOSOffline(language: language, category: category, theme: theme)
                 let persisted = try t18Snapshot(state: state, language: language, category: category, theme: theme)
@@ -6799,13 +7116,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let measuresOptionsTransition = route == "options" && language == "es"
                     && maximumFont && theme == "dark" && state == "action"
                 let observesInventoryTransition = route == "inventory"
+                let usesNativeCoordinate = observesInventoryTransition || (route == "options" && !measuresOptionsTransition)
                 // UIKit may move the icon identity into an Image child when
                 // rebuilding the native bar. Resolve the real exact-label button
                 // and independently admit its unique native identity and hit target.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
                 let nativeIdentifier = observesInventoryTransition ? "doc.on.doc" : (route == "options" ? "gearshape" : nil)
                 let tab = nativeIdentifier == nil ? app.tabBars.buttons[titles[index]] : selected.element
-                if let identifier = nativeIdentifier {
+                if let identifier = nativeIdentifier, !usesNativeCoordinate {
                     let tabBar = app.tabBars.element
                     let deadline = ProcessInfo.processInfo.systemUptime + 5
                     let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -6814,21 +7132,18 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     let result = XCTWaiter.wait(for: [reachable], timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
                     try t18Require(result == .completed && ProcessInfo.processInfo.systemUptime <= deadline,
                                    route + "-tab-not-reachable")
-                } else {
+                } else if !usesNativeCoordinate {
                     try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 }
                 if measuresOptionsTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectActionOptions(tab, label: titles[index], timing: &timing)
-                } else if observesInventoryTransition {
+                } else if usesNativeCoordinate {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
-                    try t18SelectInventory(tab, label: titles[index], timing: &timing)
-                } else if route == "options" {
-                    var timing: [String: Any] = [:]
-                    defer { cells[index]["nativeTabSelection"] = timing }
-                    try t18SelectCurrentOptions(tab, label: titles[index], timing: &timing)
+                    try t18SelectNativeTab(route: route, label: titles[index],
+                                           identifier: try XCTUnwrap(nativeIdentifier), timing: &timing)
                 } else {
                     var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -6959,7 +7274,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             do { try t18EmitResult(groupID: groupID, failure: failure, cells: cells) }
             catch { print("TASK145_T18_RESULT_ENCODING_FAILURE " + groupID) }
             if app.state != .notRunning {
-                if (state == "idle" && failure?.hasSuffix("-tab-not-selected") == true)
+                if ((state == "idle" || state == "action") && failure?.hasSuffix("-tab-not-selected") == true)
                     || (state == "recovery" && failure == "inventory-tab-not-selected") {
                     let native = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
                     if let raw = native.value as? String, raw.utf8.count <= 8192 {
@@ -7004,6 +7319,32 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     private func t18Await(_ marker: String, timeout: TimeInterval) throws {
         try t18Require(app.staticTexts[marker].waitForExistence(timeout: timeout), "producer-boundary-not-traversed-" + marker)
     }
+    private func t18AwaitIdleTerminal(timeout: TimeInterval) throws {
+        let marker = "task145.seq6.automatic-terminal"
+        let terminal = app.staticTexts.matching(NSPredicate(format: "identifier == %@", marker)).element
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = started + timeout
+        var probes = 0
+        var misses = 0
+        // The real producer publishes this latched marker only after its full
+        // terminal readback. Query it directly instead of using XCTest's
+        // per-miss debug-description capture while the producer needs MainActor.
+        func observe() -> Bool {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            probes += 1
+            let exists = terminal.exists
+            if !exists { misses += 1 }
+            return exists && ProcessInfo.processInfo.systemUptime <= deadline
+        }
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in observe() }, object: nil)
+        let immediatelyReady = observe()
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        let observed = immediatelyReady || (remaining > 0 && XCTWaiter.wait(for: [ready], timeout: remaining) == .completed)
+        let withinDeadline = observed && ProcessInfo.processInfo.systemUptime <= deadline
+        print("TASK146_T18_IDLE_READY probes=\(probes) misses=\(misses) seconds=\(ProcessInfo.processInfo.systemUptime - started) within-deadline=\(withinDeadline)")
+        try t18Require(withinDeadline, "producer-boundary-not-traversed-" + marker)
+    }
+
     private func t18AwaitOSOffline(language: String, category: UIContentSizeCategory, theme: String) throws {
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
             guard let self else { return false }
@@ -7257,34 +7598,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(keep.exists && keep.isHittable, "unexpected-modal-in-action-producer")
         keep.tap()
     }
-    private func t18SelectCurrentOptions(_ tab: XCUIElement, label: String,
-                                         timing: inout [String: Any]) throws {
-        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
-        tab.tap()
-        let tapReturned = ProcessInfo.processInfo.systemUptime
-        let deadline = tapReturned + 5
-        timing["tapReturnedUptime"] = tapReturned
-        timing["selectionDeadlineUptime"] = deadline
-        // The tab bar may be rebuilt after keyboard dismissal or selection.
-        // Re-read the unique exact native button in a fresh bar snapshot.
-        let tabBar = app.tabBars.element
-        var attempts = 0
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            attempts += 1
-            let target = nativeTabTarget(label: label, identifier: "gearshape", in: tabBar)
-            let returned = ProcessInfo.processInfo.systemUptime
-            timing["selectionAttempts"] = attempts
-            timing["selectionReturnedUptime"] = returned
-            if target?.button.isSelected == true, returned <= deadline {
-                timing["selectionDriver"] = "unique-native-tab-bar-snapshot-selected"
-                return
-            }
-            let remaining = deadline - returned
-            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
-        }
-        throw T18Stop(stage: "options-tab-not-selected")
-    }
-
     private func t18SelectActionOptions(_ tab: XCUIElement, label: String,
                                         timing: inout [String: Any]) throws {
         // The native tap was delivered before the stall. Suppress only the
@@ -7311,11 +7624,46 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
     }
 
-    private func t18SelectInventory(_ tab: XCUIElement, label: String,
-                                    timing: inout [String: Any]) throws {
-        try t18Require(app.state == .runningForeground, "inventory-native-target-not-foreground")
-        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
-        tab.tap()
+    private func t18SelectNativeTab(route: String, label: String, identifier: String,
+                                     timing: inout [String: Any]) throws {
+        let admissionStarted = ProcessInfo.processInfo.systemUptime
+        let admissionDeadline = admissionStarted + 5
+        timing["admissionStartedUptime"] = admissionStarted
+        timing["admissionDeadlineUptime"] = admissionDeadline
+        try t18Require(app.state == .runningForeground, route + "-native-target-not-foreground")
+        // XCTest's element hittability lookup can fail on a replaced native
+        // bar even when its visible button is well formed. Use the same
+        // current application/window/unique native geometry as T19, then
+        // require the one real tap to select the target within the original
+        // post-tap deadline. No fixed coordinate or alternate tap is allowed.
+        var target = nativeAppTabTarget(label: label, identifier: identifier)
+        var admissionAttempts = 1
+        if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
+            let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
+                admissionAttempts += 1
+                target = self.nativeAppTabTarget(label: label, identifier: identifier)
+                return target != nil && ProcessInfo.processInfo.systemUptime <= admissionDeadline
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [reachable], timeout: max(0, admissionDeadline - ProcessInfo.processInfo.systemUptime))
+            try t18Require(result == .completed, route + "-tab-not-reachable")
+        }
+        timing["admissionAttempts"] = admissionAttempts
+        timing["admissionReturnedUptime"] = ProcessInfo.processInfo.systemUptime
+        guard let target, ProcessInfo.processInfo.systemUptime <= admissionDeadline else {
+            throw T18Stop(stage: route + "-tab-not-reachable")
+        }
+        timing["nativeTapDriver"] = "native-app-coordinate-from-current-tab-bar-snapshot"
+        timing["nativeTapOffset"] = ["x": target.offset.dx, "y": target.offset.dy]
+        timing["nativeTargetFrame"] = ["x": target.button.frame.minX, "y": target.button.frame.minY,
+            "width": target.button.frame.width, "height": target.button.frame.height]
+        timing["nativeTargetWasSelected"] = target.button.isSelected
+        try t18Require(!target.button.isSelected, route + "-already-selected-before-native-tap")
+        let point = app.coordinate(withNormalizedOffset: target.offset)
+        let tapStarted = ProcessInfo.processInfo.systemUptime
+        timing["tapStartedUptime"] = tapStarted
+        try t18Require(tapStarted <= admissionDeadline, route + "-tab-not-reachable")
+        point.tap()
         let tapReturned = ProcessInfo.processInfo.systemUptime
         let deadline = tapReturned + 5
         timing["tapReturnedUptime"] = tapReturned
@@ -7328,19 +7676,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         while ProcessInfo.processInfo.systemUptime < deadline {
             attempts += 1
             timing["selectionQueryStartedUptime"] = ProcessInfo.processInfo.systemUptime
-            let snapshot = nativeTabTarget(label: label, identifier: "doc.on.doc", in: tabBar)?.button
+            let snapshot = nativeTabTarget(label: label, identifier: identifier, in: tabBar)?.button
             let returned = ProcessInfo.processInfo.systemUptime
             timing["selectionAttempts"] = attempts
             timing["selectionReturnedUptime"] = returned
             timing["selectionSnapshotSelected"] = snapshot?.isSelected as Any? ?? NSNull()
             if snapshot?.isSelected == true, returned <= deadline {
-                try t18Require(app.state == .runningForeground, "inventory-native-selection-lost-foreground")
+                try t18Require(app.state == .runningForeground, route + "-native-selection-lost-foreground")
                 return
             }
             let remaining = deadline - returned
             if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
         }
-        throw T18Stop(stage: "inventory-tab-not-selected")
+        throw T18Stop(stage: route + "-tab-not-selected")
     }
 
     private func t18ExerciseSelectedOptionsThemeBadge(language: String, theme: String, attachmentName: String) throws {
@@ -7411,13 +7759,42 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let viewport = details.frame
         let actionFrame = action.frame
         let initial = explanation.frame
-        try t18Require(viewport.width > 0 && viewport.height > 0 && initial.height > 0,
+        let window = app.frame
+        try t18Require([viewport.minX, viewport.minY, viewport.maxX, viewport.maxY,
+                         initial.minY, initial.maxY].allSatisfy { $0.isFinite }
+            && viewport.width > 0 && viewport.height > 0 && initial.height > 0
+            && window.contains(viewport) && !viewport.intersects(actionFrame),
             route + "-privacy-explanation-geometry-invalid")
         let needsScroll = initial.maxY > viewport.maxY + 1
         var revealed = initial
-        for _ in 0..<2 where revealed.maxY > viewport.maxY + 1 {
-            details.swipeUp()
-            revealed = explanation.frame
+        var liveDetails = details
+        var gestures: [String] = []
+        defer {
+            let evidence = XCTAttachment(string: gestures.joined(separator: "\n"))
+            evidence.name = "T18 bounded privacy scroll geometry " + route
+            evidence.lifetime = .keepAlways; add(evidence)
+        }
+        // Use the actual explanation overrun and visible ScrollView band. A
+        // generic swipe sends a fixed short drag even when the text extends
+        // much further past the viewport at the largest accessibility size.
+        for gesture in 0..<2 where revealed.maxY > viewport.maxY + 1 {
+            let inset = min(24, viewport.height * 0.1)
+            let travel = min(viewport.height - 2 * inset, revealed.maxY - viewport.maxY + 12)
+            let startY = viewport.height - inset
+            let start = liveDetails.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: startY / viewport.height))
+            let end = liveDetails.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: (startY - travel) / viewport.height))
+            let before = revealed
+            // Allow the native scroll recognizer to receive touch-down before
+            // movement, as in the other measured native drag drivers.
+            start.press(forDuration: 0.2, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            liveDetails = app.scrollViews.containing(explanationLabel).element
+            let currentViewport = liveDetails.frame
+            let currentExplanation = liveDetails.staticTexts.matching(explanationLabel).element
+            revealed = currentExplanation.frame
+            gestures.append("gesture=\(gesture + 1); viewport=\(currentViewport); travel=\(travel); before=\(before); after=\(revealed)")
+            try t18Require(currentViewport == viewport && revealed.height > 0
+                && [revealed.minY, revealed.maxY].allSatisfy { $0.isFinite },
+                route + "-privacy-explanation-geometry-invalid-after-scroll")
         }
         try t18Require(revealed.maxY <= viewport.maxY + 1 && (!needsScroll || revealed.minY < initial.minY),
             route + "-privacy-explanation-bottom-not-revealed")
@@ -7661,6 +8038,10 @@ extension LocalAvailabilityRootUITests {
                     let tabStart = ProcessInfo.processInfo.systemUptime
                     let tabDeadline = tabStart + 5
                     let coordinateIdentifier = cycles == 30 ? coordinateDrivenTabs[tab] : nil
+                    // The short Options case uses the ordinary native element tap.
+                    // Read its selection from the unique current tab bar so the
+                    // large Options form cannot delay the AX selected query.
+                    let selectionIdentifier = coordinateIdentifier ?? (tab == "Options" ? "gearshape" : nil)
                     let tabBar = app.tabBars.element
                     let buttons = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", tab))
                     func currentTabButton() -> XCUIElement {
@@ -7681,11 +8062,8 @@ extension LocalAvailabilityRootUITests {
                         return (target?.button, target?.offset)
                     }
                     func currentTabIsSelected() -> Bool {
-                        guard let coordinateIdentifier else { return currentTabButton().isSelected }
-                        // The coordinate driver already validates the exact native
-                        // bar subtree. Use a fresh instance of that same proof after
-                        // the tap, without resolving the entire selected Form.
-                        return nativeTabTarget(label: tab, identifier: coordinateIdentifier,
+                        guard let selectionIdentifier else { return currentTabButton().isSelected }
+                        return nativeTabTarget(label: tab, identifier: selectionIdentifier,
                             in: tabBar)?.button.isSelected == true
                     }
                     // Presence and the pre-tap selected flag come from one
@@ -7734,7 +8112,7 @@ extension LocalAvailabilityRootUITests {
                     }
                     // Root recreation may replace the bar after tap returns.
                     // Keep the original fresh selected flag and same total5s.
-                    diagnostic["postTapSelectionDriver"] = coordinateIdentifier == nil
+                    diagnostic["postTapSelectionDriver"] = selectionIdentifier == nil
                         ? "native-element-selected" : "unique-native-tab-bar-snapshot-selected"
                     diagnostic["postTapSelectedQueryStarted"] = ProcessInfo.processInfo.systemUptime
                     var selected = currentTabIsSelected()
@@ -7960,6 +8338,31 @@ extension LocalAvailabilityRootUITests {
                                              buttons: captured), 1)
         XCTAssertEqual(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
                                              buttons: captured), 3)
+        // Hosted English max-dark action failed inside XCTest's activation
+        // point lookup before any tap. Its later native hierarchy supplies
+        // this exact visible geometry, including the three neighboring tabs.
+        let english = [
+            button("Inventory", "doc.on.doc", ["document.on.document.fill"], CGRect(x: 25, y: 765, width: 92, height: 54)),
+            button("Database", "shippingbox", ["shippingbox.fill"], CGRect(x: 107.7, y: 765, width: 92, height: 54)),
+            button("History", "clock.arrow.circlepath", [], CGRect(x: 190.3, y: 765, width: 92, height: 54)),
+            button("Options", "gearshape", ["gearshape.fill"], CGRect(x: 273, y: 765, width: 92, height: 54))
+        ]
+        XCTAssertEqual(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
+                                             buttons: english), 0)
+        let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
+        XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
+                                           buttons: overlapping))
+        // The real Chinese normal-dark Options event reached its center
+        // but the native bar reverted to Database before binding publication.
+        // Its visible frame must be admitted by the same native coordinate
+        // geometry, with no sibling permitted to cover the center.
+        let currentOptions = [inventory, database, history,
+            button("选项", "gearshape", ["gearshape.fill"], optionsFrame)]
+        XCTAssertEqual(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
+                                             buttons: currentOptions), 3)
+        let blockedOptions = currentOptions + [button("其他", "unrelated", [], optionsFrame)]
+        XCTAssertNil(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
+                                           buttons: blockedOptions))
         let invalid: [[NativeTabButtonObservation]] = [
             [button("库存", "", [], inventoryFrame)],
             [button("库存", "", ["gearshape.fill"], inventoryFrame)],
@@ -7978,10 +8381,21 @@ extension LocalAvailabilityRootUITests {
         }
     }
 
+    private static let t19StateDigestPrefix = "task146.t19.state-sha256."
+
     private func t19State(_ publishedReadback: String? = nil) throws -> [String: Any] {
         let readback = publishedReadback ?? (app.buttons["task144.controlled.release"].value as? String ?? "")
         let prefix = "task145.t19.state."
-        let encoded = try XCTUnwrap(readback.components(separatedBy: ";").first { $0.hasPrefix(prefix) })
+        let components = readback.components(separatedBy: ";")
+        let states = components.filter { $0.hasPrefix("task145.t19.") }
+        XCTAssertEqual(states.count, 1, "A publication must contain one T19 state")
+        let encoded = try XCTUnwrap(states.first)
+        XCTAssertTrue(encoded.hasPrefix(prefix), "Malformed T19 state")
+        let digest = SHA256.hash(data: Data(encoded.utf8)).map { String(format: "%02x", $0) }.joined()
+        let revision = Self.t19StateDigestPrefix + digest
+        XCTAssertEqual(components.filter { $0.hasPrefix(Self.t19StateDigestPrefix) }, [revision],
+            "The native revision must attest the exact complete published state")
+        XCTAssertEqual(components.first, revision, "The bounded snapshot must expose that same revision")
         let data = try XCTUnwrap(Data(base64Encoded: String(encoded.dropFirst(prefix.count))))
         XCTAssertLessThanOrEqual(data.count, 65_536)
         let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -7991,19 +8405,38 @@ extension LocalAvailabilityRootUITests {
     }
 
     private func t19Wait(deadline: TimeInterval, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
-        // Polls read-only accessibility. No Retry, hidden runtime trigger, or direct producer call.
+        // Every poll observes the current, exact native control. XCUIElementSnapshot
+        // exposes a bounded value, so retrieve the complete live state only upon
+        // a new digest. The digest never substitutes for the full state checks.
+        let identifier = "task144.controlled.release"
+        let control = app.buttons[identifier]
+        let started = ProcessInfo.processInfo.systemUptime
+        var snapshots = 0
+        var liveReads = 0
+        var observedDigest: String?
+        defer {
+            print("TASK146_T19_PASSIVE_WAIT snapshots=\(snapshots) live-reads=\(liveReads) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
+        }
         while ProcessInfo.processInfo.systemUptime < deadline {
-            let control = app.buttons["task144.controlled.release"]
-            if control.exists, let readback = control.value as? String,
-               readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
-                // Existence precedes the first passive publication; present malformed T19 data still fails below.
-                let value = try t19State(readback)
-                if value["error"] != nil {
-                    let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
-                    evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
-                    throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+            snapshots += 1
+            if let snapshot = try? control.snapshot(), snapshot.elementType == .button,
+               snapshot.identifier == identifier, let boundedValue = snapshot.value as? String,
+               let digest = boundedValue.components(separatedBy: ";").first,
+               digest.hasPrefix(Self.t19StateDigestPrefix), digest != observedDigest {
+                liveReads += 1
+                let readback = control.value as? String ?? ""
+                if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
+                    // A publication may arrive between the two native reads.
+                    // Validate the actual live state and its own digest together.
+                    let value = try t19State(readback)
+                    observedDigest = readback.components(separatedBy: ";").first
+                    if value["error"] != nil {
+                        let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
+                        evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
+                        throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+                    }
+                    if predicate(value) { return value }
                 }
-                if predicate(value) { return value }
             }
             Thread.sleep(forTimeInterval: 0.2)
         }
