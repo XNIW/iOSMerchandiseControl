@@ -7079,7 +7079,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
                 let nativeIdentifier = observesInventoryTransition ? "doc.on.doc" : (route == "options" ? "gearshape" : nil)
                 let tab = nativeIdentifier == nil ? app.tabBars.buttons[titles[index]] : selected.element
-                if let identifier = nativeIdentifier {
+                if let identifier = nativeIdentifier, !observesInventoryTransition {
                     let tabBar = app.tabBars.element
                     let deadline = ProcessInfo.processInfo.systemUptime + 5
                     let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -7088,7 +7088,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     let result = XCTWaiter.wait(for: [reachable], timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
                     try t18Require(result == .completed && ProcessInfo.processInfo.systemUptime <= deadline,
                                    route + "-tab-not-reachable")
-                } else {
+                } else if !observesInventoryTransition {
                     try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 }
                 if measuresOptionsTransition {
@@ -7098,7 +7098,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 } else if observesInventoryTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
-                    try t18SelectInventory(tab, label: titles[index], timing: &timing)
+                    try t18SelectInventory(label: titles[index], timing: &timing)
                 } else if route == "options" {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7611,11 +7611,45 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
     }
 
-    private func t18SelectInventory(_ tab: XCUIElement, label: String,
-                                    timing: inout [String: Any]) throws {
+    private func t18SelectInventory(label: String, timing: inout [String: Any]) throws {
+        let admissionStarted = ProcessInfo.processInfo.systemUptime
+        let admissionDeadline = admissionStarted + 5
+        timing["admissionStartedUptime"] = admissionStarted
+        timing["admissionDeadlineUptime"] = admissionDeadline
         try t18Require(app.state == .runningForeground, "inventory-native-target-not-foreground")
-        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
-        tab.tap()
+        // XCTest's element hittability lookup can fail on a replaced native
+        // bar even when its visible button is well formed. Use the same
+        // current application/window/unique native geometry as T19, then
+        // require the one real tap to select Inventory within the original
+        // post-tap deadline. No fixed coordinate or alternate tap is allowed.
+        var target = nativeAppTabTarget(label: label, identifier: "doc.on.doc")
+        var admissionAttempts = 1
+        if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
+            let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
+                admissionAttempts += 1
+                target = self.nativeAppTabTarget(label: label, identifier: "doc.on.doc")
+                return target != nil && ProcessInfo.processInfo.systemUptime <= admissionDeadline
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [reachable], timeout: max(0, admissionDeadline - ProcessInfo.processInfo.systemUptime))
+            try t18Require(result == .completed, "inventory-tab-not-reachable")
+        }
+        timing["admissionAttempts"] = admissionAttempts
+        timing["admissionReturnedUptime"] = ProcessInfo.processInfo.systemUptime
+        guard let target, ProcessInfo.processInfo.systemUptime <= admissionDeadline else {
+            throw T18Stop(stage: "inventory-tab-not-reachable")
+        }
+        timing["nativeTapDriver"] = "native-app-coordinate-from-current-tab-bar-snapshot"
+        timing["nativeTapOffset"] = ["x": target.offset.dx, "y": target.offset.dy]
+        timing["nativeTargetFrame"] = ["x": target.button.frame.minX, "y": target.button.frame.minY,
+            "width": target.button.frame.width, "height": target.button.frame.height]
+        timing["nativeTargetWasSelected"] = target.button.isSelected
+        try t18Require(!target.button.isSelected, "inventory-already-selected-before-native-tap")
+        let point = app.coordinate(withNormalizedOffset: target.offset)
+        let tapStarted = ProcessInfo.processInfo.systemUptime
+        timing["tapStartedUptime"] = tapStarted
+        try t18Require(tapStarted <= admissionDeadline, "inventory-tab-not-reachable")
+        point.tap()
         let tapReturned = ProcessInfo.processInfo.systemUptime
         let deadline = tapReturned + 5
         timing["tapReturnedUptime"] = tapReturned
@@ -8290,6 +8324,20 @@ extension LocalAvailabilityRootUITests {
                                              buttons: captured), 1)
         XCTAssertEqual(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
                                              buttons: captured), 3)
+        // Hosted English max-dark action failed inside XCTest's activation
+        // point lookup before any tap. Its later native hierarchy supplies
+        // this exact visible geometry, including the three neighboring tabs.
+        let english = [
+            button("Inventory", "doc.on.doc", ["document.on.document.fill"], CGRect(x: 25, y: 765, width: 92, height: 54)),
+            button("Database", "shippingbox", ["shippingbox.fill"], CGRect(x: 107.7, y: 765, width: 92, height: 54)),
+            button("History", "clock.arrow.circlepath", [], CGRect(x: 190.3, y: 765, width: 92, height: 54)),
+            button("Options", "gearshape", ["gearshape.fill"], CGRect(x: 273, y: 765, width: 92, height: 54))
+        ]
+        XCTAssertEqual(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
+                                             buttons: english), 0)
+        let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
+        XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
+                                           buttons: overlapping))
         let invalid: [[NativeTabButtonObservation]] = [
             [button("库存", "", [], inventoryFrame)],
             [button("库存", "", ["gearshape.fill"], inventoryFrame)],
