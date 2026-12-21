@@ -7073,13 +7073,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let measuresOptionsTransition = route == "options" && language == "es"
                     && maximumFont && theme == "dark" && state == "action"
                 let observesInventoryTransition = route == "inventory"
+                let usesNativeCoordinate = observesInventoryTransition || (route == "options" && !measuresOptionsTransition)
                 // UIKit may move the icon identity into an Image child when
                 // rebuilding the native bar. Resolve the real exact-label button
                 // and independently admit its unique native identity and hit target.
                 let selected = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", titles[index]))
                 let nativeIdentifier = observesInventoryTransition ? "doc.on.doc" : (route == "options" ? "gearshape" : nil)
                 let tab = nativeIdentifier == nil ? app.tabBars.buttons[titles[index]] : selected.element
-                if let identifier = nativeIdentifier, !observesInventoryTransition {
+                if let identifier = nativeIdentifier, !usesNativeCoordinate {
                     let tabBar = app.tabBars.element
                     let deadline = ProcessInfo.processInfo.systemUptime + 5
                     let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -7088,21 +7089,18 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     let result = XCTWaiter.wait(for: [reachable], timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
                     try t18Require(result == .completed && ProcessInfo.processInfo.systemUptime <= deadline,
                                    route + "-tab-not-reachable")
-                } else if !observesInventoryTransition {
+                } else if !usesNativeCoordinate {
                     try t18Require(tab.waitForExistence(timeout: 5) && tab.isHittable, route + "-tab-not-reachable")
                 }
                 if measuresOptionsTransition {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectActionOptions(tab, label: titles[index], timing: &timing)
-                } else if observesInventoryTransition {
+                } else if usesNativeCoordinate {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
-                    try t18SelectInventory(label: titles[index], timing: &timing)
-                } else if route == "options" {
-                    var timing: [String: Any] = [:]
-                    defer { cells[index]["nativeTabSelection"] = timing }
-                    try t18SelectCurrentOptions(tab, label: titles[index], timing: &timing)
+                    try t18SelectNativeTab(route: route, label: titles[index],
+                                           identifier: try XCTUnwrap(nativeIdentifier), timing: &timing)
                 } else {
                     var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7557,34 +7555,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(keep.exists && keep.isHittable, "unexpected-modal-in-action-producer")
         keep.tap()
     }
-    private func t18SelectCurrentOptions(_ tab: XCUIElement, label: String,
-                                         timing: inout [String: Any]) throws {
-        timing["tapStartedUptime"] = ProcessInfo.processInfo.systemUptime
-        tab.tap()
-        let tapReturned = ProcessInfo.processInfo.systemUptime
-        let deadline = tapReturned + 5
-        timing["tapReturnedUptime"] = tapReturned
-        timing["selectionDeadlineUptime"] = deadline
-        // The tab bar may be rebuilt after keyboard dismissal or selection.
-        // Re-read the unique exact native button in a fresh bar snapshot.
-        let tabBar = app.tabBars.element
-        var attempts = 0
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            attempts += 1
-            let target = nativeTabTarget(label: label, identifier: "gearshape", in: tabBar)
-            let returned = ProcessInfo.processInfo.systemUptime
-            timing["selectionAttempts"] = attempts
-            timing["selectionReturnedUptime"] = returned
-            if target?.button.isSelected == true, returned <= deadline {
-                timing["selectionDriver"] = "unique-native-tab-bar-snapshot-selected"
-                return
-            }
-            let remaining = deadline - returned
-            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
-        }
-        throw T18Stop(stage: "options-tab-not-selected")
-    }
-
     private func t18SelectActionOptions(_ tab: XCUIElement, label: String,
                                         timing: inout [String: Any]) throws {
         // The native tap was delivered before the stall. Suppress only the
@@ -7611,44 +7581,45 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t18Require(result == .completed && selectionReturned <= selectionDeadline, "options-tab-not-selected")
     }
 
-    private func t18SelectInventory(label: String, timing: inout [String: Any]) throws {
+    private func t18SelectNativeTab(route: String, label: String, identifier: String,
+                                     timing: inout [String: Any]) throws {
         let admissionStarted = ProcessInfo.processInfo.systemUptime
         let admissionDeadline = admissionStarted + 5
         timing["admissionStartedUptime"] = admissionStarted
         timing["admissionDeadlineUptime"] = admissionDeadline
-        try t18Require(app.state == .runningForeground, "inventory-native-target-not-foreground")
+        try t18Require(app.state == .runningForeground, route + "-native-target-not-foreground")
         // XCTest's element hittability lookup can fail on a replaced native
         // bar even when its visible button is well formed. Use the same
         // current application/window/unique native geometry as T19, then
-        // require the one real tap to select Inventory within the original
+        // require the one real tap to select the target within the original
         // post-tap deadline. No fixed coordinate or alternate tap is allowed.
-        var target = nativeAppTabTarget(label: label, identifier: "doc.on.doc")
+        var target = nativeAppTabTarget(label: label, identifier: identifier)
         var admissionAttempts = 1
         if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
             let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
                 admissionAttempts += 1
-                target = self.nativeAppTabTarget(label: label, identifier: "doc.on.doc")
+                target = self.nativeAppTabTarget(label: label, identifier: identifier)
                 return target != nil && ProcessInfo.processInfo.systemUptime <= admissionDeadline
             }, object: nil)
             let result = XCTWaiter.wait(for: [reachable], timeout: max(0, admissionDeadline - ProcessInfo.processInfo.systemUptime))
-            try t18Require(result == .completed, "inventory-tab-not-reachable")
+            try t18Require(result == .completed, route + "-tab-not-reachable")
         }
         timing["admissionAttempts"] = admissionAttempts
         timing["admissionReturnedUptime"] = ProcessInfo.processInfo.systemUptime
         guard let target, ProcessInfo.processInfo.systemUptime <= admissionDeadline else {
-            throw T18Stop(stage: "inventory-tab-not-reachable")
+            throw T18Stop(stage: route + "-tab-not-reachable")
         }
         timing["nativeTapDriver"] = "native-app-coordinate-from-current-tab-bar-snapshot"
         timing["nativeTapOffset"] = ["x": target.offset.dx, "y": target.offset.dy]
         timing["nativeTargetFrame"] = ["x": target.button.frame.minX, "y": target.button.frame.minY,
             "width": target.button.frame.width, "height": target.button.frame.height]
         timing["nativeTargetWasSelected"] = target.button.isSelected
-        try t18Require(!target.button.isSelected, "inventory-already-selected-before-native-tap")
+        try t18Require(!target.button.isSelected, route + "-already-selected-before-native-tap")
         let point = app.coordinate(withNormalizedOffset: target.offset)
         let tapStarted = ProcessInfo.processInfo.systemUptime
         timing["tapStartedUptime"] = tapStarted
-        try t18Require(tapStarted <= admissionDeadline, "inventory-tab-not-reachable")
+        try t18Require(tapStarted <= admissionDeadline, route + "-tab-not-reachable")
         point.tap()
         let tapReturned = ProcessInfo.processInfo.systemUptime
         let deadline = tapReturned + 5
@@ -7662,19 +7633,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         while ProcessInfo.processInfo.systemUptime < deadline {
             attempts += 1
             timing["selectionQueryStartedUptime"] = ProcessInfo.processInfo.systemUptime
-            let snapshot = nativeTabTarget(label: label, identifier: "doc.on.doc", in: tabBar)?.button
+            let snapshot = nativeTabTarget(label: label, identifier: identifier, in: tabBar)?.button
             let returned = ProcessInfo.processInfo.systemUptime
             timing["selectionAttempts"] = attempts
             timing["selectionReturnedUptime"] = returned
             timing["selectionSnapshotSelected"] = snapshot?.isSelected as Any? ?? NSNull()
             if snapshot?.isSelected == true, returned <= deadline {
-                try t18Require(app.state == .runningForeground, "inventory-native-selection-lost-foreground")
+                try t18Require(app.state == .runningForeground, route + "-native-selection-lost-foreground")
                 return
             }
             let remaining = deadline - returned
             if remaining > 0 { Thread.sleep(forTimeInterval: min(0.05, remaining)) }
         }
-        throw T18Stop(stage: "inventory-tab-not-selected")
+        throw T18Stop(stage: route + "-tab-not-selected")
     }
 
     private func t18ExerciseSelectedOptionsThemeBadge(language: String, theme: String, attachmentName: String) throws {
@@ -8338,6 +8309,17 @@ extension LocalAvailabilityRootUITests {
         let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
         XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                            buttons: overlapping))
+        // The real Chinese normal-dark Options event reached its center
+        // but the native bar reverted to Database before binding publication.
+        // Its visible frame must be admitted by the same native coordinate
+        // geometry, with no sibling permitted to cover the center.
+        let currentOptions = [inventory, database, history,
+            button("选项", "gearshape", ["gearshape.fill"], optionsFrame)]
+        XCTAssertEqual(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
+                                             buttons: currentOptions), 3)
+        let blockedOptions = currentOptions + [button("其他", "unrelated", [], optionsFrame)]
+        XCTAssertNil(nativeTabTargetIndex(label: "选项", identifier: "gearshape", frame: bar,
+                                           buttons: blockedOptions))
         let invalid: [[NativeTabButtonObservation]] = [
             [button("库存", "", [], inventoryFrame)],
             [button("库存", "", ["gearshape.fill"], inventoryFrame)],
