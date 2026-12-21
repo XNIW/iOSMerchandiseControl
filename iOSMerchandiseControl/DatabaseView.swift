@@ -5,6 +5,12 @@ import Combine
 import UniformTypeIdentifiers
 import xlsxwriter
 
+extension Product {
+    // Catalog identities preserve the exact scalars. Swift String equality
+    // would merge distinct composed and decomposed barcodes in the list.
+    var databaseRowID: Data { Data(barcode.utf8) }
+}
+
 nonisolated private struct DatabaseImportProgressSnapshot: Sendable {
     let stage: DatabaseImportProgressStage
     let processedCount: Int
@@ -1869,7 +1875,7 @@ struct DatabaseView: View {
     @State private var productForHistory: Product?
     @State private var mountedPresentationID: String?
     @State private var editorRestorationAttemptedPresentationID: String?
-    @State private var productScrollAnchor: String?
+    @State private var productScrollAnchor: Data?
     
     @State private var showScanner = false
     @State private var scannerFallbackFocusTask: Task<Void, Never>?
@@ -3854,7 +3860,9 @@ struct DatabaseView: View {
             let rowImageScope = imageScope
             let rowStorefrontScope = storefrontScope
             List {
-                ForEach(visibleProducts) { (product: Product) in
+                // The unique barcode is also the scroll anchor. Give List the IDs
+                // directly so it needn't construct every row to discover them.
+                ForEach(visibleProducts, id: \.databaseRowID) { (product: Product) in
                     VStack(alignment: .leading, spacing: 0) {
                         DatabaseProductRow(
                             product: product,
@@ -3880,7 +3888,7 @@ struct DatabaseView: View {
                         })
                         #if DEBUG
                         .background {
-                            if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache",
+                            if Task144RootObservation.observesCachedCatalogCosts,
                                product.barcode == "LOCAL-ROOT" {
                                 Task145PerformanceRenderBoundary(event: "task146.cached-catalog", qualifies: true,
                                     validate: {
@@ -3901,7 +3909,6 @@ struct DatabaseView: View {
                             && task145PerformanceSaveMatches(product.productName) && savedProductFeedback(for: product) != nil,
                             facts: product.productName ?? "", validate: { productToEdit == nil })
                     }
-                    .id(product.barcode)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 }
                 .onDelete(perform: deleteProducts)

@@ -166,7 +166,7 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     }
     // B2 diagnostic only: inclusive synchronous MainActor costs, frozen at the
     // unchanged real ProductRow render. Nested costs are not additive.
-    private static let observesCachedCatalogCosts = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
+    static let observesCachedCatalogCosts = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
     private var cachedCatalogSynchronousCosts: [String: [String: UInt64]] = [:]
 
     static func beginCachedCatalogSynchronousCost() -> UInt64? {
@@ -394,11 +394,15 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
         guard shared.performance?.status == "OPEN" else { return }
         if let previous = shared.performance?.lastDisplayNS, ns >= previous {
             shared.performance?.displayIntervals += 1
-            shared.performance?.maxDisplayIntervalNS = max(shared.performance?.maxDisplayIntervalNS ?? 0, ns - previous)
+            // Read each maximum before beginning the exclusive write through the optional sample.
+            let interval = ns - previous
+            let longest = shared.performance?.maxDisplayIntervalNS ?? 0
+            shared.performance?.maxDisplayIntervalNS = max(longest, interval)
             if let entered = shared.performance?.marks.first(where: { $0.name == "cutoverEntered" })?.ns,
                let released = shared.performance?.marks.first(where: { $0.name == "cutoverReleased" })?.ns,
                previous <= released, ns >= entered {
-                shared.performance?.maxCutoverDisplayIntervalNS = max(shared.performance?.maxCutoverDisplayIntervalNS ?? 0, ns - previous)
+                let longestCutover = shared.performance?.maxCutoverDisplayIntervalNS ?? 0
+                shared.performance?.maxCutoverDisplayIntervalNS = max(longestCutover, interval)
             }
         }
         shared.performance?.lastDisplayNS = ns

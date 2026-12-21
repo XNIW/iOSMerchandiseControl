@@ -140,7 +140,7 @@ final class LocalRootPresentationState: ObservableObject {
         var barcodeFilter = ""
         var namedEntityFilter = ""
         var storefrontFilter = "all"
-        var productScrollAnchor: String?
+        var productScrollAnchor: Data?
         var editor: EditorDraft?
         var savedProduct: LocalProductSaveReceipt?
         var catalogConflictReviewRequest: CatalogConflictReviewRequest?
