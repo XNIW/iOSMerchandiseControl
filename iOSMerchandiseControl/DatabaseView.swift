@@ -1843,9 +1843,13 @@ struct DatabaseView: View {
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
     @Environment(\.localBusinessReadIsAllowed) private var localReadIsAllowed
     @Environment(\.localBusinessWriteIsAllowed) private var localWriteIsAllowed
-    @EnvironmentObject private var generationController: SyncStoreGenerationController
+    // ContentView already observes both stores. Its access gate revision
+    // tracks the manifest, qualification and shop context, and the navigation
+    // root is keyed by presentationID. Retain the live sources for callbacks
+    // without invalidating the entire catalog again for the same publication.
+    let generationController: SyncStoreGenerationController
+    let shopContextStore: ShopContextStore
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
-    @EnvironmentObject private var shopContextStore: ShopContextStore
     @EnvironmentObject private var storefrontAuthoringStore: StorefrontAuthoringStore
     @AppStorage("appLanguage") private var appLanguage: String = "system"
 

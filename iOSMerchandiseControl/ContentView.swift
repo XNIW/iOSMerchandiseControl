@@ -715,7 +715,8 @@ struct ContentView: View {
                 if catalogAvailable {
                     DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
                         ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
-                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true)
+                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true,
+                        generationController: syncStoreGenerationController, shopContextStore: shopContextStore)
                 } else {
                     businessPrivacyGate(syncOrchestrator: syncOrchestrator)
                         .navigationTitle(L("tab.database"))
