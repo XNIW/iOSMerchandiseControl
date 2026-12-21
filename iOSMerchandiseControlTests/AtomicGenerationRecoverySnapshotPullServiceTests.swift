@@ -10003,7 +10003,49 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(proof.stateStore.state.phase, .recoveryRequired, mutation)
             XCTAssertNil(proof.stateStore.state.lastVerifiedAt, mutation)
             XCTAssertEqual(proof.fixture.defaults.data(forKey: "ri08.real-receipt.lastVerifiedProof.v2"), canonicalBytes)
+
+            let inspect = {
+                try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: proof.scope)
+            }
+            switch mutation {
+            case "foreignPending", "unknownPending", "unknownOutbox":
+                XCTAssertThrowsError(try inspect(), mutation) { error in
+                    guard case SyncStoreGenerationError.activationReadBackFailed = error else {
+                        return XCTFail("Errore inatteso per \(mutation): \(error)")
+                    }
+                }
+            case "outbox":
+                XCTAssertEqual(try inspect(), .init(pendingLocalCount: 0, outboxCount: 1), mutation)
+            case "localCountDrift":
+                XCTAssertTrue(try inspect().isDrained, mutation)
+            default:
+                XCTAssertEqual(try inspect(), .init(pendingLocalCount: 1, outboxCount: 0), mutation)
+            }
         }
+
+        let fixture = try makeFixture()
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults)
+        let context = ModelContext(fixture.controller.modelContainer)
+        context.autosaveEnabled = false
+        let storeID = scope.storeIdentity.storeId
+        for status in [LocalPendingChangeStatus.acknowledged, .superseded] {
+            context.insert(LocalPendingChange(ownerUserID: fixture.ownerUserID, storeId: storeID,
+                entityKind: .importBatch, operation: .update, status: status,
+                origin: .manualCatalogSave, logicalKey: "import:cap:retained:\(status.rawValue)"))
+        }
+        let history = HistoryEntry(id: "ri08-synced.xlsx", remotePayloadFingerprint: "synced",
+            localChangeRevision: 1, lastSyncedLocalRevision: 1,
+            ownerUserID: fixture.ownerUserID.uuidString.lowercased(), storeID: storeID, shopID: fixture.shopID)
+        context.insert(history)
+        context.insert(HistoryEntry(id: "ri08-foreign.xlsx", ownerUserID: UUID().uuidString.lowercased(),
+                                    storeID: storeID, shopID: fixture.shopID))
+        try context.save()
+        XCTAssertTrue(try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: scope).isDrained)
+        history.localChangeRevision += 1
+        try context.save()
+        XCTAssertEqual(try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: scope),
+                       .init(pendingLocalCount: 1, outboxCount: 0))
     }
 
     func testOrdinaryContinuationReceiptPreservesGenuineRecoveryAndCancelsOriginatingRun() async throws {
@@ -15931,6 +15973,8 @@ private nonisolated final class Task146HeldPreparationObservation: @unchecked Se
             "change": change, "boundary": boundary, "runCount": runCount,
             "heldStatus": heldStatus ?? "NOT_RETURNED", "dropped": lost,
             "checkpoints": counts.checkpoints, "pages": counts.pages, "tailPages": counts.tailPages,
+            "attemptRecorded": defaults.data(forKey: "task145.held-terminal.\(change).automaticRecoveryAttempt.v2") != nil,
+            "recoveryStarted": defaults.object(forKey: "sync.runtime.automatic.recovery.lastStartedAt") != nil,
             "engineOutcome": defaults.string(forKey: "sync.runtime.automatic.lastOutcome") ?? "NOT_RECORDED",
             "events": snapshot.map { ["phase": $0.phase, "uptimeNS": $0.uptimeNS] as [String: Any] },
             "gaps": "Phase hooks only; no stacks/CPU or unobserved-stage duration inferred. Exit hooks may throw."

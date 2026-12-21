@@ -3339,6 +3339,20 @@ nonisolated struct SameScopeRecoveryActiveWorkSnapshot: Sendable, Equatable {
 }
 
 nonisolated enum SameScopeRecoveryActiveWorkInspector {
+    // Escludi solo gli stati terminali noti. Anche gli stati sconosciuti di altri
+    // negozi devono arrivare alla validazione.
+    private static func pendingDescriptor() -> FetchDescriptor<LocalPendingChange> {
+        FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
+            $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"
+        })
+    }
+
+    private static func historyDescriptor() -> FetchDescriptor<HistoryEntry> {
+        FetchDescriptor<HistoryEntry>(predicate: #Predicate {
+            $0.remotePayloadFingerprint == nil || $0.localChangeRevision > $0.lastSyncedLocalRevision
+        })
+    }
+
     /// Bounded materialization for synchronous continuation admission/readback.
     /// Unknown or foreign active work is deliberately rejected as well. SQL
     /// may still scan retained rows; this does not claim constant query cost.
@@ -3347,9 +3361,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         context.autosaveEnabled = false
         guard try ManualPendingAtomicRequestStore.protectedChangeIDs(context: context).isEmpty else { return false }
         let resolved = try LocalCatalogConflictResolutionStore.resolvedChangeIDs(context: context)
-        var pending = FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
-            $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"
-        })
+        var pending = pendingDescriptor()
         pending.fetchLimit = resolved.count + 1
         guard try context.fetch(pending).allSatisfy({ resolved.contains($0.changeID) }) else { return false }
         let terminalOutboxStatuses: [String] = [
@@ -3362,9 +3374,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         )
         outbox.fetchLimit = 1
         guard try context.fetch(outbox).isEmpty else { return false }
-        var history = FetchDescriptor<HistoryEntry>(predicate: #Predicate {
-            $0.remotePayloadFingerprint == nil || $0.localChangeRevision > $0.lastSyncedLocalRevision
-        })
+        var history = historyDescriptor()
         history.fetchLimit = 1
         return try context.fetch(history).isEmpty
     }
@@ -3381,7 +3391,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         let manualRequests = try ManualPendingAtomicRequestStore.blockingChangeIDs(context: context, scope: scope)
         var activePending = manualRequests.isEmpty ? 0 : 1
 
-        for change in try context.fetch(FetchDescriptor<LocalPendingChange>()) {
+        for change in try context.fetch(pendingDescriptor()) {
             guard let status = LocalPendingChangeStatus(rawValue: change.statusRaw) else {
                 throw SyncStoreGenerationError.activationReadBackFailed
             }
@@ -3394,18 +3404,16 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
             activePending += 1
         }
 
-        let scopedSnapshot = try LocalPendingChangeSnapshotProvider(context: context)
-            .loadSnapshot(
+        // Il ciclo conta già tutte le modifiche attive, inclusi i limiti di importazione.
+        // Solo la cronologia modificata può aggiungere lavoro senza una riga pendente.
+        let shopID = UUID(uuidString: expectedStore)
+        if try context.fetch(historyDescriptor()).contains(where: { entry in
+            entry.isCompatibleWithHistoryScope(
                 ownerUserID: scope.ownerUserID,
+                selectedShopID: shopID,
                 storeIdentity: scope.storeIdentity
             )
-        if scopedSnapshot.pendingCatalogChangeCount > 0
-            || scopedSnapshot.pendingProductPriceChangeCount > 0
-            || scopedSnapshot.pendingHistorySessionChangeCount > 0
-            || scopedSnapshot.blockedCount > 0
-            || scopedSnapshot.staleBaselineCount > 0
-            || scopedSnapshot.sentCount > 0
-            || scopedSnapshot.isCapped {
+        }) {
             activePending = max(activePending, 1)
         }
 
