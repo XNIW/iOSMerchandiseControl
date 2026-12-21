@@ -8031,6 +8031,28 @@ extension LocalAvailabilityRootUITests {
             var previousPID = originalPID
             var previousInvocations = Set<String>()
             let expectedVerified = try XCTUnwrap(baseline["verifiedText"] as? String)
+            #if targetEnvironment(simulator)
+            // XCTest checks the whole application before a coordinate tap. A
+            // SpringBoard banner can consume the entire tab budget before
+            // XCTest even sends the event. Dismiss only that interruption.
+            // The original clock includes the gesture and the selection query.
+            var bannerMonitor: NSObjectProtocol?
+            if mode == "cycles", cycles == 30 {
+                bannerMonitor = addUIInterruptionMonitor(withDescription: "T19 SpringBoard banner") { interruption in
+                    let identifier = "NotificationShortLookView"
+                    guard interruption.identifier == identifier else { return false }
+                    let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                        .descendants(matching: .any)[identifier].firstMatch
+                    guard banner.exists else { return false }
+                    banner.swipeUp(velocity: .fast)
+                    print("T19 SpringBoard banner swiped before native tab dispatch")
+                    return true
+                }
+            }
+            defer {
+                if let bannerMonitor { removeUIInterruptionMonitor(bannerMonitor) }
+            }
+            #endif
             for number in 1...cycles {
                 stage = "cycle-\(number)"
                 let state = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + (mode == "cycles" ? 45 : 80))) {
