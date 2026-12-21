@@ -842,6 +842,49 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         } else {
             keyboardFrame = []
         }
+        return try t14ValidateObservation(text, stage: stage, context: context,
+            captureStarted: captureStarted, captureFinished: captureFinished, valueSource: valueSource,
+            keyboardFrame: keyboardFrame, hasAlert: nodes.contains(where: { $0.elementType == .alert }))
+    }
+
+    // The full application AX snapshot can consume the whole selection budget.
+    // Select All needs the uniquely scoped live editor sample and current
+    // public keyboard/modal geometry, not a second traversal of unrelated tabs.
+    private func t14ObserveSelection(_ stage: String) throws -> [String: Any] {
+        try t14Require(t14EditorOpen && t14ReadCount < 96, stage + "-explicit-editor-observation-cap96")
+        t14ReadCount += 1
+        let captureStarted = ProcessInfo.processInfo.systemUptime
+        let observers = app.otherElements.matching(identifier: "task145.t14.native-observation.editor")
+        try t14Require(observers.count == 1, stage + "-unique-passive-editor-observer")
+        let getterStarted = ProcessInfo.processInfo.systemUptime
+        let text = try XCTUnwrap(observers.element.value as? String)
+        let getterReturned = ProcessInfo.processInfo.systemUptime
+        try t14Require(text.utf8.count <= 8192, stage + "-observer-byte-cap")
+        let sample = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let produced = try t14Number(sample["uptime"], stage + "-direct-getter-clock")
+        // The uniqueness query may itself evaluate the native getter. Either
+        // way the sample must originate after this scoped observation began.
+        try t14Require(produced >= captureStarted && produced <= getterReturned,
+            stage + "-fresh-native-direct-getter")
+        let keyboardFrame: [Double]
+        if let keyboard = try? app.keyboards.firstMatch.snapshot(), keyboard.elementType == .keyboard {
+            let frame = keyboard.frame
+            keyboardFrame = [Double(frame.minX), Double(frame.minY), Double(frame.width), Double(frame.height)]
+        } else {
+            keyboardFrame = []
+        }
+        let hasAlert = app.alerts.count != 0
+        let captureFinished = ProcessInfo.processInfo.systemUptime
+        return try t14ValidateObservation(text, stage: stage, context: "editor",
+            captureStarted: captureStarted, captureFinished: captureFinished,
+            valueSource: "direct-scoped-native-selection-getter \(getterStarted)...\(getterReturned)",
+            keyboardFrame: keyboardFrame, hasAlert: hasAlert)
+    }
+
+    private func t14ValidateObservation(_ text: String, stage: String, context: String,
+                                         captureStarted: TimeInterval, captureFinished: TimeInterval,
+                                         valueSource: String, keyboardFrame: [Double],
+                                         hasAlert: Bool) throws -> [String: Any] {
         let attachment = XCTAttachment(string: "stage=\(stage); capture-start=\(captureStarted); capture-end=\(captureFinished); value-source=\(valueSource); runner-uptime=\(ProcessInfo.processInfo.systemUptime); runner-UTC=\(Date().timeIntervalSince1970); runner-pid=\(ProcessInfo.processInfo.processIdentifier); keyboard-frame-from-public-snapshot=\(keyboardFrame); \(text)")
         attachment.name = "T14 passive observation \(t14ReadCount) \(stage)"
         attachment.lifetime = .keepAlways
@@ -861,7 +904,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(runtime["bodyProof"] as? Bool == true
             && (value["activeManifestGeneration"] as? String).map({ !$0.isEmpty && $0 != "missing" }) == true,
             stage + "-current-file-backed-body-and-generation")
-        try t14Require(app.state == .runningForeground && !nodes.contains(where: { $0.elementType == .alert }),
+        try t14Require(app.state == .runningForeground && !hasAlert,
             stage + "-foreground-without-network-modal")
         t14LastAppUptime = uptime; t14AppPID = Int(pid)
         var observed = value
@@ -1019,7 +1062,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         add(evidence)
         for sample in 0..<4 {
             guard ProcessInfo.processInfo.systemUptime < selectionDeadline else { break }
-            let native = try t14Observe("after-native-select-all-\(sample)")
+            let native = try t14ObserveSelection("after-native-select-all-\(sample)")
             try t14Editor(native, expected: expected, stage: "after-native-select-all")
             if try t14Number(native["selectionStart"], "native-select-all-start") == 0,
                try t14Number(native["selectionEnd"], "native-select-all-end") == Double(expected.utf16.count),
