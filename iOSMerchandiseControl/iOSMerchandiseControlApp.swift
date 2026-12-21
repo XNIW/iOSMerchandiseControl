@@ -149,6 +149,12 @@ struct iOSMerchandiseControlApp: App {
         syncEventSignalWatcher = dependencies.syncEventSignalWatcher
         shopDeviceRegistrationService = dependencies.shopDeviceRegistrationService
         #if DEBUG
+        if isTask140UITest && Self.task141ResetUIStateRequested {
+            // The editor requires the real recovered store. Submit its
+            // idempotent preparation as soon as the dependencies are wired,
+            // concurrently with the first scene instead of after its layout.
+            controlledRoot?.prepareIfNeeded()
+        }
         if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
             controlledRoot?.prepareIfNeeded()
             Task144RootObservation.recordCachedCatalogPhase("app-init-return")

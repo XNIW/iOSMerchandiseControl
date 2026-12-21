@@ -115,12 +115,15 @@ final class CatalogTextImportUITests: XCTestCase {
         XCTAssertTrue((barcode.value as? String)?.hasPrefix("TASK141-") == true)
     }
 
-    func testInvalidSaveDoesNotInsertAndChileQuantityPersistsExactValue() {
+    func testInvalidSaveDoesNotInsertAndChileQuantityPersistsExactValue() throws {
         app.launchEnvironment["TASK141_RESET_UI_STATE"] = "1"
+        let run = try XCTUnwrap(app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_FIXTURE"])
+        app.launchEnvironment["TASK141_DATABASE_APPEARANCE"] = run
+        let database = XCTDarwinNotificationExpectation(notificationName: "com.niwcyber.task141.database.\(run)")
         app.launch()
         let barcodeValue = "TASK141-PERSIST-\(UUID().uuidString.prefix(8))"
 
-        openNewProductAndEnterBarcode(barcodeValue)
+        openNewProductAndEnterBarcode(barcodeValue, initialDatabase: database)
         let stockQuantity = app.textFields["task141.product.stock-quantity"]
         let purchasePrice = app.textFields["task141.product.purchase-price"]
         replaceText(in: stockQuantity, with: "1,234")
@@ -168,9 +171,21 @@ final class CatalogTextImportUITests: XCTestCase {
         XCTAssertEqual(persistedPurchase.value as? String, "1234.5")
     }
 
-    private func openNewProductAndEnterBarcode(_ value: String) {
+    private func openNewProductAndEnterBarcode(_ value: String, initialDatabase: XCTDarwinNotificationExpectation? = nil) {
         let admissionStarted = ProcessInfo.processInfo.systemUptime
         let admissionDeadline = admissionStarted + 5
+        var observations: [String] = []
+        // A snapshot of the preparation spinner cannot contain the toolbar.
+        // Charge Database appearance to the same deadline as its real,
+        // unique, hittable native button. The second opening is already mounted.
+        if let initialDatabase {
+            let appearance = XCTWaiter.wait(for: [initialDatabase], timeout: max(0, admissionDeadline - ProcessInfo.processInfo.systemUptime))
+            observations.append("database=\(appearance.rawValue); elapsed=\(ProcessInfo.processInfo.systemUptime - admissionStarted)")
+            guard appearance == .completed else {
+                attachDatabaseFailure(observations)
+                return XCTFail("Database did not appear within the New product admission budget")
+            }
+        }
         // The toolbar has one native plus control in the Database navigation bar.
         // Unlike the entire-app label query, it cannot match the empty-state button.
         let newProductQuery = app.navigationBars["Database"].buttons.matching(NSPredicate(
@@ -178,11 +193,7 @@ final class CatalogTextImportUITests: XCTestCase {
         let newProductButton = newProductQuery.element
         var admitted = false
         var duplicate = false
-        var observations: [String] = []
-
-        // The native toolbar is absent while the controlled baseline prepares.
-        // Sample immediately when it is already visible; otherwise let XCTest
-        // schedule further native reads instead of flooding the app with queries.
+        // Sample immediately, then let XCTest schedule any remaining native reads.
         func observeAdmission() -> Bool {
             if duplicate || admitted { return true }
             let countStarted = ProcessInfo.processInfo.systemUptime
@@ -219,12 +230,14 @@ final class CatalogTextImportUITests: XCTestCase {
         }
         if duplicate {
             attachAdmission(result: "duplicate")
+            attachDatabaseFailure(observations)
             XCTFail("New product toolbar control must be unique")
             return
         }
         guard admitted && (immediate || waiterResult == .completed)
             && ProcessInfo.processInfo.systemUptime < admissionDeadline else {
             attachAdmission(result: "not-admitted")
+            attachDatabaseFailure(observations)
             XCTFail("New product must admit its native hit point within the existing five seconds")
             return
         }
@@ -236,6 +249,13 @@ final class CatalogTextImportUITests: XCTestCase {
         scrollUntilHittable(barcode)
         barcode.tap()
         barcode.typeText(value)
+    }
+
+    private func attachDatabaseFailure(_ observations: [String]) {
+        let evidence = XCTAttachment(string: observations.joined(separator: "\n") + "\n" + app.debugDescription)
+        evidence.name = "Catalog Database and native toolbar hierarchy"
+        evidence.lifetime = .keepAlways
+        add(evidence)
     }
 
     private func databaseSearchField() -> XCUIElement {

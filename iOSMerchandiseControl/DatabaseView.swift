@@ -4136,7 +4136,19 @@ struct DatabaseView: View {
         #endif
         return databaseRootSurface
         .navigationTitle(L("database.title"))
-        .onAppear { restoreLocalPresentation(); routePersistedCatalogConflictReview() }
+        .onAppear {
+            restoreLocalPresentation()
+            routePersistedCatalogConflictReview()
+            #if DEBUG
+            if let run = ProcessInfo.processInfo.environment["TASK141_DATABASE_APPEARANCE"],
+               UUID(uuidString: run) != nil,
+               run == ProcessInfo.processInfo.environment["TASK144_LOCAL_AVAILABILITY_FIXTURE"] {
+                let name = "com.niwcyber.task141.database.\(run)"
+                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(name as CFString), nil, nil, true)
+            }
+            #endif
+        }
         .background {
             if hasRetainedEditor,
                editorRestorationAttemptedPresentationID != generationController.presentationID,
