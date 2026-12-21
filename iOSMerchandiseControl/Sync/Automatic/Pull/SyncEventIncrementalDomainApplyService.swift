@@ -130,13 +130,19 @@ nonisolated final class SyncIncrementalContinuationReceipt: @unchecked Sendable,
             throw CancellationError()
         }
         return try Task126OwnerStoreGate.withValidatedAutomaticScopeLease(scope, defaults: defaults) {
-            try validateAuthorityWithLeaseHeld(checkLocalCounts: checkLocalCounts)
+            try validateScopeAndWorkWithLeaseHeld()
+            // Consumption runs under a new lease. Check the persisted counts
+            // again here before the state store accepts this continuation.
+            if checkLocalCounts,
+               try LocalDatabasePublicSummary.makeReconciliationAware(context: ModelContext(container)) != localCounts {
+                throw SyncStoreGenerationError.activationReadBackFailed
+            }
             return try cancellationPolicy.withCurrentToken(cancellationToken, operation: operation)
         }
     }
 
     @MainActor
-    fileprivate func validateAuthorityWithLeaseHeld(checkLocalCounts: Bool = true) throws {
+    fileprivate func validateScopeAndWorkWithLeaseHeld() throws {
         try Task.checkCancellation()
         try Task126OwnerStoreGate.validateRegisteredActiveContainerWithLeaseHeld(container)
         try controller.validateLease(generationLease)
@@ -154,10 +160,6 @@ nonisolated final class SyncIncrementalContinuationReceipt: @unchecked Sendable,
                 generationID: generationID
               ) == fenceKey,
               try SameScopeRecoveryActiveWorkInspector.isContinuationDrained(container: container) else {
-            throw SyncStoreGenerationError.activationReadBackFailed
-        }
-        if checkLocalCounts,
-           try LocalDatabasePublicSummary.makeReconciliationAware(context: ModelContext(container)) != localCounts {
             throw SyncStoreGenerationError.activationReadBackFailed
         }
     }
@@ -1008,9 +1010,11 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
                     generationLease: generation.lease, generationID: generation.generationID,
                     fenceKey: generation.fenceKey, localCounts: counts, summary: summary
                 )
-                // Local work arriving during remote reads cannot authorize a
-                // continuation, even if the atomic event commit succeeded.
-                do { try receipt.validateAuthorityWithLeaseHeld() }
+                // Counts above and this check share one synchronous MainActor
+                // writer lease. Re-enumerating the same history here would
+                // compete with the next commit without crossing a lease boundary.
+                // Always reject new local work and stale cursor authority.
+                do { try receipt.validateScopeAndWorkWithLeaseHeld() }
                 catch is CancellationError { throw CancellationError() }
                 catch { return nil }
                 return receipt

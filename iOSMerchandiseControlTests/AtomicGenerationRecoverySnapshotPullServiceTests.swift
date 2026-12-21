@@ -11610,12 +11610,20 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         )
         let firstEvent = try ordinaryContinuationEvent(fixture: fixture, productID: productID, id: 42)
         let firstFinished = expectation(description: "First ordinary real runtime finished")
-        var runtime = makeOrdinaryRuntime(fixture: fixture, auth: auth, remote: remote)
+        let timing = includeNoEventsAndThirdDelta ? RI08ContinuationTiming() : nil
+        var runtime = makeOrdinaryRuntime(fixture: fixture, auth: auth, remote: remote, timing: timing)
         var orchestrator = makeOrdinaryOrchestrator(
             fixture: fixture, auth: auth, runtime: runtime, stateStore: stateStore
         )
-        // This covers the currently assigned instance before any await or throwing assertion.
-        defer { orchestrator.stop() }
+        // stop() starts asynchronous cancellation. Calling it from a second
+        // defer after joining the runtime would create a new unjoined tail.
+        func stopAndDrain() async {
+            orchestrator.stop()
+            await runtime.cancelAndWait()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await fixture.controller.retireLocalQualificationsForTesting()
+            await runtime.resumeAfterStoreReplacement()
+        }
         do {
             if includeNoEventsAndThirdDelta {
                 let initialEmptyFinished = expectation(description: "Initial real empty poll after verified recovery")
@@ -11677,9 +11685,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(stateStore.state.phase, .idle,
                 "A valid ordinary continuation must stay automatically admissible without claiming a new full proof")
             if reopenBeforeSecondEvent {
-                orchestrator.stop()
-                await runtime.cancelAndWait()
-                await runtime.resumeAfterStoreReplacement()
+                await stopAndDrain()
                 try recordOrdinaryReopenMetadata("before-fresh-open", fixture: fixture)
                 fixture = try reopenFixture(fixture)
                 let locallyQualified = await fixture.controller.awaitLocalBodyQualification()
@@ -11699,9 +11705,17 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let secondEvent = try ordinaryContinuationEvent(fixture: fixture, productID: productID, id: 43)
             remote.replace(event: secondEvent,
                 product: ordinaryContinuationProduct(fixture: fixture, id: productID, stock: 2))
+            runtime.continuationTiming = timing
+            remote.continuationTiming = timing
+            timing?.mark("trigger")
             orchestrator.submitForegroundTrigger(source: .remoteSyncEvent, forceIncremental: true)
             await fulfillment(of: [secondFinished], timeout: 2)
+            timing?.mark("waiterReturned")
             let secondStatePublished = await awaitOrdinaryTerminalPublication(stateStore)
+            timing?.mark("stateObserved")
+            timing?.report()
+            remote.continuationTiming = nil
+            runtime.continuationTiming = nil
             XCTAssertTrue(secondStatePublished,
                 "Second result state publication timed out: \(ordinaryObservedEvidence(stateStore, runtime: runtime))")
             try recordOrdinaryActualStage("second-delta-43", fixture: fixture,
@@ -11802,13 +11816,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     expectedBodyProofs: 1, materialThrough: 44)
             }
             XCTAssertEqual(auth.networkBlocker.requestCount, 0, "Synthetic SDK auth must not use network")
-            orchestrator.stop()
-            await runtime.cancelAndWait()
-            await runtime.resumeAfterStoreReplacement()
+            await stopAndDrain()
         } catch {
-            orchestrator.stop()
-            await runtime.cancelAndWait()
-            await runtime.resumeAfterStoreReplacement()
+            await stopAndDrain()
             throw error
         }
     }
@@ -11991,7 +12001,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     private func makeOrdinaryRuntime(
-        fixture: AtomicRecoveryFixture, auth: RI08SyntheticAuth, remote: RI08OrdinaryIncrementalRemote
+        fixture: AtomicRecoveryFixture, auth: RI08SyntheticAuth, remote: RI08OrdinaryIncrementalRemote,
+        timing: RI08ContinuationTiming? = nil
     ) -> RI08ObservedRealRuntime {
         let lease = fixture.controller.captureLease(for: fixture.controller.modelContainer)
         let controller = fixture.controller
@@ -12000,7 +12011,16 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: SyncEventIncrementalPullService(
                 modelContainer: fixture.controller.modelContainer, remote: remote, defaults: fixture.defaults,
-                storeGenerationController: fixture.controller
+                storeGenerationController: fixture.controller,
+                domainApplyServiceFactory: { remote, defaults in
+                    guard let timing else {
+                        return SyncEventIncrementalDomainApplyService(eventFetcher: remote, remote: remote, defaults: defaults)
+                    }
+                    return SyncEventIncrementalDomainApplyService(eventFetcher: remote, remote: remote, defaults: defaults,
+                        atomicMutationProbeForTesting: { phase in
+                            if case .afterMutationsBeforeCommit = phase { timing.mark("beforeCommit") }
+                        }, afterAtomicMutationForTesting: { timing.mark("committed") })
+                }
             ),
             activityRegistrationProvider: nil, deviceAuthorization: remote, defaults: fixture.defaults,
             runAdmissionValidator: {
@@ -15392,6 +15412,24 @@ private nonisolated func ordinaryStrongNoWorkMarker(
         from: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
 }
 
+/// Passive, per-invocation timestamps. Emit only after the actual waiter and
+/// terminal state observation, keeping console I/O outside the measured path.
+nonisolated private final class RI08ContinuationTiming: @unchecked Sendable {
+    private let lock = NSLock()
+    private var marks: [(String, UInt64)] = []
+    func mark(_ phase: String) {
+        lock.withLock {
+            guard phase == "trigger" || (!marks.isEmpty && marks.last?.0 != "stateObserved") else { return }
+            marks.append((phase, DispatchTime.now().uptimeNanoseconds))
+        }
+    }
+    func report() {
+        let values = lock.withLock { marks }
+        guard let start = values.first?.1 else { return }
+        print("RI08_42_43 elapsed_us " + values.map { "\($0.0)=\(($0.1 - start) / 1000)" }.joined(separator: " "))
+    }
+}
+
 @MainActor
 private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemote,
     ShopScopedIncrementalRPCAuthorizing, ShopScopedIncrementalFencePersisting,
@@ -15404,6 +15442,7 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
     private var event: RemoteSyncEventRow?
     private var product: RemoteInventoryProductRow?
     private(set) var fenceAdvances: [RI08FenceAdvance] = []
+    var continuationTiming: RI08ContinuationTiming?
     private(set) var eventReads: [RI08EventRead] = []
     private(set) var catalogFetchCallCount = 0
     private(set) var reconciliationFetchCallCount = 0
@@ -15546,12 +15585,14 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
               event?.id == newWatermark, newWatermark == watermark + 1 else {
             throw ShopSyncRecoveryContractError.scopeFenceMissing
         }
+        continuationTiming?.mark("fenceStart")
         guard ShopSyncRecoveryFenceStore(defaults: defaults.value).saveAuthoritative(
             scope: authoritativeScope, watermark: newWatermark,
             accountHash: scope.accountHash, storeIdentity: scope.storeIdentity,
             deviceIdentityHash: scope.deviceIdentityHash
         ) else { throw ShopSyncRecoveryContractError.scopeFenceMissing }
         fenceAdvances.append(.init(from: watermark, through: newWatermark))
+        continuationTiming?.mark("fenceSaved")
     }
 
     func fetchReconciliationRemoteCounts(scope: Task126VerifiedOwnerStoreScope,
@@ -15960,6 +16001,7 @@ private final class Task145HeldTerminalRuntime: SyncAutomaticRuntimeProviding {
 @MainActor
 private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
     private let facade: AutomaticSyncRuntimeFacade
+    var continuationTiming: RI08ContinuationTiming?
     private(set) var results: [SyncAutomaticRunResult] = []
     private(set) var actions: [SyncAction] = []
     private(set) var sources: [SyncAutomaticTriggerSource] = []
@@ -15972,11 +16014,15 @@ private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
         actions.append(action)
         sources.append(source)
         beforeRunForTesting?()
+        continuationTiming?.mark("runtimeStart")
         let result = await facade.run(action: action, source: source)
+        continuationTiming?.mark("runtimeReturned")
         results.append(result)
         afterRunForTesting?(result)
         if expectedCompletions.indices.contains(results.count - 1) {
+            continuationTiming?.mark("notify")
             expectedCompletions[results.count - 1].fulfill()
+            continuationTiming?.mark("notified")
         }
         return result
     }
