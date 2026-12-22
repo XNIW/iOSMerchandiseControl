@@ -641,6 +641,36 @@ final class CatalogTextIntegrationTests: XCTestCase {
         XCTAssertEqual(window.offset, 80)
         window.backward()
         XCTAssertEqual(window.offset, 60)
+        // La sincronizzazione incrementale conserva il record di cancellazione.
+        // Una cancellazione che sopraggiunge durante la lettura invalida la pagina.
+        let visible = try first.resolve(in: context)
+        XCTAssertTrue(CatalogWindow.allActive(visible))
+        let retired = try XCTUnwrap(CatalogLocalReader.exact("000001", in: context))
+        let lastRetired = try XCTUnwrap(CatalogLocalReader.exact("000041", in: context))
+        retired.remoteDeletedAt = Date()
+        lastRetired.remoteDeletedAt = Date()
+        try context.save()
+        XCTAssertThrowsError(try first.resolve(in: context))
+        XCTAssertFalse(CatalogWindow.allActive(visible))
+        XCTAssertThrowsError(try CatalogLocalReader.exact("000001", in: context))
+        XCTAssertFalse(CatalogWindow.Filter("").includes(retired))
+        XCTAssertEqual(try context.fetch(CatalogWindow().descriptor).first?.barcode, "000002")
+        let remaining = try CatalogWindow().search(in: context, filter: .init(""))
+        XCTAssertEqual(remaining.total, 39)
+        XCTAssertEqual(remaining.codes, (2...21).map { String(format: "%06d", $0) })
+        let tail = try CatalogWindow(offset: 20).search(in: context, filter: .init(""))
+        XCTAssertEqual(tail.codes, (22...40).map { String(format: "%06d", $0) })
+        XCTAssertFalse(tail.hasNext)
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init(""), anchor: Data("000040".utf8))
+            .window.offset, 28)
+        for query in ["000001", "876", "青柠", "café", "70%_"] {
+            XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init(query)).codes, [], query)
+        }
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init("prod")).codes, remaining.codes)
+        retired.remoteDeletedAt = nil
+        lastRetired.remoteDeletedAt = nil
+        try context.save()
+
         let composed = Product(barcode: "é")
         context.insert(composed)
         try context.save()

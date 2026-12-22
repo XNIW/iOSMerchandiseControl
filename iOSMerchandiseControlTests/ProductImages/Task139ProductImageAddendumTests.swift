@@ -119,6 +119,17 @@ final class Task139ProductImageAddendumTests: XCTestCase {
             through: "private var filteredSuppliers:"
         )
 
+        // La pagina che ospita la miniatura può essere ancora in memoria
+        // mentre si consultano fornitori e categorie.
+        let root = try sourceSlice(source, from: "                databaseContent\n",
+                                   through: ".onChange(of: barcodeFilter)")
+        XCTAssertTrue(root.contains("ModelContext.didSave"))
+        XCTAssertTrue(root.contains("Self.savedCatalogContainer"))
+        let pages = try sourceSlice(source, from: "private var productsContent: some View",
+                                    through: "private func productResults")
+        XCTAssertTrue(pages.contains("page.hasOnlyActiveRows"))
+        XCTAssertTrue(pages.contains("prior?.hasOnlyActiveRows == true"))
+
         XCTAssertTrue(row.contains("variant: .thumb"))
         XCTAssertTrue(row.contains(".frame(width: 72, height: 72)"))
         XCTAssertTrue(row.contains("product.productName"))

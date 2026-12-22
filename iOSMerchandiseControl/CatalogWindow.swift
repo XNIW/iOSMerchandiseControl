@@ -15,8 +15,19 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
 
     mutating func backward() { offset = max(0, offset - Self.step) }
 
+    // I record ritirati restano nel negozio per la sincronizzazione.
+    // Escluderli prima di contare e limitare evita buchi tra le pagine.
+    static var active: FetchDescriptor<Product> {
+        FetchDescriptor(predicate: #Predicate<Product> { $0.remoteDeletedAt == nil },
+                        sortBy: [SortDescriptor(\Product.barcode)])
+    }
+
+    static func allActive(_ rows: [Product]) -> Bool {
+        rows.allSatisfy { $0.modelContext != nil && !$0.isDeleted && $0.remoteDeletedAt == nil }
+    }
+
     var descriptor: FetchDescriptor<Product> {
-        var request = FetchDescriptor<Product>(sortBy: [SortDescriptor(\Product.barcode)])
+        var request = Self.active
         request.fetchOffset = offset
         request.fetchLimit = limit + 1
         return request
@@ -37,8 +48,9 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         var unrestricted: Bool { exact == nil && term.isEmpty && allowed == nil }
 
         func includes(_ product: Product) -> Bool {
+            guard product.remoteDeletedAt == nil else { return false }
             if let allowed, product.remoteID.map(allowed.contains) != true { return false }
-            if let exact { return product.databaseRowID == exact && product.remoteDeletedAt == nil }
+            if let exact { return product.databaseRowID == exact }
             if term.isEmpty { return true }
             func contains(_ value: String?) -> Bool {
                 value?.lowercased().precomposedStringWithCanonicalMapping
@@ -60,7 +72,7 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         func resolve(in context: ModelContext) throws -> [Product] {
             guard !codes.isEmpty else { return [] }
             let keys = codes
-            var request = FetchDescriptor<Product>(predicate: #Predicate { keys.contains($0.barcode) },
+            var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteDeletedAt == nil && keys.contains($0.barcode) },
                                                    sortBy: [SortDescriptor(\Product.barcode)])
             request.fetchLimit = keys.count
             let rows = try context.fetch(request)
@@ -170,20 +182,20 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         if filter.unrestricted {
             var window = self
             if let anchor, let barcode = String(data: anchor, encoding: .utf8) {
-                let previous = try context.fetchCount(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode < barcode }))
+                let previous = try context.fetchCount(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteDeletedAt == nil && $0.barcode < barcode }))
                 if previous < offset || previous >= offset + limit {
                     window.offset = max(0, previous - Self.step / 2)
                 }
             }
             let rows = try context.fetch(window.descriptor)
             let total = window.offset == 0 && rows.count <= window.limit
-                ? rows.count : try context.fetchCount(FetchDescriptor<Product>())
+                ? rows.count : try context.fetchCount(Self.active)
             return Page(codes: rows.prefix(window.limit).map(\.barcode), hasNext: rows.count > window.limit,
                         total: total, read: rows.count, window: window)
         }
 
         let narrowed = DatabaseView.searchCandidates(for: filter.term)
-        var request = narrowed ?? Self.textCandidates(filter.term) ?? FetchDescriptor<Product>(sortBy: [SortDescriptor(\Product.barcode)])
+        var request = narrowed ?? Self.textCandidates(filter.term) ?? Self.active
         request.fetchLimit = Self.block
         var hits = 0
         var read = 0

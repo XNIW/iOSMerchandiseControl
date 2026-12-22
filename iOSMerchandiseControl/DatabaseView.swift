@@ -1872,6 +1872,8 @@ struct DatabaseView: View {
         let rows: [Product]
         let next: Bool
         let total: Int?
+
+        var hasOnlyActiveRows: Bool { CatalogWindow.allActive(rows) }
     }
 
     @Query(sort: \Supplier.name, order: .forward)
@@ -3857,7 +3859,7 @@ struct DatabaseView: View {
                 Button(L("catalog.scan.failed")) { invalidateCatalog(reset: false) }
             } else if request.filter.unrestricted && request.window == CatalogWindow() {
                 productResults(firstPage(request))
-            } else if let page = catalogPage, page.request.filter == request.filter,
+            } else if let page = catalogPage, page.hasOnlyActiveRows, page.request.filter == request.filter,
                       page.request.presentation == request.presentation, page.request.scope == request.scope {
                 productResults(page)
             } else {
@@ -3865,10 +3867,6 @@ struct DatabaseView: View {
             }
         }
         .task(id: request) { await updateCatalog(request) }
-        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
-            .compactMap(Self.savedCatalogContainer).receive(on: DispatchQueue.main)) { changed in
-            if changed == ObjectIdentifier(context.container) { invalidateCatalog(reset: false) }
-        }
     }
 
     nonisolated private static func savedCatalogContainer(_ note: Notification) -> ObjectIdentifier? {
@@ -3881,7 +3879,7 @@ struct DatabaseView: View {
         var total: Int? = hasNext ? nil : rows.count
         #if DEBUG
         if hasNext, Task145PerformanceConfiguration.measures {
-            total = try? context.fetchCount(FetchDescriptor<Product>())
+            total = try? context.fetchCount(CatalogWindow.active)
         }
         #endif
         return DisplayedPage(request: request, rows: Array(rows.prefix(CatalogWindow.step)),
@@ -3894,7 +3892,7 @@ struct DatabaseView: View {
             || prior?.request.scope != request.scope
         let anchor = restoredAnchor ?? (restore ? productScrollAnchor : nil)
         if request.filter.unrestricted && request.window == CatalogWindow() && anchor == nil { return }
-        if prior?.request == request && restoredAnchor == nil { return }
+        if prior?.request == request, prior?.hasOnlyActiveRows == true, restoredAnchor == nil { return }
         func current() -> Bool {
             guard !Task.isCancelled && isCurrentModelGeneration else { return false }
             // Anche una revoca avvenuta prima della notifica della vista annulla la pubblicazione.
@@ -4260,6 +4258,12 @@ struct DatabaseView: View {
                     if savedProductReadback != readback { savedProductReadback = readback }
                 }
             }
+        }
+        // Anche la sezione Fornitori o Categorie può essere aperta al
+        // momento del salvataggio. La revisione riguarda tutto il catalogo.
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+            .compactMap(Self.savedCatalogContainer).receive(on: DispatchQueue.main)) { changed in
+            if changed == ObjectIdentifier(context.container) { invalidateCatalog(reset: false) }
         }
         .onReceive(localPresentation?.objectWillChange ?? ObservableObjectPublisher()) { _ in
             restoreSavedProductReceipt()
