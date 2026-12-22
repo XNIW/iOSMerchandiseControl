@@ -7807,6 +7807,49 @@ private final class Task145R4ReviewControl {
     }
 }
 
+nonisolated struct Task145PerformanceServerLedger: Codable, Sendable {
+    let current: RemoteInventoryProductRow
+    var events: [RemoteSyncEventRow]
+    var eventClientIDs: [String: RemoteSyncEventRow]
+    let extraPrices: [RemoteInventoryProductPriceRow]
+
+    private var catalogMaxID: Int64 { events.filter { $0.domain == "catalog" }.map(\.id).max() ?? 41 }
+    private var pricesMaxID: Int64 { events.filter { $0.domain == "prices" }.map(\.id).max() ?? 41 }
+
+    func validateEvents(against checkpoint: ShopSyncRecoveryCheckpoint) throws {
+        guard checkpoint.maxEventID == Int64(41 + events.count),
+              checkpoint.syncEvents.domainMaxIds.catalog == String(catalogMaxID),
+              checkpoint.syncEvents.domainMaxIds.prices == String(pricesMaxID),
+              events.count == eventClientIDs.count,
+              events.enumerated().allSatisfy({ index, row in
+                  row.id == Int64(42 + index) && row.shopID == current.shopID && row.ownerUserID == current.ownerUserID
+                      && (row.domain == "catalog" || row.domain == "prices")
+              }),
+              eventClientIDs.allSatisfy({ key, row in
+                  row.clientEventKey == ShopSyncRecoveryCanonical.sha256(key) && events.contains(row)
+              }) else { throw ShopSyncRecoveryContractError.invalidCheckpoint }
+    }
+
+    func replay(_ key: String, against checkpoint: ShopSyncRecoveryCheckpoint) throws -> RemoteSyncEventRow? {
+        try validateEvents(against: checkpoint)
+        return eventClientIDs[key]
+    }
+
+    @MainActor
+    func publish(using transport: Task145LargeUITransport) async throws {
+        let bytes = try JSONEncoder().encode(self)
+        let file = transport.directory.appendingPathComponent("controlled-server-ledger.json")
+        // Il registro dei riscontri diventa visibile solo dopo il checkpoint.
+        // Se la scrittura fallisce, il confronto al riavvio rifiuta il disallineamento.
+        try await transport.recordServerProduct(current, extraPrices: extraPrices,
+            eventMaxID: Int64(41 + events.count), catalogMaxID: catalogMaxID, pricesMaxID: pricesMaxID)
+        try validateEvents(against: transport.checkpointValue)
+        try await Task.detached(priority: .utility) {
+            try bytes.write(to: file, options: .atomic)
+        }.value
+    }
+}
+
 @MainActor
 private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWriting, SyncAutomaticProductPriceRemoteWriting, SyncEventRecording,
     SyncAutomaticIncrementalRemote, ShopScopedIncrementalRPCAuthorizing,
@@ -7858,44 +7901,36 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
 
 // TASK145_T19_INSERT_END transport-script
     private var eventClientIDs: [String: RemoteSyncEventRow] = [:]
-    private var performanceDirectory: URL?
     private var performanceTransport: Task145LargeUITransport?
     private var performanceSuppliers: [RemoteInventorySupplierRow] = []
     private var performanceCategories: [RemoteInventoryCategoryRow] = []
     private var performancePrices: [RemoteInventoryProductPriceRow] = []
-    private nonisolated struct PerformanceServerLedger: Codable, Sendable {
-        let current: RemoteInventoryProductRow
-        let events: [RemoteSyncEventRow]
-        let eventClientIDs: [String: RemoteSyncEventRow]
-        let extraPrices: [RemoteInventoryProductPriceRow]
-    }
     func configurePerformanceServer(directory: URL, transport: Task145LargeUITransport) throws {
-        performanceDirectory = directory; performanceTransport = transport
+        performanceTransport = transport
         performanceSuppliers = try JSONDecoder().decode([RemoteInventorySupplierRow].self, from: Data(contentsOf: directory.appendingPathComponent("suppliers.json")))
         performanceCategories = try JSONDecoder().decode([RemoteInventoryCategoryRow].self, from: Data(contentsOf: directory.appendingPathComponent("categories.json")))
         let file = directory.appendingPathComponent("controlled-server-ledger.json")
         if FileManager.default.fileExists(atPath: file.path) {
-            let ledger = try JSONDecoder().decode(PerformanceServerLedger.self, from: Data(contentsOf: file))
+            let ledger = try JSONDecoder().decode(Task145PerformanceServerLedger.self, from: Data(contentsOf: file))
             guard ledger.current.id == current.id, ledger.current.ownerUserID == current.ownerUserID,
                   ledger.current.shopID == current.shopID else { throw Fault.unexpectedCall }
+            try ledger.validateEvents(against: transport.checkpointValue)
             current = ledger.current; events = ledger.events; eventClientIDs = ledger.eventClientIDs
             eventCount = events.count; performancePrices = ledger.extraPrices
         } else {
             guard Task145PerformanceConfiguration.mode == "seed" else { throw Fault.unexpectedCall }
-            let ledger = PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
+            let ledger = Task145PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
             try JSONEncoder().encode(ledger).write(to: file, options: .withoutOverwriting)
         }
     }
+    private var performanceLedger: Task145PerformanceServerLedger {
+        Task145PerformanceServerLedger(current: current, events: events,
+            eventClientIDs: eventClientIDs, extraPrices: performancePrices)
+    }
     private func persistPerformanceServer() async throws {
-        guard let performanceDirectory else { return }
-        let ledger = PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
-        let bytes = try JSONEncoder().encode(ledger)
-        try await Task.detached(priority: .utility) {
-            try bytes.write(to: performanceDirectory.appendingPathComponent("controlled-server-ledger.json"), options: .atomic)
-        }.value
-        try await performanceTransport?.recordServerProduct(current, extraPrices: performancePrices, eventMaxID: Int64(41 + events.count),
-            catalogMaxID: events.filter { $0.domain == "catalog" }.map(\.id).max() ?? 41,
-            pricesMaxID: events.filter { $0.domain == "prices" }.map(\.id).max() ?? 41)
+        guard let performanceTransport else { throw Fault.unexpectedCall }
+        try performanceLedger.validateEvents(against: performanceTransport.checkpointValue)
+        try await performanceLedger.publish(using: performanceTransport)
     }
     private let allowsRelatedSave: Bool
     private let saveBControl: Task145SaveBControl?
@@ -8559,10 +8594,14 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
             eventRequests.append(request)
             eventRequestObservations.append("key.\(LocalPendingChangeLogicalKey.privacyHash(request.clientEventID)).replayed.\(eventClientIDs[request.clientEventID] != nil)")
         }
-        if let event = eventClientIDs[request.clientEventID] { performanceSucceeded = true; return .recorded(event) }
-        guard events.count < (Task145PerformanceConfiguration.enabled ? 128 : (allowsRelatedSave ? 3 : 1)) else { throw Fault.unexpectedCall }
-        eventCount += 1
-        let payload: [String: Any] = ["id": String(41 + eventCount), "owner_user_id": current.ownerUserID.uuidString,
+        guard let performanceTransport else { throw Fault.unexpectedCall }
+        if let event = try performanceLedger.replay(request.clientEventID, against: performanceTransport.checkpointValue) {
+            performanceSucceeded = true
+            return .recorded(event)
+        }
+        guard events.count < 128 else { throw Fault.unexpectedCall }
+        let nextEventCount = events.count + 1
+        let payload: [String: Any] = ["id": String(41 + nextEventCount), "owner_user_id": current.ownerUserID.uuidString,
             "shop_id": current.shopID!.uuidString, "domain": request.domain, "event_type": request.eventType,
             "source": request.source ?? "ios", "source_device_key": ShopSyncRecoveryCanonical.sha256(device),
             "client_event_key": ShopSyncRecoveryCanonical.sha256(request.clientEventID), "changed_count": request.changedCount,
@@ -8571,9 +8610,14 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
             "requires_full_recovery": false, "created_at": "2026-07-21T12:01:00Z"]
         let recorded = try JSONDecoder().decode(RemoteSyncEventRow.self,
             from: JSONSerialization.data(withJSONObject: payload))
-        events.append(recorded); eventClientIDs[request.clientEventID] = recorded
-        try await persistPerformanceServer()
-        try performanceTransport?.validateRequestDeadline()
+        var updated = performanceLedger
+        updated.events.append(recorded)
+        updated.eventClientIDs[request.clientEventID] = recorded
+        try await updated.publish(using: performanceTransport)
+        events = updated.events
+        eventClientIDs = updated.eventClientIDs
+        eventCount = nextEventCount
+        try performanceTransport.validateRequestDeadline()
         performanceSucceeded = true
         return .recorded(recorded)
     }

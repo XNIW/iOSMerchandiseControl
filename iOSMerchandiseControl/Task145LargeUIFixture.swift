@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import CryptoKit
 
 /// TASK145_PERF shares the existing T20 deterministic rows. Only the separate
 /// seed process creates these files. Measured launches never generate rows.
@@ -287,21 +288,73 @@ final class Task145LargeUITransport {
         } onCancel: { Task { @MainActor [weak self] in self?.endHold(error: CancellationError()) } }
         try Task.checkCancellation()
     }
-    // Controlled server commit, after the UI window released the actual request.
-    // Recompute the canonical ordered product digest; prices/history are unchanged.
-    // Persistence belongs to the fixture server, never the app's local generation.
+    // Per ogni registrazione il server controllato cambia l'evento e il
+    // checkpoint. Le righe possono restare identiche alla scrittura appena
+    // conclusa. Conservare le impronte delle pagine esatte verificate o scritte.
+    private nonisolated struct PublishedBody: Codable, Sendable {
+        let checkpoint: ShopSyncRecoveryCheckpoint
+        let input: Data
+        let pages: [String: Data]
+
+        func matches(_ candidate: Data, current: ShopSyncRecoveryCheckpoint, directory: URL) throws -> Bool {
+            guard current.prices.activeCount >= 40_000, (current.prices.activeCount - 1) / 250 < pages.count else { return false }
+            var expected: Set<String> = ["suppliers.json", "categories.json", "price-cursors.json"]
+            for start in stride(from: 0, to: 20_000, by: 250) { expected.insert("products-\(start).json") }
+            for start in stride(from: 0, to: current.prices.activeCount, by: 250) { expected.insert("prices-\(start).json") }
+            guard Set(pages.keys) == expected, input == candidate, checkpoint == current,
+                  try JSONDecoder().decode(ShopSyncRecoveryCheckpoint.self, from:
+                    Data(contentsOf: directory.appendingPathComponent("checkpoint.json"))) == current else { return false }
+            for (file, expected) in pages {
+                try Task.checkCancellation()
+                let bytes = try Data(contentsOf: directory.appendingPathComponent(file))
+                guard Data(SHA256.hash(data: bytes)) == expected else { return false }
+            }
+            return true
+        }
+    }
+
     func recordServerProduct(_ product: RemoteInventoryProductRow, extraPrices: [RemoteInventoryProductPriceRow],
                              eventMaxID: Int64, catalogMaxID: Int64, pricesMaxID: Int64) async throws {
         let directory = directory, priorCheckpoint = checkpointValue
-        checkpointValue = try await Task.detached(priority: .utility) {
-            try Self.updateServerProduct(product, extraPrices: extraPrices, eventMaxID: eventMaxID, catalogMaxID: catalogMaxID,
-                pricesMaxID: pricesMaxID, directory: directory, checkpointValue: priorCheckpoint)
+        let eventOnly = activeRequest?.kind == "activity-registration"
+        let body = try await Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let input = try encoder.encode(product) + encoder.encode(extraPrices)
+            let receipt = directory.appendingPathComponent("published-body.json")
+            let next: PublishedBody
+            if eventOnly {
+                let previous = try JSONDecoder().decode(PublishedBody.self, from: Data(contentsOf: receipt))
+                guard try previous.matches(input, current: priorCheckpoint, directory: directory) else {
+                    throw ShopSyncRecoveryContractError.invalidCheckpoint
+                }
+                let updated = try Self.publishEvents(rows: priorCheckpoint, eventMaxID: eventMaxID,
+                    catalogMaxID: catalogMaxID, pricesMaxID: pricesMaxID, directory: directory)
+                next = PublishedBody(checkpoint: updated, input: input, pages: previous.pages)
+            } else {
+                next = try Self.updateServerProduct(product, extraPrices: extraPrices, eventMaxID: eventMaxID,
+                    catalogMaxID: catalogMaxID, pricesMaxID: pricesMaxID, directory: directory,
+                    checkpointValue: priorCheckpoint, input: input)
+            }
+            try encoder.encode(next).write(to: receipt, options: .atomic)
+            return next
         }.value
         priceCursorIndices = try JSONDecoder().decode([String: Int].self, from: Data(contentsOf: directory.appendingPathComponent("price-cursors.json")))
+        checkpointValue = body.checkpoint
     }
+
     private nonisolated static func updateServerProduct(_ product: RemoteInventoryProductRow, extraPrices: [RemoteInventoryProductPriceRow],
                                                         eventMaxID: Int64, catalogMaxID: Int64, pricesMaxID: Int64,
-                                                        directory: URL, checkpointValue: ShopSyncRecoveryCheckpoint) throws -> ShopSyncRecoveryCheckpoint {
+                                                        directory: URL, checkpointValue: ShopSyncRecoveryCheckpoint, input: Data) throws -> PublishedBody {
+        var pages: [String: Data] = [:]
+        for name in ["suppliers.json", "categories.json"] {
+            let bytes = try Data(contentsOf: directory.appendingPathComponent(name))
+            pages[name] = Data(SHA256.hash(data: bytes))
+        }
+        func write(_ data: Data, _ name: String) throws {
+            try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+            pages[name] = Data(SHA256.hash(data: data))
+        }
         guard product.id == Task145PerformanceConfiguration.targetID else { throw ShopSyncRecoveryContractError.invalidCheckpoint }
         let pageURL = directory.appendingPathComponent("products-19750.json")
         var lastPage = try JSONDecoder().decode([RemoteInventoryProductRow].self, from: Data(contentsOf: pageURL))
@@ -310,8 +363,10 @@ final class Task145LargeUITransport {
         try JSONEncoder().encode(lastPage).write(to: pageURL, options: .atomic)
         var accumulator = ShopSyncRecoveryDigestAccumulator(hasIdentity: true)
         for start in stride(from: 0, to: 20_000, by: 250) {
-            let rows = try JSONDecoder().decode([RemoteInventoryProductRow].self,
-                from: Data(contentsOf: directory.appendingPathComponent("products-\(start).json")))
+            let name = "products-\(start).json"
+            let bytes = try Data(contentsOf: directory.appendingPathComponent(name))
+            pages[name] = Data(SHA256.hash(data: bytes))
+            let rows = try JSONDecoder().decode([RemoteInventoryProductRow].self, from: bytes)
             for row in rows {
                 let record = try ShopSyncRecoveryRowContract.product(row, checkpoint: checkpointValue)
                 try accumulator.append(orderingID: record.orderingID, idLine: record.idLine,
@@ -334,18 +389,27 @@ final class Task145LargeUITransport {
         }
         for start in stride(from: 0, to: orderedPrices.count, by: 250) {
             let end = min(start + 250, orderedPrices.count)
-            try JSONEncoder().encode(Array(orderedPrices[start..<end])).write(to: directory.appendingPathComponent("prices-\(start).json"), options: .atomic)
+            try write(JSONEncoder().encode(Array(orderedPrices[start..<end])), "prices-\(start).json")
             if end < orderedPrices.count { priceCursors[orderedPrices[end - 1].id.uuidString.lowercased()] = end }
         }
-        try JSONEncoder().encode(priceCursors).write(to: directory.appendingPathComponent("price-cursors.json"), options: .atomic)
-        let products = accumulator.finalize(), old = checkpointValue
+        try write(JSONEncoder().encode(priceCursors), "price-cursors.json")
+        let updated = try publishEvents(rows: checkpointValue, eventMaxID: eventMaxID,
+            catalogMaxID: catalogMaxID, pricesMaxID: pricesMaxID, directory: directory,
+            productDigest: accumulator.finalize(), priceDigest: priceAccumulator.finalize())
+        return PublishedBody(checkpoint: updated, input: input, pages: pages)
+    }
+
+    private nonisolated static func publishEvents(rows: ShopSyncRecoveryCheckpoint, eventMaxID: Int64,
+            catalogMaxID: Int64, pricesMaxID: Int64, directory: URL,
+            productDigest: ShopSyncRecoveryEntityDigest? = nil, priceDigest: ShopSyncRecoveryEntityDigest? = nil) throws -> ShopSyncRecoveryCheckpoint {
+        let products = productDigest ?? rows.catalog.products, old = rows
         let catalog = ShopSyncRecoveryCatalogDigest(suppliers: old.catalog.suppliers, categories: old.catalog.categories,
             products: products, digest: ShopSyncRecoveryCanonical.sha256(old.catalog.suppliers.versionDigest + "\n"
                 + old.catalog.categories.versionDigest + "\n" + products.versionDigest))
         let updated = ShopSyncRecoveryCheckpoint(schemaVersion: old.schemaVersion, shopId: old.shopId, scope: old.scope,
             syncEvents: .init(maxId: String(eventMaxID), verifiedBaselineId: "0", requiresFullRecovery: true,
                 domainMaxIds: .init(catalog: String(catalogMaxID), prices: String(pricesMaxID), history: "41")), catalog: catalog,
-            prices: priceAccumulator.finalize(), history: old.history, images: old.images, integrity: old.integrity,
+            prices: priceDigest ?? rows.prices, history: old.history, images: old.images, integrity: old.integrity,
             checkpointDigest: ShopSyncRecoveryCanonical.sha256("T20-20261016-v1\n" + String(eventMaxID) + "\n" + catalog.digest))
         try JSONEncoder().encode(updated).write(to: directory.appendingPathComponent("checkpoint.json"), options: .atomic)
         return updated

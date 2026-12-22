@@ -19068,6 +19068,60 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         }
         XCTAssertEqual(large.requests, totalPages)
         XCTAssertNil(large.activeRequest)
+
+        // L'evento aggiorna il cursore. Verificare anche la rilettura dopo
+        // un guasto tra la richiesta di registrazione e la pubblicazione.
+        let last = directory.appendingPathComponent("products-19750.json")
+        let products = try JSONDecoder().decode([RemoteInventoryProductRow].self, from: Data(contentsOf: last))
+        let product = try XCTUnwrap(products.first { $0.id == Task145PerformanceConfiguration.targetID })
+        let file = directory.appendingPathComponent("controlled-server-ledger.json")
+        func ledger() throws -> Task145PerformanceServerLedger {
+            try JSONDecoder().decode(Task145PerformanceServerLedger.self, from: Data(contentsOf: file))
+        }
+        let key = "test-registro-catalogo"
+        let payload: [String: Any] = ["id": "42", "owner_user_id": fixture.ownerUserID.uuidString,
+            "shop_id": scope.shopID.uuidString, "domain": "catalog", "event_type": "catalog_changed",
+            "changed_count": 1, "requires_full_recovery": false, "created_at": "2026-07-21T12:01:00Z",
+            "client_event_key": ShopSyncRecoveryCanonical.sha256(key)]
+        let event = try JSONDecoder().decode(RemoteSyncEventRow.self, from: JSONSerialization.data(withJSONObject: payload))
+        let original = Task145PerformanceServerLedger(current: product, events: [], eventClientIDs: [:], extraPrices: [])
+        try await original.publish(using: large)
+        let pending = Task145PerformanceServerLedger(current: product, events: [event], eventClientIDs: [key: event], extraPrices: [])
+        let first = directory.appendingPathComponent("prices-0.json")
+        let bytes = try Data(contentsOf: first)
+        try (bytes + Data([0x20])).write(to: first, options: .atomic)
+        for _ in 0..<2 {
+            try large.beginRequest("activity-registration")
+            do {
+                try await pending.publish(using: large)
+                XCTFail("Registrazione ammessa con una pagina di prezzi cambiata")
+            } catch ShopSyncRecoveryContractError.invalidCheckpoint {}
+            large.finishRequest(success: false)
+        }
+        XCTAssertEqual(large.checkpointValue.maxEventID, 41)
+        XCTAssertThrowsError(try pending.replay(key, against: large.checkpointValue))
+        let reopened = try Task145LargeUITransport(directory: directory)
+        XCTAssertNil(try ledger().replay(key, against: reopened.checkpointValue))
+        try reopened.beginRequest("activity-registration")
+        do {
+            try await pending.publish(using: reopened)
+            XCTFail("Registrazione ammessa al riavvio con una pagina di prezzi cambiata")
+        } catch ShopSyncRecoveryContractError.invalidCheckpoint {}
+        reopened.finishRequest(success: false)
+        XCTAssertNil(try ledger().replay(key, against: reopened.checkpointValue))
+        try bytes.write(to: first, options: .atomic)
+        try reopened.beginRequest("activity-registration")
+        try await pending.publish(using: reopened)
+        reopened.finishRequest(success: true)
+        let published = reopened.checkpointValue
+        XCTAssertEqual(published.maxEventID, 42)
+        XCTAssertEqual(published.syncEvents.domainMaxIds.catalog, "42")
+        XCTAssertEqual(published.syncEvents.domainMaxIds.prices, "41")
+        let full = try Task145LargeUITransport(directory: directory)
+        XCTAssertEqual(try ledger().replay(key, against: full.checkpointValue), event)
+        try await full.recordServerProduct(product, extraPrices: [], eventMaxID: 42, catalogMaxID: 42, pricesMaxID: 41)
+        XCTAssertEqual(full.checkpointValue, published)
+        XCTAssertEqual(try ledger().events.count, 1)
     }
 }
 
