@@ -8698,10 +8698,15 @@ extension LocalAvailabilityRootUITests {
             }
         }
         // AX waits are functional guards only, not timing samples or timestamps.
-        try require(app.tabBars.buttons["Options"].waitForExistence(timeout: 2), "shell_options_missing")
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let initialOptions = app.tabBars.buttons["Options"]
+        let visible = initialOptions.exists
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        let found = visible || (remaining > 0 && initialOptions.waitForExistence(timeout: remaining))
+        try require(found && ProcessInfo.processInfo.systemUptime <= deadline, "shell_options_missing")
         // Navigate immediately. Do not put the remote-entry wait or four AX
         // queries between shell availability and its actual navigation endpoint.
-        app.tabBars.buttons["Options"].tap()
+        initialOptions.tap()
         try require(app.navigationBars["Options"].waitForExistence(timeout: 2), "options_navigation_failed")
         try checkMetric("shell", "t0", "optionsRender", maxSeconds: 2)
         for title in ["Inventory", "Database", "History", "Options"] {
