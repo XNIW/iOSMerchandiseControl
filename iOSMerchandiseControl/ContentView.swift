@@ -701,6 +701,27 @@ struct ContentView: View {
         })
     }
 
+    // Un aggiornamento del banner o dell'host di sincronizzazione non
+    // cambia necessariamente gli ingressi della destinazione. Ogni nuova
+    // revisione dell'autorità deve comunque attraversare il confine.
+    private struct DatabaseDestination: View, Equatable {
+        let preparing: Bool
+        let retained: Bool
+        let controller: SyncStoreGenerationController
+        let shop: ShopContextStore
+        let access: LocalBusinessAccessGate
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.preparing == rhs.preparing && lhs.retained == rhs.retained
+                && lhs.controller === rhs.controller && lhs.shop === rhs.shop && lhs.access === rhs.access
+        }
+
+        var body: some View {
+            DatabaseView(isFirstSnapshotPreparing: preparing, hasRetainedEditor: retained,
+                generationController: controller, shopContextStore: shop)
+        }
+    }
+
     private func databaseTab(shown: Bool, catalogAvailable: Bool, presentationID: String,
                              syncOrchestrator: SyncOrchestrator?) -> AnyView {
         guard shown else { return AnyView(Color.clear) }
@@ -713,10 +734,11 @@ struct ContentView: View {
                 let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
                 #endif
                 if catalogAvailable {
-                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                    DatabaseDestination(preparing: syncStoreGenerationController.permitsScopedEmptyRoot(
                         ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
-                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true,
-                        generationController: syncStoreGenerationController, shopContextStore: shopContextStore)
+                        retained: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true,
+                        controller: syncStoreGenerationController, shop: shopContextStore, access: localBusinessAccess)
+                        .equatable()
                 } else {
                     businessPrivacyGate(syncOrchestrator: syncOrchestrator)
                         .navigationTitle(L("tab.database"))
