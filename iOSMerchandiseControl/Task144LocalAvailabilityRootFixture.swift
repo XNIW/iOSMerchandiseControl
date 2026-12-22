@@ -4203,7 +4203,36 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     }
     func armPerformanceWarm() {
         guard Task145PerformanceConfiguration.measures, !performanceFinishInProgress,
-              !performanceHasActiveInvocation, transport.performance?.activeRequest == nil else { return }
+              !performanceWarmReady, !performanceExport.isEmpty else { return }
+        let previous = Task144RootObservation.performanceSampleID()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        Task { [weak self] in
+            // Dopo il cambio archivio il nuovo host può inviare le modifiche
+            // in attesa. Restiamo nel budget originale di warm-ready.
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                let running = await AutomaticSyncSingleFlight.processShared.isRunning
+                guard let self, !Task.isCancelled, ContinuousClock.now < deadline,
+                      Task144RootObservation.performanceSampleID() == previous,
+                      !performanceFinishInProgress, !performanceWarmReady, !performanceExport.isEmpty else { return }
+                if !running, !performanceHasActiveInvocation, transport.performance?.activeRequest == nil {
+                    completePerformanceWarmArm()
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+    }
+
+    private func completePerformanceWarmArm() {
+        guard !performanceObservationCapacityExceeded,
+              performanceResults.values.allSatisfy({ result in
+                  if Task145PerformanceConfiguration.offline, result.status == .failed {
+                      return result.blockReason == nil && result.failure?.category == .network
+                          && result.failure?.urlErrorCode == URLError.notConnectedToInternet.rawValue
+                  }
+                  return [SyncAutomaticRunStatus.success, .noWork, .busy].contains(result.status)
+                      && result.errorCode == nil && result.blockReason == nil
+              }) else { return }
         if Task145PerformanceConfiguration.recovery, !performanceRecoveryFinalizationIsCurrent() { return }
         performanceWarmRecoveryPending = Task145PerformanceConfiguration.recovery
         performanceWarmActivationPending = true
