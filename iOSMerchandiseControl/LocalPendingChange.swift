@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import SwiftData
 
@@ -1230,8 +1229,8 @@ nonisolated enum LocalPendingChangeLogicalKey {
     }
 
     static func privacyHash(_ rawValue: String) -> String {
-        let digest = SHA256.hash(data: Data(rawValue.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        // Stessi byte UTF-8 e 64 cifre minuscole delle chiavi persistite.
+        ShopSyncRecoveryCanonical.sha256(rawValue)
     }
 
     private static func normalize(_ value: String) -> String {

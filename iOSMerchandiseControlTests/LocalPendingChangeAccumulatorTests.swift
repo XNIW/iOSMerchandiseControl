@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftData
 import XCTest
 @testable import iOSMerchandiseControl
@@ -259,6 +260,11 @@ final class LocalPendingChangeAccumulatorTests: XCTestCase {
     }
 
     func testCoalescesProductPriceByProductTypeAndEffectiveAt() throws {
+        // Verifica il formato già persistito anche con zeri iniziali e Unicode.
+        for value in ["", "T20-020000", "caffè", "caffe\u{301}", "商品", "local:0123|retail|1782155010000000"] {
+            let previous = SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(LocalPendingChangeLogicalKey.privacyHash(value), previous)
+        }
         let context = try makeContext()
         let product = Product(barcode: "TASK093_PRICE")
         let effectiveAt = Date(timeIntervalSince1970: 1_778_400_100)
