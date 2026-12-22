@@ -397,14 +397,21 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
     private static func scan<Model: PersistentModel>(
         _ type: Model.Type, context: ModelContext, sort: [SortDescriptor<Model>], visit: (Model) throws -> Void
     ) throws {
+        let stride = ShopSyncRecoveryLimits.verificationBatchSize
+        // Nelle due scansioni complete del catalogo, ridurre gli offset
+        // mantenendo le stesse verifiche di cancellazione e di ogni relazione.
+        let window = (type == Product.self || type == ProductPrice.self) ? 2_048 : stride
         var offset = 0
         while true {
             try Task.checkCancellation()
             var descriptor = FetchDescriptor<Model>(sortBy: sort)
             descriptor.fetchOffset = offset
-            descriptor.fetchLimit = ShopSyncRecoveryLimits.verificationBatchSize
+            descriptor.fetchLimit = window
             let batch = try context.fetch(descriptor)
-            for row in batch { try visit(row) }
+            for (index, row) in batch.enumerated() {
+                if index.isMultiple(of: stride) { try Task.checkCancellation() }
+                try visit(row)
+            }
             guard batch.count == descriptor.fetchLimit else { return }
             offset += batch.count
         }
