@@ -5585,59 +5585,105 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     func testPendingFinalizedRecoveryJournalAutomaticallyResumesForForegroundAndReconnect() async throws {
         for source in [SyncAutomaticTriggerSource.rootForeground, .networkReconnect] {
-            let proof = try await makeRealContinuationProof()
-            let fixture = proof.fixture
-            let manifest = try XCTUnwrap(fixture.controller.activeManifest)
-            let binding = AccountBindingStore(defaults: fixture.defaults)
-            XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
-                storeIdentity: manifest.storeIdentity, reason: "actual-pending-auto-resume",
-                deviceIdentityHash: proof.scope.deviceIdentityHash))
-            var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
-                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
-            XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
-                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-                generationID: manifest.generationID, scope: scope))
-            scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
-                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
-            XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
-                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-                generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
-                watermark: try XCTUnwrap(manifest.checkpoint.maxEventID), baselineRunID: manifest.baselineRunID, scope: scope))
-            XCTAssertNotNil(binding.pendingRecoveryJournal)
-            XCTAssertTrue(proof.stateStore.recoveryJournalIsPending)
-            proof.stateStore.recordRunResult(.recoveryRequired())
-            let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
-            defer { auth.close() }
-            XCTAssertTrue(auth.viewModel.isSignedIn)
-            let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-            let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
-                checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)])
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
-                catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
-                incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
-                activityRegistrationProvider: nil,
-                deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
-                runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } }))
-            let finished = expectation(description: "Actual pending journal resumes automatically: \(source)")
-            runtime.expectedCompletions = [finished]
-            let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth, runtime: runtime, lease: lease)
-            orchestrator.submitForegroundTrigger(source: source, forceIncremental: true)
-            await fulfillment(of: [finished], timeout: 2)
-            for _ in 0..<100 where proof.stateStore.state.phase != .idle { await Task.yield() }
-            XCTAssertEqual(runtime.actions, [.bootstrap])
-            XCTAssertEqual(runtime.sources, [source])
-            XCTAssertEqual(runtime.results.count, 1)
-            XCTAssertTrue(runtime.results.first?.verifiedConvergence == true,
-                "Actual resume result: \(runtime.results.map { "\($0.status)/\($0.errorCode ?? "none")" })")
-            XCTAssertNil(binding.pendingRecoveryJournal)
-            XCTAssertEqual(proof.stateStore.state.phase, .idle)
-            XCTAssertEqual(fixture.controller.activeManifest?.generationID, manifest.generationID)
-            XCTAssertEqual(ordinaryWatermark(fixture: fixture), 41)
-            XCTAssertEqual(transport.counts().checkpoints, 0, "The durable finalized checkpoint must be reused")
-            XCTAssertEqual(transport.counts().pages, 0)
-            XCTAssertEqual(auth.networkBlocker.requestCount, 0)
-            orchestrator.stop()
+            try await assertPendingFinalizedResume(source: source)
         }
+    }
+
+    func testPendingRecoveryReevaluatesAfterShopRefreshCancelsFirstDecision() async throws {
+        for interruption in ["current", "retry", "revoked", "stopped"] {
+            try await assertPendingFinalizedResume(source: interruption == "retry" ? .releaseCard : .rootForeground,
+                refresh: interruption)
+        }
+    }
+
+    private func assertPendingFinalizedResume(source: SyncAutomaticTriggerSource, refresh: String? = nil) async throws {
+        let proof = try await makeRealContinuationProof()
+        let fixture = proof.fixture
+        let manifest = try XCTUnwrap(fixture.controller.activeManifest)
+        let binding = AccountBindingStore(defaults: fixture.defaults)
+        XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
+            storeIdentity: manifest.storeIdentity, reason: "actual-pending-auto-resume",
+            deviceIdentityHash: proof.scope.deviceIdentityHash))
+        var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+        XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
+            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+            generationID: manifest.generationID, scope: scope))
+        scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+        XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
+            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+            generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
+            watermark: try XCTUnwrap(manifest.checkpoint.maxEventID), baselineRunID: manifest.baselineRunID, scope: scope))
+        XCTAssertNotNil(binding.pendingRecoveryJournal)
+        XCTAssertTrue(proof.stateStore.recoveryJournalIsPending)
+        proof.stateStore.recordRunResult(.recoveryRequired())
+        let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
+        defer { auth.close() }
+        XCTAssertTrue(auth.viewModel.isSignedIn)
+        let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
+        let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+            checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)])
+        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+            catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
+            incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
+            activityRegistrationProvider: nil,
+            deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
+            runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } }))
+        let finished = expectation(description: "Actual pending journal resumes automatically: \(source)")
+        runtime.expectedCompletions = [finished]
+        let held = refresh.map { _ in expectation(description: "Prima decisione sospesa") }
+        let provider = held.map { Task146SuspendedDecisionProvider(
+            base: completedRecoveryDecisionProvider(fixture), entered: $0) }
+        let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth,
+            runtime: runtime, lease: lease, decisionProvider: provider)
+        defer { orchestrator.stop() }
+        if let refresh, let held, let provider {
+            await orchestrator.bootstrap(scenePhase: .active)
+            await fulfillment(of: [held], timeout: 2)
+            // La prima opportunità di rete può introdurre un secondo intento
+            // legittimo. Esaurirla con la decisione ancora bloccata.
+            let deadline = ProcessInfo.processInfo.systemUptime + 6
+            while orchestrator.rootPresentationStartupReadiness == "WAITING_FOR_NETWORK",
+                  ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(orchestrator.rootPresentationStartupReadiness, "WAITING_FOR_FOREGROUND")
+            await provider.updateNetworkStatus(.satisfied)
+            XCTAssertTrue(runtime.actions.isEmpty)
+            orchestrator.handleShopContextChanged()
+            if refresh == "retry" { orchestrator.retryPendingRecoveryRootAction() }
+            if refresh == "stopped" { orchestrator.stop() }
+            if refresh == "revoked" { XCTAssertTrue(recordCompletedRecoveryDenial(proof)) }
+            provider.release()
+            if refresh == "revoked" || refresh == "stopped" {
+                finished.isInverted = true
+                await fulfillment(of: [finished], timeout: 1)
+                XCTAssertEqual(provider.snapshotCount, 1)
+                XCTAssertTrue(runtime.actions.isEmpty)
+                XCTAssertNotNil(binding.pendingRecoveryJournal)
+                XCTAssertEqual(transport.counts().pages, 0)
+                XCTAssertEqual(auth.networkBlocker.requestCount, 0)
+                return
+            }
+        } else {
+            orchestrator.submitForegroundTrigger(source: source, forceIncremental: true)
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        for _ in 0..<100 where proof.stateStore.state.phase != .idle { await Task.yield() }
+        if let provider { XCTAssertEqual(provider.snapshotCount, 2) }
+        XCTAssertEqual(runtime.actions, [.bootstrap])
+        XCTAssertEqual(runtime.sources, [source])
+        XCTAssertEqual(runtime.results.count, 1)
+        XCTAssertTrue(runtime.results.first?.verifiedConvergence == true,
+            "Actual resume result: \(runtime.results.map { "\($0.status)/\($0.errorCode ?? "none")" })")
+        XCTAssertNil(binding.pendingRecoveryJournal)
+        XCTAssertEqual(proof.stateStore.state.phase, .idle)
+        XCTAssertEqual(fixture.controller.activeManifest?.generationID, manifest.generationID)
+        XCTAssertEqual(ordinaryWatermark(fixture: fixture), 41)
+        XCTAssertEqual(transport.counts().checkpoints, 0, "The durable finalized checkpoint must be reused")
+        XCTAssertEqual(transport.counts().pages, 0)
+        XCTAssertEqual(auth.networkBlocker.requestCount, 0)
     }
 
     func testGenuinePendingTransferAndRealACKDoNotStartAnotherRecoveryOnSecondOrdinaryDrain() async throws {
