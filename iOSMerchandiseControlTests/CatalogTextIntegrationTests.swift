@@ -572,7 +572,15 @@ final class CatalogTextIntegrationTests: XCTestCase {
     }
 
     func testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity() throws {
-        try assertNumericSearch(in: makeContext())
+        try checkCatalogInMemoryAndOnDisk(assertNumericSearch)
+    }
+
+    func testCatalogBarcodeOrderMatchesMobileCursorAcrossPages() throws {
+        try checkCatalogInMemoryAndOnDisk(assertByteOrder)
+    }
+
+    private func checkCatalogInMemoryAndOnDisk(_ check: (ModelContext) throws -> Void) throws {
+        try check(makeContext())
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -581,7 +589,37 @@ final class CatalogTextIntegrationTests: XCTestCase {
                                                cloudKitDatabase: .none)
         let container = try ModelContainer(for: schema, configurations: [configuration])
         let context = ModelContext(container)
-        try assertNumericSearch(in: context)
+        try check(context)
+    }
+
+    private func assertByteOrder(in context: ModelContext) throws {
+        let codes = [
+            "0", "00", "1", "10", "100", "2", "02", "%", "_", "ABC", "abc", "A1", "a0", "!",
+            "é", "А", "Я", "中", "中文", "茶具", "半角", "Á", "À", "A", "a", "Z", "z", "zz",
+            "Æ", "ß", "あ", "Ａ", "😀", "𠀀", "☕", "𐐀", "٣", "９", "ε", "Ω", "ö", "ø",
+            "Č", "🧾", "가", "５", "e\u{301}"
+        ]
+        let expected = codes.map { Data($0.utf8) }.sorted { $0.lexicographicallyPrecedes($1) }
+        for code in codes { context.insert(Product(barcode: code, productName: "Sonda 619")) }
+        try context.save()
+        for text in ["", "619", "Sonda"] {
+            var result: [Data] = []
+            for offset in stride(from: 0, to: expected.count, by: CatalogWindow.step) {
+                let page = try CatalogWindow(offset: offset).search(in: context, filter: .init(text))
+                let actual = try page.resolve(in: context).map(\.databaseRowID)
+                XCTAssertEqual(actual, Array(expected.dropFirst(offset).prefix(20)), text)
+                XCTAssertEqual(page.hasNext, offset + 20 < expected.count, text)
+                result += actual
+            }
+            XCTAssertEqual(result, expected, text)
+            let restored = try CatalogWindow().search(in: context, filter: .init(text), anchor: expected[38])
+            XCTAssertEqual(restored.window.offset, 28)
+            XCTAssertEqual(restored.codes.dropFirst(10).first.map { Data($0.utf8) }, expected[38])
+        }
+        for code in codes {
+            let item = try XCTUnwrap(CatalogLocalReader.exact(code, in: context))
+            XCTAssertEqual(item.databaseRowID, Data(code.utf8))
+        }
     }
 
     private func assertNumericSearch(in context: ModelContext) throws {

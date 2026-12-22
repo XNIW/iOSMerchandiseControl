@@ -15,11 +15,18 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
 
     mutating func backward() { offset = max(0, offset - Self.step) }
 
+    // Il confronto localizzato predefinito ordina “2” prima di “10”.
+    // Pagine, ricerca e risoluzione devono seguire lo stesso ordine del
+    // cursore remoto e del confronto sul barcode usato per l'ancora.
+    private static var barcodeOrder: SortDescriptor<Product> {
+        SortDescriptor(\Product.barcode, comparator: .lexical)
+    }
+
     // I record ritirati restano nel negozio per la sincronizzazione.
     // Escluderli prima di contare e limitare evita buchi tra le pagine.
     static var active: FetchDescriptor<Product> {
         FetchDescriptor(predicate: #Predicate<Product> { $0.remoteDeletedAt == nil },
-                        sortBy: [SortDescriptor(\Product.barcode)])
+                        sortBy: [Self.barcodeOrder])
     }
 
     static func allActive(_ rows: [Product]) -> Bool {
@@ -73,7 +80,7 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
             guard !codes.isEmpty else { return [] }
             let keys = codes
             var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteDeletedAt == nil && keys.contains($0.barcode) },
-                                                   sortBy: [SortDescriptor(\Product.barcode)])
+                                                   sortBy: [CatalogWindow.barcodeOrder])
             request.fetchLimit = keys.count
             let rows = try context.fetch(request)
             guard rows.map(\.databaseRowID) == keys.map({ Data($0.utf8) }) else { throw Issue.changed }
@@ -130,7 +137,7 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         } else {
             predicate = Predicate { row in Self.fields(row, primary) }
         }
-        return FetchDescriptor(predicate: predicate, sortBy: [SortDescriptor(\Product.barcode)])
+        return FetchDescriptor(predicate: predicate, sortBy: [Self.barcodeOrder])
     }
 
     private static func fields(_ product: PredicateExpressions.Variable<Product>, _ fragment: String)
