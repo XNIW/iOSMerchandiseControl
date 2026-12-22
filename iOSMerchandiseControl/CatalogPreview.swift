@@ -183,6 +183,7 @@ struct CatalogPreviewView: View {
     @State private var busy = true
     @State private var status: String?
     @State private var notice = 0
+    @State private var scanInvalidated = false
 
     var scan: CatalogLocalReader.Notice? = nil
     var valid: () -> Bool = { true }
@@ -217,7 +218,7 @@ struct CatalogPreviewView: View {
         VStack(spacing: 10) {
             if let scan {
                 HStack {
-                    Text(scan.code).font(.headline)
+                    if valid() { Text(scan.code).font(.headline) }
                     Spacer()
                     Button(L("common.close")) { dismiss() }
                 }
@@ -324,6 +325,9 @@ struct CatalogPreviewView: View {
             }
         }
         .task(id: key) { await read(key) }
+        .onChange(of: scan != nil && !valid(), initial: true) { _, invalidScan in
+            if invalidScan { dismiss() }
+        }
         .onChange(of: auth.state) { _, _ in refresh() }
         .onChange(of: auth.sessionInfo) { _, _ in refresh() }
         .onChange(of: shops.context) { _, _ in refresh() }
@@ -374,6 +378,7 @@ struct CatalogPreviewView: View {
     }
 
     private func refresh() {
+        guard !scanInvalidated else { return }
         let scope = current
         guard admitted != scope else { return }
         if admitted != nil {
@@ -383,6 +388,16 @@ struct CatalogPreviewView: View {
             scanner = nil
             transfer?(nil)
             selected = nil
+            if scan != nil {
+                // Il codice appartiene alla sessione di scansione originaria.
+                scanInvalidated = true
+                admitted = nil
+                page = nil
+                request = UUID()
+                busy = false
+                dismiss()
+                return
+            }
         }
         admitted = scope
         change(reset: true)

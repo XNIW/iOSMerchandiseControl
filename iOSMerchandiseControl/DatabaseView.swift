@@ -4932,6 +4932,7 @@ struct DatabaseView: View {
         scannerFallbackFocusTask = nil
         cameraScan = nil
         catalogScan = nil
+        onlineScan = nil
         scanNotice = nil
         // Image capabilities can disappear during same-scope recovery while
         // the operational local editor remains explicitly authorized.

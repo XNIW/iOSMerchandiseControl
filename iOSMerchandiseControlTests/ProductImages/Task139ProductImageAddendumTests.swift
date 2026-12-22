@@ -97,7 +97,15 @@ final class Task139ProductImageAddendumTests: XCTestCase {
 
         XCTAssertTrue(source.contains(".onChange(of: imageScope)"))
         XCTAssertTrue(handler.contains("scannerFallbackFocusTask?.cancel()"))
-        XCTAssertTrue(handler.contains("showScanner = false"))
+        XCTAssertTrue(source.contains(".sheet(item: $cameraScan)"))
+        XCTAssertTrue(handler.contains("cameraScan = nil"))
+        XCTAssertTrue(handler.contains("catalogScan = nil"))
+        XCTAssertTrue(handler.contains("onlineScan = nil"))
+        let preview = try productionSource("iOSMerchandiseControl/CatalogPreview.swift")
+        XCTAssertTrue(preview.contains("if valid() { Text(scan.code)"))
+        XCTAssertTrue(preview.contains("if invalidScan { dismiss() }"))
+        XCTAssertTrue(handler.contains("scanNotice = nil"))
+        XCTAssertTrue(handler.contains("pendingBarcodeForNewProduct = nil"))
         XCTAssertTrue(handler.contains("showAddSheet = false"))
         XCTAssertTrue(handler.contains("productToEdit = nil"))
         XCTAssertTrue(handler.contains("productForHistory = nil"))
@@ -108,7 +116,7 @@ final class Task139ProductImageAddendumTests: XCTestCase {
         let row = try sourceSlice(
             source,
             from: "private struct DatabaseProductRow",
-            through: "// filtro in memoria sui prodotti"
+            through: "private var filteredSuppliers:"
         )
 
         XCTAssertTrue(row.contains("variant: .thumb"))
