@@ -105,7 +105,8 @@ struct iOSMerchandiseControlApp: App {
         if ordinaryRoot { SyncBackgroundTaskScheduler.shared.register() }
         #if DEBUG
         let qualifiesCachedLocalReadsEarly = ordinaryRoot || (controlledRoot != nil
-            && ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache")
+            && (ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
+                || Task145PerformanceConfiguration.measures))
         #else
         let qualifiesCachedLocalReadsEarly = ordinaryRoot
         #endif

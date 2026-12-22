@@ -1064,7 +1064,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 // Cached reopen is qualified by App's launch observer after
                 // the fixture builds its SDK session, just like normal adoption.
                 controller = try SyncStoreGenerationController(repository: repository,
-                    startInitialQualification: independentDomainPhase != .cache || existingManifest == nil)
+                    startInitialQualification: (independentDomainPhase != .cache && !Task145PerformanceConfiguration.measures) || existingManifest == nil)
             }
             catch {
                 if r4Enabled, let manifest = existingManifest {
@@ -6768,7 +6768,8 @@ private struct Task144ControlledRootControls: View {
             }
             if ProcessInfo.processInfo.environment["TASK145_T14_OBSERVATION"] == "1"
                 || ["cycles", "repeated-material"].contains(ProcessInfo.processInfo.environment["TASK145_T19_UI"] ?? "")
-                || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" {
+                || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1"
+                || Task145PerformanceConfiguration.measures {
                 // Long witnesses append real facts. Keep their eager public
                 // markers within one fixed band instead of shrinking the app
                 // viewport as the passive ledger grows. Controls stay outside.
@@ -6781,7 +6782,7 @@ private struct Task144ControlledRootControls: View {
                         }
                     }
                 }
-                .frame(height: ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" ? 32 : 96)
+                .frame(height: Task145PerformanceConfiguration.measures || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" ? 32 : 96)
             } else {
                 ForEach(displayedFacts, id: \.self) { fact in
                     Text(fact).font(.system(size: 8)).accessibilityIdentifier(fact)

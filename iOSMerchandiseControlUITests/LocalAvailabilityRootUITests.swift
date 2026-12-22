@@ -8532,6 +8532,8 @@ extension LocalAvailabilityRootUITests {
                                   "TASK145_PERF_CONFIG_PIN", "TASK145_PERF_TARGET_STORAGE"]
         try XCTSkipUnless(performancePinKeys.contains { ProcessInfo.processInfo.environment[$0] != nil },
                           "Performance UI requires its explicit four-pin binding.")
+        try task146ConfigureAnimationIdleDriver()
+        defer { task146RestoreAnimationIdleDriver() }
         let recorder = try MobileSyncPerformanceRecorder(caseName: "ios-r23-large-ui")
         defer { try? recorder.attach(to: self) }
         guard let sourcePin = ProcessInfo.processInfo.environment["TASK145_PERF_SOURCE_PIN"], !sourcePin.isEmpty,
@@ -8600,7 +8602,7 @@ extension LocalAvailabilityRootUITests {
                         currentSample = (id, warmup)
                         if kind == "warm" {
                             // Actual user clear, outside next timing window. No seed/restart/clock reset.
-                            try r23ReplacePerformanceText(in: app.textFields["task144.database.search"], with: "")
+                            try r23ReplacePerformanceText(in: r23CatalogSearchField(), with: "")
                             app.buttons["task145.perf.arm-warm"].tap()
                             guard app.staticTexts["task145.perf.warm-ready"].waitForExistence(timeout: 6) else {
                                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_arm_previous_runtime_not_released_or_journal_not_retired")
@@ -8648,6 +8650,19 @@ extension LocalAvailabilityRootUITests {
     }
 
     @MainActor
+    private func r23CatalogSearchField() throws -> XCUIElement {
+        // SwiftUI può propagare al campo l'identificatore del contenitore.
+        // T14 osserva la stessa etichetta nel catalogo prodotti in inglese.
+        let fields = app.textFields.matching(NSPredicate(
+            format: "(identifier == %@ OR identifier == %@) AND label == %@",
+            "task144.database.search", "task140.database.root", "Search by barcode, name, or code"))
+        guard fields.count == 1 else {
+            throw MobileSyncPerformanceRecorder.RecorderError.invariant("product_search_missing_or_ambiguous")
+        }
+        return fields.element(boundBy: 0)
+    }
+
+    @MainActor
     private func runR23MeasuredUI(recorder: MobileSyncPerformanceRecorder, sampleID: String,
                                  warmup: Bool, recovery: Bool,
                                  expectedName: String, expectedRetail: String, expectedSupplier: String, expectedCategory: String,
@@ -8656,7 +8671,11 @@ extension LocalAvailabilityRootUITests {
         func require(_ condition: @autoclosure () -> Bool, _ gate: String) throws {
             guard condition() else {
                 // The first gate failure is retained, then dependent actions stop.
-                if app.buttons["task145.perf.fail"].exists { app.buttons["task145.perf.fail"].tap() }
+                let failureButtons = app.buttons.matching(identifier: "task145.perf.fail")
+                for index in 0..<failureButtons.count {
+                    let button = failureButtons.element(boundBy: index)
+                    if button.isHittable { button.tap(); break }
+                }
                 let exported = observedPayload(), live = liveSample()
                 let payload = exported["sampleID"] as? String == sampleID ? exported
                     : (live["sampleID"] as? String == sampleID ? live : [:])
@@ -8665,7 +8684,15 @@ extension LocalAvailabilityRootUITests {
             }
         }
         func observedPayload() -> [String: Any] {
-            let json = app.staticTexts["task145.perf.sample-json"].value as? String ?? "{}"
+            let samples = app.staticTexts.matching(identifier: "task145.perf.sample-json")
+            // Durante la chiusura del foglio possono coesistere due pannelli.
+            // Una discordanza o un campione obsoleto non è un esito valido.
+            let count = samples.count
+            guard count > 0 else { return [:] }
+            let json = samples.element(boundBy: 0).value as? String ?? "{}"
+            for index in 1..<count {
+                guard samples.element(boundBy: index).value as? String == json else { return [:] }
+            }
             return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         }
         func liveSample() -> [String: Any] {
@@ -8680,10 +8707,15 @@ extension LocalAvailabilityRootUITests {
                       let finish = rows.first(where: { $0["name"] as? String == end })?["ns"] as? NSNumber else { return nil }
                 return (begin.uint64Value, finish.uint64Value)
             }
-            let observed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in times() != nil }, object: nil)
             // Read-only RAM observation after the real UI value exists. This wait
             // does not become the metric and cannot make a slow app-side result pass.
-            try require(XCTWaiter.wait(for: [observed], timeout: 1) == .completed, name + "_render_observation_missing")
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            var seen = times() != nil
+            while !seen && ProcessInfo.processInfo.systemUptime < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+                if ProcessInfo.processInfo.systemUptime < deadline { seen = times() != nil }
+            }
+            try require(seen && ProcessInfo.processInfo.systemUptime <= deadline, name + "_render_observation_missing")
             guard let (begin, finish) = times() else { throw MobileSyncPerformanceRecorder.RecorderError.invariant(name + "_observation_lost") }
             try require(finish >= begin && Double(finish - begin) / 1_000_000_000 <= maxSeconds, name + "_absolute_max_exceeded")
             if recovery && ["shell", "data"].contains(name) {
@@ -8697,6 +8729,13 @@ extension LocalAvailabilityRootUITests {
                     "recovery_hold_not_active_before_" + end)
             }
         }
+        func alreadyPresentOrWait(_ element: XCUIElement, within seconds: TimeInterval) -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + seconds
+            let exists = element.exists
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            let found = exists || (remaining > 0 && element.waitForExistence(timeout: remaining))
+            return found && ProcessInfo.processInfo.systemUptime <= deadline
+        }
         // AX waits are functional guards only, not timing samples or timestamps.
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         let initialOptions = app.tabBars.buttons["Options"]
@@ -8707,7 +8746,7 @@ extension LocalAvailabilityRootUITests {
         // Navigate immediately. Do not put the remote-entry wait or four AX
         // queries between shell availability and its actual navigation endpoint.
         initialOptions.tap()
-        try require(app.navigationBars["Options"].waitForExistence(timeout: 2), "options_navigation_failed")
+        try require(alreadyPresentOrWait(app.navigationBars["Options"], within: 2), "options_navigation_failed")
         try checkMetric("shell", "t0", "optionsRender", maxSeconds: 2)
         for title in ["Inventory", "Database", "History", "Options"] {
             try require(app.tabBars.buttons[title].exists && app.tabBars.buttons[title].isHittable, "shell_tab_not_hittable_" + title)
@@ -8721,41 +8760,87 @@ extension LocalAvailabilityRootUITests {
         app.tabBars.buttons["Database"].tap()
         try require(app.staticTexts["Synthetic T20 1"].waitForExistence(timeout: 5), "qualified_initial_query_or_row_missing")
         try checkMetric("data", "t0", "dataRender", maxSeconds: sampleID.hasSuffix("-cold") ? 5 : 1)
-        let search = app.textFields["task144.database.search"]
+        let search = try r23CatalogSearchField()
         try require(search.exists && search.isHittable, "search_not_editable")
         search.tap(); search.typeText("T20-000")
-        try require(app.staticTexts["Synthetic T20 1"].waitForExistence(timeout: 1)
+        try require(alreadyPresentOrWait(app.staticTexts["Synthetic T20 1"], within: 1)
             && app.staticTexts["T20-000001"].exists && !app.staticTexts["T20-020000"].exists, "broad_search_wrong_visible_results")
         try require((liveSample()["metadata"] as? [String: String])?["broadQueryCount"] == "999", "broad_query_cardinality_wrong")
         try checkMetric("searchBroad", "searchBroadInputComplete", "searchBroadRender", maxSeconds: 1)
         try r23ReplacePerformanceText(in: search, with: "T20-020000")
         let target = app.staticTexts["T20-020000"].firstMatch
-        try require(target.waitForExistence(timeout: 1), "search_exact_record_missing")
+        try require(alreadyPresentOrWait(target, within: 1), "search_exact_record_missing")
         try require((liveSample()["metadata"] as? [String: String])?["selectiveQueryCount"] == "1", "selective_query_cardinality_wrong")
         try checkMetric("search", "searchInputComplete", "searchRender", maxSeconds: 1)
-        target.tap()
+        if app.keyboards.count > 0 {
+            let submit = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Search"))
+            try require(submit.count == 1 && submit.element(boundBy: 0).isHittable, "native_search_submit_missing")
+            submit.element(boundBy: 0).tap()
+            let end = ProcessInfo.processInfo.systemUptime + 5
+            let dismissed = app.keyboards.firstMatch.waitForNonExistence(timeout: 5)
+            try require(dismissed && app.keyboards.count == 0 && ProcessInfo.processInfo.systemUptime <= end,
+                        "native_search_keyboard_visible")
+        }
+        try require(search.value as? String == "T20-020000" && target.exists, "exact_search_target_missing")
+        let rows = app.cells.containing(.staticText, identifier: "T20-020000")
+        try require(rows.count == 1, "exact_search_cell_missing_or_ambiguous")
+        let productLabel = rows.element(boundBy: 0).staticTexts[expectedName]
+        try require(productLabel.exists && productLabel.isHittable, "exact_search_name_not_hittable")
+        productLabel.tap()
         let name = app.textFields["task144.product.name"]
-        try require(name.waitForExistence(timeout: 1), "editor_not_editable")
+        try require(alreadyPresentOrWait(name, within: 1), "editor_not_editable")
         try require(app.textFields["task141.product.barcode"].value as? String == "T20-020000", "editor_wrong_record")
         try require(name.value as? String == expectedName && name.isEnabled && name.isHittable, "editor_wrong_name_or_not_editable")
         try checkMetric("editor", "editorTap", "editorRender", maxSeconds: 1)
         let expected = "T20 edited " + sampleID
         try r23ReplacePerformanceText(in: name, with: expected)
+        let next = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Next:"))
+        if app.keyboards.count > 0 && next.count == 1 && next.element(boundBy: 0).isHittable {
+            next.element(boundBy: 0).tap()
+        }
         let retail = app.textFields["task141.product.retail-price"]
-        for _ in 0..<4 { if retail.isHittable { break }; app.swipeUp() }
-        try require(retail.value as? String == expectedRetail, "editor_wrong_retail_price")
+        let form = app.collectionViews.matching(NSPredicate(format: "identifier != %@", "task140.database.root")).firstMatch
+        try require(name.value as? String == expected && form.exists, "editor_name_or_form_missing")
+        func scrollEditor(_ upwards: Bool) throws {
+            let bounds = form.frame
+            let frame = bounds.intersection(app.frame)
+            let band = app.buttons["task144.controlled.editor.release"]
+            let keyboard = app.keyboards.firstMatch
+            let top = max(frame.minY, band.exists ? band.frame.maxY : app.navigationBars["Edit product"].frame.maxY) + 18
+            let bottom = min(frame.maxY, app.keyboards.count > 0 ? keyboard.frame.minY : frame.maxY) - 36
+            try require(frame.width > 24 && bottom > top + 50, "editor_no_scroll_viewport")
+            let y = upwards ? bottom : top
+            let dy = min(228, bottom - top) * (upwards ? -1 : 1)
+            let start = form.coordinate(withNormalizedOffset: .zero).withOffset(
+                CGVector(dx: frame.minX - bounds.minX + frame.width * 0.6, dy: y - bounds.minY))
+            start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
+                        withVelocity: .slow, thenHoldForDuration: 0.18)
+        }
+        for _ in 0..<4 {
+            if retail.exists && retail.isHittable { break }
+            try scrollEditor(true)
+        }
+        try require(retail.exists && retail.isHittable && retail.value as? String == expectedRetail, "editor_wrong_retail_price")
         if variant == "price" { try r23ReplacePerformanceText(in: retail, with: afterRetail) }
         let supplier = app.textFields["Supplier name"], category = app.textFields["Category name"]
-        for _ in 0..<4 { if supplier.isHittable && category.isHittable { break }; app.swipeUp() }
+        for _ in 0..<4 {
+            if supplier.exists && category.exists && supplier.isHittable && category.isHittable { break }
+            try scrollEditor(true)
+        }
+        try require(supplier.exists && category.exists && supplier.isHittable && category.isHittable, "editor_relations_not_hittable")
         try require(supplier.value as? String == expectedSupplier && category.value as? String == expectedCategory, "editor_wrong_existing_relations")
         if variant == "relations" {
             try r23ReplacePerformanceText(in: supplier, with: afterSupplier)
             try r23ReplacePerformanceText(in: category, with: afterCategory)
         }
-        try require(name.value as? String == expected, "editor_input_not_complete")
+        for _ in 0..<4 {
+            if name.exists && name.isHittable { break }
+            try scrollEditor(false)
+        }
+        try require(name.exists && name.value as? String == expected, "editor_input_not_complete")
         app.buttons["Save"].tap()
-        try require(app.staticTexts[expected].waitForExistence(timeout: 1), "save_value_not_rendered")
-        try require(app.staticTexts["Saved on this device · Waiting for cloud confirmation"].waitForExistence(timeout: 1), "save_confirmation_missing")
+        try require(alreadyPresentOrWait(app.staticTexts[expected], within: 1), "save_value_not_rendered")
+        try require(alreadyPresentOrWait(app.staticTexts["Saved on this device · Waiting for cloud confirmation"], within: 1), "save_confirmation_missing")
         try checkMetric("save", "saveTap", "saveRender", maxSeconds: 1)
         if recovery {
             // An elapsed controlled hold is checked in the app, not inferred from waiting.
@@ -8790,7 +8875,13 @@ extension LocalAvailabilityRootUITests {
             let selectAll = app.descendants(matching: .any).matching(NSPredicate(
                 format: "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
-            guard selectAll.waitForExistence(timeout: 5) else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing") }
+            let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
+            let ready = selectAll.exists
+            let remaining = selectionDeadline - ProcessInfo.processInfo.systemUptime
+            guard (ready || (remaining > 0 && selectAll.waitForExistence(timeout: remaining))),
+                  ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
+                throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing")
+            }
             selectAll.tap()
         }
         field.typeText(value.isEmpty ? XCUIKeyboardKey.delete.rawValue : value)
