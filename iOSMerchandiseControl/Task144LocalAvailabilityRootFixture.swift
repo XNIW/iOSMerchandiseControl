@@ -1221,6 +1221,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                             deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) else {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
+                    // Il registro è nato dopo l'inizializzazione dello stato.
+                    // La normale ammissione deve acquisire il tentativo prima della RPC.
+                    stateStore.reconcilePendingRecoveryJournal()
                 }
                 // Only the synthetic pre-gate is removed. Product root admission,
                 // persisted qualification, privacy and navigation are untouched.
@@ -4232,6 +4235,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             performanceExport = Task144RootObservation.performanceSeal(status: "FAIL", reason: "warm_recovery_admission_setup_failed")
             return
         }
+        stateStore.reconcilePendingRecoveryJournal()
         transport.performance?.holdNextProducts = true
     }
 
