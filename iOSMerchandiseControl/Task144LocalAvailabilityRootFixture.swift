@@ -4104,15 +4104,17 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         var cancellationAt: UInt64?
         if failure == nil { transport.performance?.release() }
         while true {
-            let now = DispatchTime.now().uptimeNanoseconds
             let flight = await AutomaticSyncSingleFlight.processShared.isRunning
+            // Il rilascio del trasporto o un avanzamento durevole possono
+            // avvenire durante la sospensione o su un altro esecutore.
+            let now = DispatchTime.now().uptimeNanoseconds
             let remote = transport.performance
             let request = remote?.activeRequest
             if failure == nil, let request, now > request.requestDeadlineNS { failure = "request_deadline_exceeded" }
             if failure == nil, request == nil, performanceHasActiveInvocation || flight {
                 let segmentStart = max(start, max(remote?.lastRequestTerminalNS ?? start,
                     Task144RootObservation.performanceLastDurableProgressNS() ?? start))
-                if now - segmentStart > 10_000_000_000 { failure = "local_no_durable_progress_10s" }
+                if now > segmentStart, now - segmentStart > 10_000_000_000 { failure = "local_no_durable_progress_10s" }
             }
             if failure != nil, cancellationAt == nil {
                 cancellationAt = now
@@ -4120,7 +4122,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 performanceCancelInvocations()
                 Task144RootObservation.performanceMark("cancellationRequested", facts: failure!)
             }
-            if let terminal = remote?.lastFailedRequestTerminalNS, terminal >= start,
+            if let terminal = remote?.lastFailedRequestTerminalNS, terminal >= start, now > terminal,
                now - terminal > 1_000_000_000, performanceHasActiveInvocation || flight {
                 failure = "owner_not_released_1s_after_failed_transport_terminal"
             }
