@@ -8967,12 +8967,16 @@ extension LocalAvailabilityRootUITests {
                 format: "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
             let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
-            var available = selectAll.exists
-            while !available && ProcessInfo.processInfo.systemUptime < selectionDeadline {
+            // Il menu può essere già nell'albero AX durante l'animazione
+            // di ingresso. Attendere anche il riscontro del punto di tocco.
+            var ready = selectAll.exists && selectAll.isHittable
+            while !ready && ProcessInfo.processInfo.systemUptime < selectionDeadline {
                 RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
-                if ProcessInfo.processInfo.systemUptime < selectionDeadline { available = selectAll.exists }
+                if ProcessInfo.processInfo.systemUptime < selectionDeadline {
+                    ready = selectAll.exists && selectAll.isHittable
+                }
             }
-            guard available, selectAll.isHittable, ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
+            guard ready, ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing")
             }
             selectAll.tap()
