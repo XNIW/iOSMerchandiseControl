@@ -753,6 +753,16 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
 
     private let independentDomainPhase = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"]
         .flatMap(IndependentDomainPhase.init(rawValue:))
+    private var releasedByDomainGesture = false
+    var hasIndependentDomainHold: Bool { independentDomainPhase?.heldDomain != nil }
+
+    func releaseHeldIndependentDomain() {
+        guard let phase = independentDomainPhase, phase.heldDomain != nil,
+              facts.contains("task146.b2.\(phase.rawValue).held"), !r23QualificationReleased else { return }
+        releasedByDomainGesture = true
+        releaseIndependentDomainHold()
+    }
+
     var independentDomainWorkbookURL: URL? {
         guard independentDomainPhase == .holdPrices else { return nil }
         return ownedLegacyStoreURL.deletingLastPathComponent().appendingPathComponent("independent-domain-workbook.html")
@@ -1841,6 +1851,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                             }
                             facts.insert("task146.b2.memo.\(hits > 0 ? "hit" : "miss")")
                         } else {
+                            // La cancellazione sblocca comunque la continuazione per la
+                            // pulizia, ma non costituisce una pressione riuscita.
+                            if independentDomainPhase.heldDomain != nil, !releasedByDomainGesture {
+                                throw SyncStoreGenerationError.activationReadBackFailed
+                            }
                             // The next process must reopen the baseline we just
                             // qualified, not an unfinished automatic recovery.
                             // This technical completion does not gate the root or
@@ -6713,6 +6728,43 @@ private struct Task145HistoryFeedbackHost: View {
     }
 }
 
+/// Solo nei due avvii B2 con un dominio sospeso. UIKit mantiene lo stesso
+/// riconoscitore durante gli aggiornamenti di SwiftUI e misura la pressione
+/// continua. Il rilascio richiede il segnale reale di sospensione.
+private struct Task146DomainReleaseControl: UIViewRepresentable {
+    let fixture: Task144LocalAvailabilityRootFixture
+    let identifier: String
+
+    final class Control: UIButton {
+        weak var fixture: Task144LocalAvailabilityRootFixture?
+
+        @objc func pressed(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let fixture else { return }
+            Task144ControlGestureObservation.record("perform-entry", control: accessibilityIdentifier ?? "")
+            fixture.releaseHeldIndependentDomain()
+            Task144ControlGestureObservation.record("returned", control: accessibilityIdentifier ?? "")
+        }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let control = Control(frame: .zero)
+        control.setTitle("Release controlled transport", for: .normal)
+        control.titleLabel?.font = .preferredFont(forTextStyle: .caption2)
+        control.setTitleColor(.label, for: .normal)
+        control.accessibilityIdentifier = identifier
+        control.accessibilityTraits = .button
+        let gesture = UILongPressGestureRecognizer(target: control, action: #selector(Control.pressed(_:)))
+        gesture.minimumPressDuration = 1
+        control.addGestureRecognizer(gesture)
+        return control
+    }
+
+    func updateUIView(_ control: Control, context: Context) {
+        control.fixture = fixture
+        control.accessibilityValue = fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender()
+    }
+}
+
 private struct Task144ControlledRootControls: View {
     @ObservedObject var fixture: Task144LocalAvailabilityRootFixture
     let controlPrefix: String
@@ -6893,20 +6945,25 @@ private struct Task144ControlledRootControls: View {
                     }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("\(controlPrefix).state-update")
-                Text("Release controlled transport")
-                    .padding(8).contentShape(Rectangle())
-                    .onLongPressGesture(minimumDuration: 1) {
-                        Task144ControlGestureObservation.record("perform-entry", control: "\(controlPrefix).release")
-                        fixture.release()
-                        Task144ControlGestureObservation.record(
-                            "returned.fact-present.\(fixture.facts.contains("task144.controlled.released"))",
-                            control: "\(controlPrefix).release")
-                    } onPressingChanged: { pressing in
-                        Task144ControlGestureObservation.record("pressing.\(pressing)", control: "\(controlPrefix).release")
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityValue(fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender())
-                    .accessibilityIdentifier("\(controlPrefix).release")
+                if fixture.hasIndependentDomainHold {
+                    Task146DomainReleaseControl(fixture: fixture, identifier: "\(controlPrefix).release")
+                        .frame(height: 44)
+                } else {
+                    Text("Release controlled transport")
+                        .padding(8).contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 1) {
+                            Task144ControlGestureObservation.record("perform-entry", control: "\(controlPrefix).release")
+                            fixture.release()
+                            Task144ControlGestureObservation.record(
+                                "returned.fact-present.\(fixture.facts.contains("task144.controlled.released"))",
+                                control: "\(controlPrefix).release")
+                        } onPressingChanged: { pressing in
+                            Task144ControlGestureObservation.record("pressing.\(pressing)", control: "\(controlPrefix).release")
+                        }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityValue(fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender())
+                        .accessibilityIdentifier("\(controlPrefix).release")
+                }
             }.font(.caption2)
         }.padding(2).background(.ultraThinMaterial)
             // Observation controls must not consume the product's viewport
