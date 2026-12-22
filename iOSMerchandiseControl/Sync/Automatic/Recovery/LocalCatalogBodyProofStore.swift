@@ -614,7 +614,6 @@ nonisolated enum LocalCatalogBodyProofStore {
         }
 #endif
 // TASK145_PRICE_DETAIL_END price-cost-start
-        pager.descriptor.relationshipKeyPathsForPrefetching = [\ProductPrice.product]
         var physicalParents: [PersistentIdentifier: PhysicalPriceParent] = [:]
         pager.prepareRows = { rows in
             physicalParents = try physicalPriceParents(rows, context: context)
