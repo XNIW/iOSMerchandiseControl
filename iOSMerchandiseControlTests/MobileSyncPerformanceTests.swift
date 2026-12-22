@@ -109,6 +109,14 @@ final class MobileSyncPerformanceRecorder {
         var measurements: [String: Double] = [:]
         var gateRows: [[String: Any]] = []
         var failure = functionalFailure
+        // Solo un rifiuto all'attivazione dello stesso campione precede
+        // certamente le verifiche UI. Il generico arresto richiesto dal
+        // driver non deve invece nascondere la verifica che lo ha causato.
+        if payload["sampleID"] as? String == sampleID, payload["status"] as? String == "FAIL",
+           let reason = payload["reason"] as? String,
+           reason == "runtime_restarted_before_warm_activation" || reason == "warm_recovery_admission_setup_failed" {
+            failure = reason
+        }
         if failure == nil, payload["status"] as? String != "PASS" { failure = payload["reason"] as? String ?? "observer_not_pass" }
         for (metric, start, end, maxSeconds) in definitions {
             guard let begin = names[start], let finish = names[end], finish >= begin else {
@@ -336,6 +344,21 @@ final class MobileSyncPerformanceProbeTests: XCTestCase {
                     return XCTFail("Errore di registrazione inatteso")
                 }
                 XCTAssertEqual(first, reason ?? "shell_absolute_max_exceeded")
+            }
+            XCTAssertTrue(recorder.hasRecordedUI(id))
+        }
+        for (index, refusal) in ["runtime_restarted_before_warm_activation",
+                                 "warm_recovery_admission_setup_failed", "first_functional_gate_failed",
+                                 "runtime_restarted_before_warm_activation"].enumerated() {
+            let id = "recovery-\(index)-warm"
+            let data: [String: Any] = ["sampleID": index == 3 ? "precedente" : id,
+                                       "status": "FAIL", "reason": refusal, "marks": marks]
+            XCTAssertThrowsError(try recorder.recordObservedUI(data, sampleID: id, warmup: false,
+                                                               functionalFailure: "options_navigation_failed")) { error in
+                guard case MobileSyncPerformanceRecorder.RecorderError.invariant(let cause) = error else {
+                    return XCTFail("Rifiuto iniziale non registrato")
+                }
+                XCTAssertEqual(cause, index < 2 ? refusal : "options_navigation_failed")
             }
             XCTAssertTrue(recorder.hasRecordedUI(id))
         }

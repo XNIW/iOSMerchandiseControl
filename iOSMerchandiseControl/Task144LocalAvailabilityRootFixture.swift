@@ -421,7 +421,13 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     }
     static func performanceSeal(status: String, reason: String) -> String {
         shared.lock.lock(); defer { shared.lock.unlock() }
-        guard shared.performance != nil else { return "{}" }
+        guard let sample = shared.performance else { return "{}" }
+        // Un secondo comando può ancora annullare il lavoro residuo.
+        // Conservare però l'esito della prima chiusura del campione.
+        guard sample.status == "OPEN" else {
+            guard let data = try? JSONEncoder().encode(sample) else { return "{}" }
+            return String(decoding: data, as: UTF8.self)
+        }
         if let phase = shared.performance?.phase {
             for (key, value) in Task145PerformanceResourceSnapshot.capture(prefix: "phase_" + phase + "_end_") { shared.performance?.resources[key] = value }
         }
@@ -4185,6 +4191,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             }
             if failure != nil, cancellationAt == nil {
                 cancellationAt = now
+                Task144RootObservation.performanceMetadata(["cancellationRequestedNS": String(now)])
                 transport.performance?.cancelPending()
                 performanceCancelInvocations()
                 Task144RootObservation.performanceMark("cancellationRequested", facts: failure!)
@@ -4278,7 +4285,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             Task144RootObservation.performanceMetadata([
                 "terminalActiveInvocations": String(performanceInvocations.count),
                 "terminalSharedFlight": String(active),
-                "terminalActiveRequest": String(transport.performance?.activeRequest != nil)])
+                "terminalActiveRequest": String(transport.performance?.activeRequest != nil),
+                "actualLastInvocationTerminalNS": performanceLastAllInvocationsFinishedNS.map(String.init) ?? "NOT_OBSERVED",
+                "persistedJournalPhase": AccountBindingStore().pendingRecoveryJournal?.phase.rawValue ?? "none"])
             if active || performanceHasActiveInvocation || transport.performance?.activeRequest != nil {
                 failure = "runtime_restarted_during_final_observation"
             } else if performanceObservationCapacityExceeded {
@@ -4335,6 +4344,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         performanceWarmRecoveryPending = Task145PerformanceConfiguration.recovery
         performanceWarmActivationPending = true
         performanceObservationCapacityExceeded = false
+        performanceLastAllInvocationsFinishedNS = nil
         performanceResults.removeAll(keepingCapacity: true); performanceSummaries.removeAll(keepingCapacity: true)
         performanceSaveReceipt = nil; performanceExport = ""
         facts.remove("task145.perf.actual-recovery-request-held")
@@ -4346,6 +4356,18 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
               Task144RootObservation.performanceSampleID().hasSuffix("-warm") else { return }
         performanceWarmActivationPending = false
         performanceWarmReady = false
+        // Esiti, riepiloghi e istante terminale vengono azzerati insieme
+        // al riarmo. Un'attività intervenuta prima del nuovo T0 invalida
+        // il campione, anche se al ritorno è già terminata.
+        guard !performanceObservationCapacityExceeded, !performanceHasActiveInvocation,
+              performanceResults.isEmpty, performanceSummaries.isEmpty,
+              performanceLastAllInvocationsFinishedNS == nil, transport.performance?.activeRequest == nil else {
+            performanceExport = Task144RootObservation.performanceSeal(
+                status: "FAIL", reason: "runtime_restarted_before_warm_activation")
+            // Avviare la cancellazione anche se il pulsante di errore non è raggiungibile.
+            exportPerformanceSample(failed: true)
+            return
+        }
         transport.performance?.armBusinessHold()
         if let checkpoint = transport.performance?.checkpointValue {
             Task144RootObservation.performanceMetadata(["datasetCheckpointDigest": checkpoint.checkpointDigest,
@@ -4360,6 +4382,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 storeIdentity: binding.storeIdentity, reason: "TASK145_PERF_NEXT_WARM_REQUEST",
                 deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) else {
             performanceExport = Task144RootObservation.performanceSeal(status: "FAIL", reason: "warm_recovery_admission_setup_failed")
+            // Avviare la cancellazione anche se il pulsante di errore non è raggiungibile.
+            exportPerformanceSample(failed: true)
             return
         }
         stateStore.reconcilePendingRecoveryJournal()
