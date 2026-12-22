@@ -344,9 +344,14 @@ nonisolated enum CatalogTextPendingRepair {
         var offset = 0
         while true {
             let lookupContext = ModelContext(container)
-            var descriptor = FetchDescriptor<Product>(
-                sortBy: [SortDescriptor(\.barcode, order: .forward)]
-            )
+            var descriptor: FetchDescriptor<Product>
+            if keys.productLogicalKeys.isEmpty, keys.productRemoteIDs.count == 1,
+               let remoteID = keys.productRemoteIDs.first {
+                // Il secondo riscontro deve ancora far fallire insertUnique.
+                descriptor = FetchDescriptor(predicate: #Predicate { $0.remoteID == remoteID })
+            } else {
+                descriptor = FetchDescriptor(sortBy: [SortDescriptor(\.barcode, order: .forward)])
+            }
             descriptor.fetchLimit = catalogPageSize
             descriptor.fetchOffset = offset
             let page = try lookupContext.fetch(descriptor)
@@ -359,6 +364,7 @@ nonisolated enum CatalogTextPendingRepair {
                         into: &index.productsByRemoteID
                     )
                 }
+                guard !keys.productLogicalKeys.isEmpty else { continue }
                 let logicalKey = LocalPendingChangeLogicalKey.product(
                     remoteID: nil,
                     barcode: product.barcode

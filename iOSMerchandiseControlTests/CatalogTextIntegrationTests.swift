@@ -488,6 +488,50 @@ final class CatalogTextIntegrationTests: XCTestCase {
         XCTAssertEqual(foreignProducts[1].barcode, " TASK140_FOREIGN_2 ")
     }
 
+    func testPendingRepairOfSingleRemoteProductRejectsDuplicateBeforeMutation() throws {
+        let context = try makeContext()
+        let owner = UUID()
+        let identity = LocalStoreIdentity.anonymous
+        let remoteID = UUID()
+        let target = Product(barcode: "TARGET", productName: " Original ")
+        let sibling = Product(barcode: "SIBLING", productName: " Sibling ")
+        target.remoteID = remoteID
+        sibling.remoteID = remoteID
+        context.insert(target)
+        context.insert(sibling)
+        let change = LocalPendingChange(
+            ownerUserID: owner,
+            storeId: identity.storeId,
+            localStoreId: identity.localStoreId,
+            entityKind: .product,
+            operation: .update,
+            origin: .manualCatalogSave,
+            logicalKey: LocalPendingChangeLogicalKey.product(remoteID: remoteID, barcode: target.barcode)
+        )
+        context.insert(change)
+        try context.save()
+        func repair() throws -> Int {
+            try CatalogTextPendingRepair.repair(context: context, ownerUserID: owner,
+                                                storeIdentity: identity).repairedCount
+        }
+        XCTAssertThrowsError(try repair()) {
+            XCTAssertEqual($0 as? CatalogTextPendingRepairError, .ambiguousTarget)
+        }
+        XCTAssertEqual(target.productName, " Original ")
+        XCTAssertEqual(sibling.productName, " Sibling ")
+        sibling.remoteID = nil
+        target.remoteID = nil
+        try context.save()
+        XCTAssertEqual(try repair(), 0)
+        target.remoteID = remoteID
+        try context.save()
+        XCTAssertEqual(try repair(), 1)
+        XCTAssertEqual(target.productName, "Original")
+        XCTAssertEqual(sibling.productName, " Sibling ")
+        XCTAssertEqual(try repair(), 0)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<LocalPendingChange>()).map(\.changeID), [change.changeID])
+    }
+
     func testPendingRepairIndexesTargetsAcrossReasonableCatalogScale() throws {
         let context = try makeContext()
         let owner = UUID()
