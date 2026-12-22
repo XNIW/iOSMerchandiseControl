@@ -8611,7 +8611,27 @@ extension LocalAvailabilityRootUITests {
                         currentSample = (id, warmup)
                         if kind == "warm" {
                             // Actual user clear, outside next timing window. No seed/restart/clock reset.
-                            try r23ReplacePerformanceText(in: r23CatalogSearchField(), with: "")
+                            let search = try r23CatalogSearchField()
+                            let clear = app.buttons.matching(NSPredicate(format: "label == %@", "Clear search"))
+                            guard search.value as? String == "T20-020000", clear.count == 1 else {
+                                throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_previous_filter_missing")
+                            }
+                            try r23ReplacePerformanceText(in: search, with: "")
+                            if app.keyboards.count > 0 {
+                                let submit = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Search"))
+                                guard submit.count == 1, submit.element(boundBy: 0).isHittable else {
+                                    throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_search_submit_missing")
+                                }
+                                submit.element(boundBy: 0).tap()
+                                guard app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.keyboards.count == 0 else {
+                                    throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_search_keyboard_visible")
+                                }
+                            }
+                            // Il pulsante è presente esattamente quando il filtro è non vuoto.
+                            guard clear.count == 0, search.exists, app.staticTexts["Synthetic T20 1"].exists,
+                                  app.staticTexts["T20-000001"].exists else {
+                                throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_first_product_missing_after_clear")
+                            }
                             app.buttons["task145.perf.arm-warm"].tap()
                             guard app.staticTexts["task145.perf.warm-ready"].waitForExistence(timeout: 6) else {
                                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_arm_previous_runtime_not_released_or_journal_not_retired")
@@ -8642,18 +8662,47 @@ extension LocalAvailabilityRootUITests {
             try recorder.writeUIPairedComparison(idle: groupResults["idle"]!, recovery: groupResults["recovery"]!)
         } catch {
             if let currentSample, !recorder.hasRecordedUI(currentSample.id) {
-                let raw = app.descendants(matching: .any).matching(identifier: "task145.perf.live-sample").firstMatch.value as? String ?? "{}"
-                let sample = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+                let raw = app.state == .runningForeground
+                    ? app.descendants(matching: .any).matching(identifier: "task145.perf.live-sample").firstMatch.value as? String
+                    : nil
+                let sample = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
                 // A setup failure before warm T0 does not relabel cold timestamps as warm.
                 let current = sample["sampleID"] as? String == currentSample.id ? sample : [:]
                 _ = try? recorder.recordObservedUI(current, sampleID: currentSample.id, warmup: currentSample.warmup,
                     functionalFailure: String(describing: error))
                 traversed.insert(currentSample.id)
             }
-            try recorder.recordUIHarnessFailure(reason: String(describing: error))
-            try recorder.recordNotTraversed(sampleIDs: allIDs.filter { !traversed.contains($0) }, reason: "first_prior_FAIL: " + String(describing: error))
-            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "R23 large UI first failure"; shot.lifetime = .keepAlways; add(shot)
-            let hierarchy = XCTAttachment(string: app.debugDescription); hierarchy.name = "R23 large UI first failure hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
+            let originalFailure = String(describing: error)
+            func recordFailureEvidence(_ action: () throws -> Void) {
+                do { try action() } catch {
+                    let failure = XCTAttachment(string: "Errore iniziale \(originalFailure), errore di registrazione \(error)")
+                    failure.name = "T20 errore durante la registrazione"
+                    failure.lifetime = .keepAlways
+                    add(failure)
+                }
+            }
+            recordFailureEvidence { try recorder.recordUIHarnessFailure(reason: originalFailure) }
+            recordFailureEvidence {
+                try recorder.recordNotTraversed(sampleIDs: allIDs.filter { !traversed.contains($0) },
+                    reason: "first_prior_FAIL: " + originalFailure)
+            }
+            // Gli aggregati sono valutati dopo terminate(). Un secondo errore
+            // di snapshot non deve sostituire la prima violazione del protocollo.
+            if app.state == .runningForeground {
+                let shot = XCTAttachment(screenshot: app.screenshot())
+                shot.name = "R23 large UI first failure"
+                shot.lifetime = .keepAlways
+                add(shot)
+                let hierarchy = XCTAttachment(string: app.debugDescription)
+                hierarchy.name = "R23 large UI first failure hierarchy"
+                hierarchy.lifetime = .keepAlways
+                add(hierarchy)
+            } else {
+                let absence = XCTAttachment(string: "Stato app \(app.state.rawValue), errore iniziale \(error)")
+                absence.name = "T20 schermata non disponibile"
+                absence.lifetime = .keepAlways
+                add(absence)
+            }
             throw error
         }
     }
@@ -8810,7 +8859,7 @@ extension LocalAvailabilityRootUITests {
         let retail = app.textFields["task141.product.retail-price"]
         let form = app.collectionViews.matching(NSPredicate(format: "identifier != %@", "task140.database.root")).firstMatch
         try require(name.value as? String == expected && form.exists, "editor_name_or_form_missing")
-        func scrollEditor(_ upwards: Bool) throws {
+        func scrollEditor(_ upwards: Bool, targets: [XCUIElement] = []) throws {
             let bounds = form.frame
             let frame = bounds.intersection(app.frame)
             let band = app.buttons["task144.controlled.editor.release"]
@@ -8818,8 +8867,16 @@ extension LocalAvailabilityRootUITests {
             let top = max(frame.minY, band.exists ? band.frame.maxY : app.navigationBars["Edit product"].frame.maxY) + 18
             let bottom = min(frame.maxY, app.keyboards.count > 0 ? keyboard.frame.minY : frame.maxY) - 36
             try require(frame.width > 24 && bottom > top + 50, "editor_no_scroll_viewport")
-            let y = upwards ? bottom : top
-            let dy = min(228, bottom - top) * (upwards ? -1 : 1)
+            // Il tastierino prezzi cambia lo spazio utile. Se UIKit espone
+            // già i campi, centrarli con un gesto nella direzione necessaria.
+            let visibleFrames = targets.compactMap { $0.exists ? $0.frame : nil }.filter { !$0.isEmpty }
+            var distance: CGFloat = upwards ? -228 : 228
+            if !visibleFrames.isEmpty {
+                let area = visibleFrames.reduce(CGRect.null) { $0.union($1) }
+                distance = (top + bottom) / 2 - area.midY
+            }
+            let y = distance < 0 ? bottom : top
+            let dy = min(max(24, abs(distance)), bottom - top) * (distance < 0 ? -1 : 1)
             let start = form.coordinate(withNormalizedOffset: .zero).withOffset(
                 CGVector(dx: frame.minX - bounds.minX + frame.width * 0.6, dy: y - bounds.minY))
             start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
@@ -8834,7 +8891,7 @@ extension LocalAvailabilityRootUITests {
         let supplier = app.textFields["Supplier name"], category = app.textFields["Category name"]
         for _ in 0..<4 {
             if supplier.exists && category.exists && supplier.isHittable && category.isHittable { break }
-            try scrollEditor(true)
+            try scrollEditor(true, targets: [supplier, category])
         }
         try require(supplier.exists && category.exists && supplier.isHittable && category.isHittable, "editor_relations_not_hittable")
         try require(supplier.value as? String == expectedSupplier && category.value as? String == expectedCategory, "editor_wrong_existing_relations")
@@ -8895,7 +8952,13 @@ extension LocalAvailabilityRootUITests {
             }
         }
         field.typeText(value.isEmpty ? XCUIKeyboardKey.delete.rawValue : value)
-        guard field.value as? String == value else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_input_incomplete") }
+        let actual = field.value
+        // Nel campo di ricerca vuoto AX può omettere il valore o mostrare il suggerimento. La verifica
+        // sulla prima riga avviene prima di preparare la riapertura a caldo.
+        if value.isEmpty, field.exists, field.label == "Search by barcode, name, or code",
+           let placeholder = field.placeholderValue, !placeholder.isEmpty, placeholder == field.label,
+           actual == nil || actual as? String == placeholder { return }
+        guard actual as? String == value else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_input_incomplete") }
     }
 
 }
