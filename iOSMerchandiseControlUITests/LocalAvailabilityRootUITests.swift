@@ -8865,45 +8865,70 @@ extension LocalAvailabilityRootUITests {
             let band = app.buttons["task144.controlled.editor.release"]
             let keyboard = app.keyboards.firstMatch
             let top = max(frame.minY, band.exists ? band.frame.maxY : app.navigationBars["Edit product"].frame.maxY) + 18
-            let bottom = min(frame.maxY, app.keyboards.count > 0 ? keyboard.frame.minY : frame.maxY) - 36
+            let hasKeyboard = app.keyboards.count > 0
+            let bottom = min(frame.maxY, hasKeyboard ? keyboard.frame.minY - 44 : frame.maxY) - 36
             try require(frame.width > 24 && bottom > top + 50, "editor_no_scroll_viewport")
             // Il tastierino prezzi cambia lo spazio utile. Se UIKit espone
             // già i campi, centrarli con un gesto nella direzione necessaria.
             let visibleFrames = targets.compactMap { $0.exists ? $0.frame : nil }.filter { !$0.isEmpty }
-            var distance: CGFloat = upwards ? -228 : 228
+            let step = min(440, (bottom - top) * 0.8)
+            var distance: CGFloat = upwards ? -step : step
             if !visibleFrames.isEmpty {
                 let area = visibleFrames.reduce(CGRect.null) { $0.union($1) }
-                distance = (top + bottom) / 2 - area.midY
+                // Se la prossima modifica apre la tastiera, lasciare
+                // spazio anche al secondo campo prima di dare il focus.
+                let reserve = variant == "relations" && targets.count == 2 && !hasKeyboard
+                    ? min(frame.height * 0.4, max(0, bottom - top - area.height)) : 0
+                distance = (top + bottom - reserve) / 2 - area.midY
             }
             let y = distance < 0 ? bottom : top
             let dy = min(max(24, abs(distance)), bottom - top) * (distance < 0 ? -1 : 1)
             let start = form.coordinate(withNormalizedOffset: .zero).withOffset(
-                CGVector(dx: frame.minX - bounds.minX + frame.width * 0.6, dy: y - bounds.minY))
+                CGVector(dx: frame.minX - bounds.minX + frame.width * 0.04, dy: y - bounds.minY))
+            // Un gesto ampio finché il campo non è disponibile. Per il
+            // ritorno al nome, lasciare che la lista scorra dopo il rilascio.
+            let returningToName = !upwards && targets.isEmpty
             start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
-                        withVelocity: .slow, thenHoldForDuration: 0.18)
+                        withVelocity: returningToName ? XCUIGestureVelocity(rawValue: 5_000) : .fast,
+                        thenHoldForDuration: returningToName ? 0 : 0.18)
         }
         for _ in 0..<4 {
             if retail.exists && retail.isHittable { break }
-            try scrollEditor(true)
+            try scrollEditor(true, targets: [retail])
         }
         try require(retail.exists && retail.isHittable && retail.value as? String == expectedRetail, "editor_wrong_retail_price")
         if variant == "price" { try r23ReplacePerformanceText(in: retail, with: afterRetail) }
         let supplier = app.textFields["Supplier name"], category = app.textFields["Category name"]
-        for _ in 0..<4 {
+        var relationDrags = 0
+        while relationDrags < 4 {
             if supplier.exists && category.exists && supplier.isHittable && category.isHittable { break }
             try scrollEditor(true, targets: [supplier, category])
+            relationDrags += 1
         }
         try require(supplier.exists && category.exists && supplier.isHittable && category.isHittable, "editor_relations_not_hittable")
         try require(supplier.value as? String == expectedSupplier && category.value as? String == expectedCategory, "editor_wrong_existing_relations")
         if variant == "relations" {
             try r23ReplacePerformanceText(in: supplier, with: afterSupplier)
+            // La tastiera del fornitore può coprire la categoria. Usare
+            // soltanto i gesti ancora disponibili e rileggere il campo.
+            func categoryIsReady() -> Bool {
+                guard let geometry = observeRelatedInputViewport(label: "Category name"),
+                      relatedInputFullyVisible(geometry) else { return false }
+                return category.exists && category.isHittable
+            }
+            while relationDrags < 4 && !categoryIsReady() {
+                try scrollEditor(true, targets: [category])
+                relationDrags += 1
+            }
+            try require(categoryIsReady() && category.value as? String == expectedCategory,
+                        "editor_category_changed_or_not_hittable")
             try r23ReplacePerformanceText(in: category, with: afterCategory)
         }
         for _ in 0..<4 {
             if name.exists && name.isHittable { break }
             try scrollEditor(false)
         }
-        try require(name.exists && name.value as? String == expected, "editor_input_not_complete")
+        try require(name.exists && name.isHittable && name.value as? String == expected, "editor_input_not_complete")
         app.buttons["Save"].tap()
         try require(alreadyPresentOrWait(app.staticTexts[expected], within: 1), "save_value_not_rendered")
         try require(alreadyPresentOrWait(app.staticTexts["Saved on this device · Waiting for cloud confirmation"], within: 1), "save_confirmation_missing")
@@ -8942,8 +8967,12 @@ extension LocalAvailabilityRootUITests {
                 format: "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
             let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
-            guard selectAll.waitForExistence(timeout: 5), selectAll.isHittable,
-                  ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
+            var available = selectAll.exists
+            while !available && ProcessInfo.processInfo.systemUptime < selectionDeadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+                if ProcessInfo.processInfo.systemUptime < selectionDeadline { available = selectAll.exists }
+            }
+            guard available, selectAll.isHittable, ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing")
             }
             selectAll.tap()
