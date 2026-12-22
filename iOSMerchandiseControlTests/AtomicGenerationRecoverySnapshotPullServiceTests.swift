@@ -19122,6 +19122,45 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         try await full.recordServerProduct(product, extraPrices: [], eventMaxID: 42, catalogMaxID: 42, pricesMaxID: 41)
         XCTAssertEqual(full.checkpointValue, published)
         XCTAssertEqual(try ledger().events.count, 1)
+
+        let priceFile = directory.appendingPathComponent("prices-0.json")
+        let seedPrices = try JSONSerialization.jsonObject(with: Data(contentsOf: priceFile)) as? [[String: Any]]
+        var samplePrice = try XCTUnwrap(seedPrices?.first)
+        var added: [RemoteInventoryProductPriceRow] = []
+        for id in ["A0000000-0000-4000-8000-000000000001", "0F000000-0000-4000-8000-000000000001",
+                   "30000000-0000-4000-8000-00000000024A"] {
+            samplePrice["id"] = id
+            added.append(try JSONDecoder().decode(RemoteInventoryProductPriceRow.self,
+                from: JSONSerialization.data(withJSONObject: samplePrice)))
+        }
+        try await full.recordServerProduct(product, extraPrices: added + [added[1]],
+            eventMaxID: 42, catalogMaxID: 42, pricesMaxID: 41)
+        XCTAssertEqual(full.checkpointValue.prices.activeCount, 40_003)
+        let cursors = try JSONDecoder().decode([String: Int].self,
+            from: Data(contentsOf: directory.appendingPathComponent("price-cursors.json")))
+        var expectedIDs = (1...40_000).map { String(format: "30000000-0000-4000-8000-%012d", $0) }
+        expectedIDs.append(contentsOf: added.map { $0.id.uuidString.lowercased() })
+        expectedIDs.sort()
+        var received: [String] = []
+        var ids = ShopSyncRecoveryCanonical.checkpointChainInitialDigest
+        var versions = ShopSyncRecoveryCanonical.checkpointChainInitialDigest
+        for start in stride(from: 0, to: expectedIDs.count, by: 250) {
+            let url = directory.appendingPathComponent("prices-\(start).json")
+            let page = try JSONDecoder().decode([RemoteInventoryProductPriceRow].self, from: Data(contentsOf: url))
+            for row in page {
+                let record = try ShopSyncRecoveryRowContract.price(row, checkpoint: published)
+                ids = ShopSyncRecoveryCanonical.checkpointChainStep(state: ids, value: record.idLine)
+                versions = ShopSyncRecoveryCanonical.checkpointChainStep(state: versions, value: record.versionLine)
+            }
+            received.append(contentsOf: page.map { $0.id.uuidString.lowercased() })
+            let end = min(start + 250, expectedIDs.count)
+            XCTAssertEqual(received.count, end)
+            XCTAssertEqual(cursors[expectedIDs[end - 1]], end < expectedIDs.count ? end : nil)
+        }
+        XCTAssertEqual(cursors.count, 160)
+        XCTAssertEqual(received, expectedIDs)
+        XCTAssertEqual(full.checkpointValue.prices, ShopSyncRecoveryEntityDigest(
+            activeCount: expectedIDs.count, tombstoneCount: 0, idSetDigest: ids, versionDigest: versions))
     }
 }
 

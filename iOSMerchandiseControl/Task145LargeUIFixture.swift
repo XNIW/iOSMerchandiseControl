@@ -380,7 +380,14 @@ final class Task145LargeUITransport {
             for row in rows { allPrices[row.id] = row }
         }
         for row in extraPrices { allPrices[row.id] = row }
-        let orderedPrices = allPrices.values.sorted { $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased() }
+        // Una sola conversione per ogni UUID distinto. La chiave è quella
+        // del cursore e mantiene lo stesso ordinamento anche per gli inserimenti.
+        let orderedIDs = allPrices.keys.map { (id: $0, key: $0.uuidString.lowercased()) }
+            .sorted { $0.key < $1.key }
+        let orderedPrices = try orderedIDs.map { item -> RemoteInventoryProductPriceRow in
+            guard let row = allPrices[item.id] else { throw ShopSyncRecoveryContractError.invalidCheckpoint }
+            return row
+        }
         var priceAccumulator = ShopSyncRecoveryDigestAccumulator(), priceCursors: [String: Int] = [:]
         for row in orderedPrices {
             let record = try ShopSyncRecoveryRowContract.price(row, checkpoint: checkpointValue)
@@ -390,7 +397,7 @@ final class Task145LargeUITransport {
         for start in stride(from: 0, to: orderedPrices.count, by: 250) {
             let end = min(start + 250, orderedPrices.count)
             try write(JSONEncoder().encode(Array(orderedPrices[start..<end])), "prices-\(start).json")
-            if end < orderedPrices.count { priceCursors[orderedPrices[end - 1].id.uuidString.lowercased()] = end }
+            if end < orderedPrices.count { priceCursors[orderedIDs[end - 1].key] = end }
         }
         try write(JSONEncoder().encode(priceCursors), "price-cursors.json")
         let updated = try publishEvents(rows: checkpointValue, eventMaxID: eventMaxID,
