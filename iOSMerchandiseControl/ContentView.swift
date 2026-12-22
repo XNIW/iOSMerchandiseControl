@@ -944,7 +944,7 @@ private struct AppSyncRootHost<Content: View>: View {
                 #endif
                 await refreshShopContextAndResumeSync()
                 #if DEBUG
-                Task144LocalAvailabilityRootFixture.current?.rootBootstrapCompleted()
+                Task144LocalAvailabilityRootFixture.current?.rootBootstrapCompleted(generation: t10PresentationGenerationID)
                 #endif
             }
             .onChange(of: scenePhase) { _, phase in

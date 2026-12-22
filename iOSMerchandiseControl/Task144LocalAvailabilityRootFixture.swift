@@ -1228,7 +1228,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             transport.performance?.onRecoveryHeld = { [weak self] in self?.facts.insert("task145.perf.actual-recovery-request-held") }
             // Seed is outside every measured process; never hold seed transport.
             transport.performance?.holdNextProducts = Task145PerformanceConfiguration.measures && Task145PerformanceConfiguration.recovery
-            if Task145PerformanceConfiguration.measures, controller.activeManifest != nil {
+            if Task145PerformanceConfiguration.measures, let manifest = controller.activeManifest {
+                performanceOpenedGeneration = manifest.generationID
                 if Task145PerformanceConfiguration.recovery {
                     guard let binding = AccountBindingStore().currentBinding,
                           AccountBindingStore().beginSameScopeRecovery(accountHash: binding.accountHash,
@@ -1706,8 +1707,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         NSLog("TASK146_T18_ACTION phase.%@ uptime_ns.%llu", phase, DispatchTime.now().uptimeNanoseconds)
     }
 
+    private var performanceOpenedGeneration: UUID?
+    private var performanceRootBootstrapReady = false
+
     func prepareIfNeeded() {
         guard !hasPreparationStarted else { return }
+        // Un archivio già qualificato può precedere la scoperta del negozio.
+        // Il primo bootstrap valido avvia la preparazione in entrambi gli ordini.
+        if Task145PerformanceConfiguration.measures, !performanceRootBootstrapReady { return }
         let cacheManifest = independentDomainPhase == .cache ? controller.activeManifest : nil
         let cacheContainer = controller.modelContainer
         let cacheMemoWasPresent = independentDomainPhase == .cache
@@ -1791,9 +1798,20 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     Task144RootObservation.recordCachedCatalogPhase("auth-wait-ready")
                     NSLog("TASK146_B2_COST39 phase.auth-wait-ready uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
                 }
-                if independentDomainPhase != .cache {
+                // In riapertura T20 la radice ordinaria è già montata e
+                // richiede la stessa scoperta. La preparazione verifica il
+                // negozio autorizzato nel riscontro del catalogo qualificato.
+                if independentDomainPhase != .cache && !Task145PerformanceConfiguration.measures {
                     await shopContextStore.refresh(ownerUserID: owner)
                     guard shopContextStore.context.syncAllowed else { throw URLError(.timedOut) }
+                }
+                if Task145PerformanceConfiguration.measures {
+                    guard let generation = performanceOpenedGeneration,
+                          generation == controller.activeManifest?.generationID,
+                          controller.modelContainer === cacheContainer,
+                          shopContextStore.context.syncAllowed, shopContextStore.context.selectedShop?.shopID == shop else {
+                        throw SyncStoreGenerationError.activationReadBackFailed
+                    }
                 }
                 if independentDomainPhase == .cache {
                     guard let cacheManifest, controller.activeManifest == cacheManifest,
@@ -2195,7 +2213,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }
 
-    func rootBootstrapCompleted() {
+    func rootBootstrapCompleted(generation: UUID?) {
+        if Task145PerformanceConfiguration.measures {
+            guard !Task.isCancelled, let generation, generation == performanceOpenedGeneration,
+                  generation == controller.activeManifest?.generationID else { return }
+            performanceRootBootstrapReady = true
+            prepareIfNeeded()
+            return
+        }
         if emptyBootstrap { emptyBootstrapCompleted = true }
         startIfNeeded()
     }
