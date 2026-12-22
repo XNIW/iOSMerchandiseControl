@@ -669,11 +669,24 @@ struct ContentView: View {
         let retained: Bool
         let controller: SyncStoreGenerationController
         let shop: ShopContextStore
-        let access: LocalBusinessAccessGate
+        // Retain the gate for this view's lifetime. Equality reads only the
+        // immutable identity captured on the main actor during construction.
+        private let access: LocalBusinessAccessGate
+        private let accessID: ObjectIdentifier
+
+        init(preparing: Bool, retained: Bool, controller: SyncStoreGenerationController,
+             shop: ShopContextStore, access: LocalBusinessAccessGate) {
+            self.preparing = preparing
+            self.retained = retained
+            self.controller = controller
+            self.shop = shop
+            self.access = access
+            self.accessID = ObjectIdentifier(access)
+        }
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.preparing == rhs.preparing && lhs.retained == rhs.retained
-                && lhs.controller === rhs.controller && lhs.shop === rhs.shop && lhs.access === rhs.access
+                && lhs.controller === rhs.controller && lhs.shop === rhs.shop && lhs.accessID == rhs.accessID
         }
 
         var body: some View {

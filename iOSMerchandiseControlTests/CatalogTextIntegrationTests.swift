@@ -532,6 +532,45 @@ final class CatalogTextIntegrationTests: XCTestCase {
         XCTAssertEqual(try context.fetch(FetchDescriptor<LocalPendingChange>()).map(\.changeID), [change.changeID])
     }
 
+    func testMobileCatalogPreviewRejectsStaleOrUnscopedRows() async throws {
+        let owner = UUID(), shop = UUID(), product = UUID()
+        let scope = CatalogPreview.Scope(owner: owner, shop: shop, device: "test",
+            generation: UUID(), stamp: "one", revision: 1)
+        let query = try CatalogPreview.Query(scope: scope, text: "", exact: "000041", after: nil)
+        let body = Data("""
+        {"contract_version":1,"principal_id":"\(owner)","shop_id":"\(shop)","next":null,
+         "rows":[{"id":"\(product)","barcode":"000041","product_name":"茶具","retail_price":9.99,
+                  "updated_at":"2026-01-01T00:00:00Z"}]}
+        """.utf8)
+        let page = try CatalogPreview.decode(body, scope: scope, query: query)
+        XCTAssertEqual(page.rows.first?.id, product)
+        XCTAssertEqual(page.rows.first?.retail_price, Decimal(string: "9.99"))
+        for original in ["000041", owner.uuidString, shop.uuidString] {
+            let other = original == "000041" ? "41" : UUID().uuidString
+            let altered = String(decoding: body, as: UTF8.self).replacingOccurrences(of: original, with: other)
+            XCTAssertThrowsError(try CatalogPreview.decode(Data(altered.utf8), scope: scope, query: query))
+        }
+        let queryTooLong = String(repeating: "茶", count: 342)
+        XCTAssertThrowsError(try CatalogPreview.Query(scope: scope, text: queryTooLong, exact: nil, after: nil))
+        final class State: Sendable {
+            @MainActor var revision = 1
+        }
+        let state = State()
+        do {
+            _ = try await CatalogPreview.read(scope: scope, query: query, current: { state.revision == 1 }) {
+                await MainActor.run { state.revision = 3 }
+                return body
+            }
+            XCTFail("La risposta precedente è stata pubblicata")
+        } catch is CancellationError {}
+        do {
+            _ = try await CatalogPreview.read(scope: scope, query: query, current: { true }) {
+                throw AutomaticSyncFailure.http(status: 403)
+            }
+            XCTFail("Il rifiuto non equivale a un catalogo vuoto")
+        } catch CatalogPreview.Issue.denied {}
+    }
+
     func testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity() throws {
         try assertNumericSearch(in: makeContext())
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -546,6 +585,81 @@ final class CatalogTextIntegrationTests: XCTestCase {
     }
 
     private func assertNumericSearch(in context: ModelContext) throws {
+        let supplier = Supplier(name: "Terra 876")
+        let category = ProductCategory(name: "茶具 765")
+        context.insert(supplier)
+        context.insert(category)
+        for i in (1...41).reversed() {
+            context.insert(Product(barcode: String(format: "%06d", i),
+                itemNumber: i == 41 ? "LOT-99" : nil,
+                productName: i == 41 ? "CAFE\u{301} 70%_X" : "Prodotto",
+                secondProductName: i == 41 ? "青柠" : nil,
+                supplier: i == 41 ? supplier : nil, category: i == 41 ? category : nil))
+        }
+        try context.save()
+        let page = try context.fetch(CatalogWindow().descriptor)
+        XCTAssertEqual(page.count, 21, "20 visibili e una sentinella")
+        let first = try CatalogWindow().search(in: context, filter: .init(""))
+        XCTAssertEqual(first.codes, (1...20).map { String(format: "%06d", $0) })
+        XCTAssertTrue(first.hasNext)
+        XCTAssertEqual(first.total, 41)
+        let second = try CatalogWindow(offset: 20).search(in: context, filter: .init(""))
+        XCTAssertEqual(try second.resolve(in: context).map(\.barcode), (21...40).map { String(format: "%06d", $0) })
+        XCTAssertTrue(second.hasNext)
+        XCTAssertEqual(second.read, 21)
+        let last = try CatalogWindow(offset: 40).search(in: context, filter: .init(""))
+        XCTAssertEqual(last.codes, ["000041"])
+        XCTAssertFalse(last.hasNext)
+        let anchored = try CatalogWindow().search(in: context, filter: .init(""), anchor: Data("000041".utf8))
+        XCTAssertTrue(anchored.codes.contains("000041"))
+        for term in ["Prodotto", "000"] {
+            let restored = try CatalogWindow().search(in: context, filter: .init(term), anchor: Data("000039".utf8))
+            XCTAssertTrue(restored.codes.contains("000039"), term)
+            XCTAssertLessThanOrEqual(restored.codes.count, 20)
+        }
+        for query in ["  café ", "青柠", "lot-99", "Terra", "茶具", "%", "_", "876", "765"] {
+            let result = try CatalogWindow().search(in: context, filter: .init(query))
+            XCTAssertEqual(result.codes, ["000041"], query)
+        }
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init("cafe")).codes, [])
+        for term in ["TERRA", "茶具", "café", "%_"] {
+            let result = try CatalogWindow().search(in: context, filter: .init(term))
+            XCTAssertEqual(result.codes, ["000041"], term)
+            XCTAssertLessThan(result.read, 41, term)
+        }
+        let none = try CatalogWindow().search(in: context, filter: .init("Prodotto", allowed: []))
+        XCTAssertEqual(none.codes, [])
+        XCTAssertEqual(none.read, 0)
+        XCTAssertEqual(none.total, 0)
+        let short = CatalogWindow.Filter("00004", exact: Data("00004".utf8))
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: short).codes, [])
+        let full = CatalogWindow.Filter("000041", exact: Data("000041".utf8))
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: full).codes, ["000041"])
+        var window = CatalogWindow()
+        for _ in 1...8 { window.forward() }
+        XCTAssertEqual(window.limit, 100)
+        XCTAssertEqual(window.offset, 80)
+        window.backward()
+        XCTAssertEqual(window.offset, 60)
+        let composed = Product(barcode: "é")
+        context.insert(composed)
+        try context.save()
+        XCTAssertNil(try CatalogLocalReader.exact("e\u{301}", in: context))
+        XCTAssertEqual(try CatalogLocalReader.exact("é", in: context)?.persistentModelID, composed.persistentModelID)
+        XCTAssertEqual(try CatalogLocalReader.exact("000041", in: context)?.barcode, "000041")
+        XCTAssertNil(try CatalogLocalReader.exact("41", in: context))
+        let scan = CatalogLocalReader.Scan(scope: .init(context, owner: nil))
+        var checks = 0
+        let invalidated = CatalogLocalReader.lookup("000041", in: context, scan: scan,
+            current: { checks += 1; return checks == 1 }, canWrite: { true })
+        guard case .superseded = invalidated else { return XCTFail("La lettura ritirata deve essere scartata") }
+        let missing = CatalogLocalReader.lookup("41", in: context, scan: scan,
+            current: { true }, canWrite: { true })
+        guard case .verificationRequired = missing else { return XCTFail("La copia non è qualificata") }
+        for query in ["876", "765"] {
+            let descriptor = try XCTUnwrap(DatabaseView.searchCandidates(for: query))
+            XCTAssertEqual(try context.fetch(descriptor).map(\.barcode), ["000041"], query)
+        }
         XCTAssertNil(DatabaseView.searchCandidates(for: "Test 45"))
         XCTAssertNil(DatabaseView.searchCandidates(for: "１２３"))
         let rows = [
@@ -569,6 +683,10 @@ final class CatalogTextIntegrationTests: XCTestCase {
                 .contains(where: { $0?.contains("456") == true })
         }
         XCTAssertEqual(candidates.count, 1_004)
+        let broad = try CatalogWindow().search(in: context, filter: .init("456"))
+        XCTAssertEqual(broad.codes, candidates.prefix(20).map(\.barcode))
+        XCTAssertEqual(broad.total, 1_004)
+        XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init("Z10999")).codes, ["Z10999"])
         XCTAssertEqual(candidates.map(\.databaseRowID), expected.map(\.databaseRowID))
         let anchor = candidates[999].databaseRowID
         let offsets = IndexSet(integer: 999)

@@ -753,6 +753,10 @@
 "database.row.supplier" = "Supplier: %@";
 "database.row.category" = "Category: %@";
 "database.no_file_to_share" = "No file to share.";
+"catalog.scan.create" = "Create product";
+"catalog.scan.offline" = "Code missing from the offline copy. Add it and sync when connected?";
+"catalog.scan.verify" = "This code needs online verification.";
+"catalog.scan.failed" = "Could not read the catalog. Try again.";
 "database.scanner_title" = "Product scanner";
 "database.export.title" = "Export products";
 "database.export.message" = "Choose what to share as an Excel file.";
@@ -1992,3 +1996,9 @@
 "pos.notice.notFound" = "Sale unavailable.";
 "pos.notice.repositioned" = "Position updated: the record is outside the reloaded list limit.";
 "pos.notice.cacheLimit" = "The list memory limit was reached. Choose a shorter period.";
+"catalog.partial" = "Partial catalog · Read only";
+"catalog.unavailable" = "Connect to update the catalog";
+"catalog.denied" = "Access unavailable. Check your account and permissions.";
+"catalog.verifying" = "Checking online";
+"catalog.no_match" = "No matching products";
+"catalog.updated" = "Last updated";

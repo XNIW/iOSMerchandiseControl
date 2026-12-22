@@ -190,6 +190,8 @@ struct iOSMerchandiseControlApp: App {
             .modifier(LocalWorkbookImportHost(preparation: workbookPreparation, session: excelSession,
                 activityCenter: foregroundActivityCenter))
             .modifier(POSReadPresentationHost(auth: supabaseAuthViewModel, remote: supabaseTransportClient))
+            .environment(\.catalogTransport, supabaseTransportClient)
+            .environment(\.catalogAuthorization, shopDeviceRegistrationService)
             .environmentObject(supabaseAuthViewModel)
             .environment(\.foregroundCloudWorkflowActivityCenter, foregroundActivityCenter)
             .task { storeBootstrap.startIfNeeded() }

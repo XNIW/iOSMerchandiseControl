@@ -752,6 +752,10 @@
 "database.row.supplier" = "Fornitore: %@";
 "database.row.category" = "Categoria: %@";
 "database.no_file_to_share" = "Nessun file da condividere.";
+"catalog.scan.create" = "Crea prodotto";
+"catalog.scan.offline" = "Codice assente dalla copia offline. Vuoi aggiungerlo e sincronizzarlo alla riconnessione?";
+"catalog.scan.verify" = "Il codice richiede una verifica online.";
+"catalog.scan.failed" = "Lettura del catalogo non riuscita. Riprova.";
 "database.scanner_title" = "Scanner prodotti";
 "database.export.title" = "Esporta prodotti";
 "database.export.message" = "Scegli cosa condividere come file Excel.";
@@ -1991,3 +1995,9 @@
 "pos.notice.notFound" = "Vendita non disponibile.";
 "pos.notice.repositioned" = "Posizione aggiornata: il record non è nella catena ricaricata entro il limite.";
 "pos.notice.cacheLimit" = "Limite memoria della lista raggiunto. Scegli un periodo più breve.";
+"catalog.partial" = "Catalogo parziale · Sola lettura";
+"catalog.unavailable" = "Connessione necessaria per aggiornare il catalogo";
+"catalog.denied" = "Accesso non disponibile. Verifica account e permessi.";
+"catalog.verifying" = "Verifica online in corso";
+"catalog.no_match" = "Nessun prodotto corrispondente";
+"catalog.updated" = "Ultimo aggiornamento";

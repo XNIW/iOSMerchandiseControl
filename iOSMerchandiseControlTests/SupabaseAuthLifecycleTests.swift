@@ -555,6 +555,26 @@ final class SupabaseAuthLifecycleTests: XCTestCase {
         XCTAssertEqual(cached.checkedAt, revoked.checkedAt)
     }
 
+    func testCatalogDeviceStatusDenialDoesNotFallbackToOffline() async throws {
+        for (status, data, expected) in [(403, #"{"code":"42501","message":"permission denied"}"#, "blocked"),
+                                         (403, "Forbidden", "blocked"),
+                                         (401, #"{"code":"PGRST301","message":"expired"}"#, "unauthorized")] {
+            let fixture = try AuthLifecycleFixture()
+            _ = try await fixture.provider.client.auth.session
+            let scope = try makeDeviceStatusStandardSelection(owner: fixture.original.user.id)
+            defer { scope.restore(); fixture.transport.releaseDeviceStatus() }
+            let service = ShopDeviceRegistrationService(clientProvider: fixture.provider)
+            let first = Task { await service.currentOwnerDeviceStatus(reason: "catalog_preview", force: true) }
+            await fulfillment(of: [fixture.transport.deviceStatusStarted], timeout: 3)
+            fixture.transport.rejectDeviceStatus(status: status, data: Data(data.utf8))
+            let result = await first.value
+            XCTAssertFalse(result.canWrite)
+            XCTAssertEqual(result.status, expected)
+            XCTAssertEqual(SelectedShopStore().hasConfirmedDeviceDenial(accountHash: scope.accountHash,
+                shopID: scope.shopID, deviceIdentityHash: scope.deviceHash), status == 403)
+        }
+    }
+
     func testCachedActiveDeviceStatusCannotOverrideExternalRevocationAndFreshAdmissionCanRestore() async throws {
         let fixture = try AuthLifecycleFixture()
         _ = try await fixture.provider.client.auth.session
@@ -1944,6 +1964,10 @@ nonisolated private final class AuthLifecycleTransport: @unchecked Sendable {
     }
     func holdNextDeviceStatus(active: Bool, entered: XCTestExpectation) {
         lock.withLock { nextDeviceStatusHold = (active, entered) }
+    }
+    func rejectDeviceStatus(status: Int, data: Data) {
+        let request = lock.withLock { let value = heldDeviceStatus; heldDeviceStatus = nil; return value }
+        request?.respond(status: status, data: data)
     }
     func releaseDeviceStatus() {
         let (request, active) = lock.withLock { let value = heldDeviceStatus; heldDeviceStatus = nil; return (value, heldDeviceStatusActive) }

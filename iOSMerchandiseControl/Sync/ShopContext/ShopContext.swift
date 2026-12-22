@@ -348,6 +348,16 @@ nonisolated final class SelectedShopStore: @unchecked Sendable {
         case "active" where snapshot.canWrite: denied = false
         default: return false // Expiry, refresh and network failure do not revoke local access.
         }
+        return setDeviceDenial(denied, ownerUserID: ownerUserID, shopID: shopID, deviceIdentityHash: deviceIdentityHash)
+    }
+
+    func blockCatalogAccess(owner: UUID, shop: UUID, device: String) {
+        _ = setDeviceDenial(true, ownerUserID: owner, shopID: shop,
+                            deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device))
+    }
+
+    private func setDeviceDenial(_ denied: Bool, ownerUserID: UUID, shopID: UUID,
+                                 deviceIdentityHash: String) -> Bool {
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
         let key = localDeviceDenialKey(accountHash: accountHash, shopID: shopID,
             deviceIdentityHash: deviceIdentityHash)
@@ -524,7 +534,7 @@ nonisolated private struct MobileLinkedShopRPCRow: Decodable, Sendable {
         let name = container.decodeOptionalString(aliases: ["name", "shop_name", "shopName", "display_name"])
             ?? code
             ?? shopID.uuidString.lowercased()
-        let role = container.decodeOptionalString(aliases: ["role", "member_role", "access_role"]) ?? "member"
+        let role = container.decodeOptionalString(aliases: ["role_key", "role", "member_role", "access_role"]) ?? "member"
         let status = container.decodeOptionalString(aliases: ["status", "shop_status", "mapping_state"]) ?? "active"
         let selectable = container.decodeOptionalBool(aliases: ["selectable", "can_select", "canSelect"])
             ?? !["revoked", "suspended", "disabled", "inactive"].contains(status.lowercased())
@@ -652,6 +662,21 @@ final class ShopContextStore: ObservableObject {
         self.accountBindingStore = accountBindingStore
         self.now = now
         self.context = .legacy
+    }
+
+    /// A preview refusal is authoritative for the dispatched owner, device and selection only.
+    func rejectCatalogAccess(_ scope: CatalogPreview.Scope) {
+        let hash = AccountBindingStore.accountHash(for: scope.owner)
+        guard selectedStore.selectedShop(accountHash: hash)?.shopID == scope.shop,
+              selectedStore.readSelectionStamp(accountHash: hash) == scope.stamp,
+              selectedStore.localAuthorizationRevision == scope.revision,
+              DeviceInstallIDStore().lastKnownDeviceInstallID == scope.device else { return }
+        refreshGeneration &+= 1
+        transientDiscoveryRetry = nil
+        inFlightDiscoveryRetry = nil
+        selectedStore.blockCatalogAccess(owner: scope.owner, shop: scope.shop, device: scope.device)
+        _ = selectedStore.clear(accountHash: hash)
+        context = .blocked(accountHash: hash, message: L("catalog.denied"))
     }
 
     func refresh(ownerUserID: UUID?) async {

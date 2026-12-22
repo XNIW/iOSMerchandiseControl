@@ -1853,9 +1853,26 @@ struct DatabaseView: View {
     @EnvironmentObject private var storefrontAuthoringStore: StorefrontAuthoringStore
     @AppStorage("appLanguage") private var appLanguage: String = "system"
 
-    // Tutti i prodotti dal database, ordinati per barcode
-    @Query(sort: \Product.barcode, order: .forward)
-    private var products: [Product]
+    @Query(CatalogWindow().descriptor) private var firstCatalogRows: [Product]
+    @State private var catalogWindow = CatalogWindow()
+    @State private var catalogRevision: UInt64 = 0
+    @State private var catalogPage: DisplayedPage?
+    @State private var catalogReadError: PageRequest?
+
+    private struct PageRequest: Equatable {
+        let scope: CatalogLocalReader.Scope
+        let filter: CatalogWindow.Filter
+        let revision: UInt64
+        let window: CatalogWindow
+        let presentation: String?
+    }
+
+    private struct DisplayedPage {
+        let request: PageRequest
+        let rows: [Product]
+        let next: Bool
+        let total: Int?
+    }
 
     @Query(sort: \Supplier.name, order: .forward)
     private var suppliers: [Supplier]
@@ -1880,8 +1897,16 @@ struct DatabaseView: View {
     @State private var mountedPresentationID: String?
     @State private var editorRestorationAttemptedPresentationID: String?
     @State private var productScrollAnchor: Data?
+    @State private var restoringBarcodeFilter: String?
+    @State private var restoringStorefrontFilter: StorefrontListFilter?
+    @State private var restoredAnchor: Data?
+    @State private var exactPreviewCode: Data?
     
-    @State private var showScanner = false
+    @State private var cameraScan: CatalogLocalReader.Scan?
+    private var showScanner: Bool { cameraScan != nil }
+    @State private var catalogScan: CatalogLocalReader.Scan?
+    @State private var scanNotice: CatalogLocalReader.Notice?
+    @State private var onlineScan: CatalogLocalReader.Notice?
     @State private var scannerFallbackFocusTask: Task<Void, Never>?
     @State private var pendingBarcodeForNewProduct: String? = nil
     @State private var productsPendingDeletion: [Product] = []
@@ -3578,38 +3603,6 @@ struct DatabaseView: View {
         }
     }
 
-    // filtro in memoria sui prodotti, come facevi in Compose
-    private var filteredProducts: [Product] {
-        filteredProducts(from: products)
-    }
-
-    private func filteredProducts(from products: [Product]) -> [Product] {
-        let trimmed = barcodeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        let textFiltered: [Product]
-        if trimmed.isEmpty {
-            textFiltered = products
-        } else {
-            let lower = trimmed.lowercased()
-            textFiltered = products.filter { product in
-            if product.barcode.lowercased().contains(lower) { return true }
-            if let item = product.itemNumber?.lowercased(), item.contains(lower) { return true }
-            if let name = product.productName?.lowercased(), name.contains(lower) { return true }
-            if let second = product.secondProductName?.lowercased(), second.contains(lower) { return true }
-            return false
-            }
-        }
-        #if DEBUG
-        if storefrontFilter == .all { Task144RootObservation.performanceQueryResult(query: trimmed, count: textFiltered.count) }
-        #endif
-        guard storefrontFilter != .all else { return textFiltered }
-        let allowed = storefrontFilter == .conflict
-            ? storefrontAuthoringStore.conflictedProductIDs
-            : storefrontAuthoringStore.filteredProductIDs
-        return textFiltered.filter { product in
-            product.remoteID.map(allowed.contains) ?? false
-        }
-    }
-
     private var filteredSuppliers: [Supplier] {
         let trimmed = namedEntityFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return suppliers }
@@ -3624,20 +3617,13 @@ struct DatabaseView: View {
         return categories.filter { entityNameMatches($0.name, filter: trimmed) }
     }
 
-    private var supplierProductCounts: [PersistentIdentifier: Int] {
-        products.reduce(into: [:]) { counts, product in
-            if let supplierID = product.supplier?.persistentModelID {
-                counts[supplierID, default: 0] += 1
-            }
-        }
-    }
-
-    private var categoryProductCounts: [PersistentIdentifier: Int] {
-        products.reduce(into: [:]) { counts, product in
-            if let categoryID = product.category?.persistentModelID {
-                counts[categoryID, default: 0] += 1
-            }
-        }
+    /// I conteggi e la riassegnazione riguardano il negozio intero. La query
+    /// esiste solo nelle schede delle anagrafiche e nel loro editor.
+    private struct LinkedProducts<Content: View>: View {
+        @Query(sort: \Product.barcode) private var all: [Product]
+        let content: ([Product]) -> Content
+        init(@ViewBuilder content: @escaping ([Product]) -> Content) { self.content = content }
+        var body: some View { content(all) }
     }
 
     private var resolvedLanguageCode: String {
@@ -3735,7 +3721,9 @@ struct DatabaseView: View {
 
                 if selectedDatabaseSection == .products {
                     Button {
-                        showScanner = true
+                        guard isCurrentModelGeneration, localReadIsAllowed(.catalog) else { return }
+                        catalogScan = nil
+                        cameraScan = .init(scope: .init(context, owner: currentPendingOwnerUserID))
                     } label: {
                         Label(L("database.action.scan"), systemImage: "camera.viewfinder")
                             .labelStyle(.iconOnly)
@@ -3824,94 +3812,156 @@ struct DatabaseView: View {
     @ViewBuilder
     private var databaseContent: some View {
         if isFirstSnapshotPreparing {
-            ContentUnavailableView {
-                Label(L("database.first_snapshot.preparing"), systemImage: "arrow.triangle.2.circlepath")
-                    .accessibilityIdentifier("task144.database.first-snapshot-preparing")
-            } description: {
-                Text(L("database.first_snapshot.detail"))
-            }
+            CatalogPreviewView(transfer: { position in
+                guard isCurrentModelGeneration, isFirstSnapshotPreparing else { return }
+                localPresentation?.rememberCatalogPosition(position, presentationID: mountedPresentationID)
+            })
         } else { switch selectedDatabaseSection {
         case .products:
             productsContent
         case .suppliers:
-            suppliersContent
+            LinkedProducts { suppliersContent(products: $0) }
         case .categories:
-            categoriesContent
+            LinkedProducts { categoriesContent(products: $0) }
         } }
+    }
+
+    private var pageRequest: PageRequest {
+        let allowed: Set<UUID>? = switch storefrontFilter {
+        case .all: nil
+        case .conflict: storefrontAuthoringStore.conflictedProductIDs
+        default: storefrontAuthoringStore.filteredProductIDs
+        }
+        return PageRequest(scope: .init(context, owner: currentPendingOwnerUserID),
+                           filter: .init(barcodeFilter, allowed: allowed, exact: exactPreviewCode),
+                           revision: catalogRevision, window: catalogWindow,
+                           presentation: generationController.presentationID)
+    }
+
+    private func invalidateCatalog(reset: Bool) {
+        catalogRevision &+= 1
+        catalogReadError = nil
+        if reset {
+            productScrollAnchor = nil
+            restoredAnchor = nil
+            catalogWindow = CatalogWindow()
+            catalogPage = nil
+        }
     }
 
     @ViewBuilder
     private var productsContent: some View {
-        if let descriptor = Self.searchCandidates(for: barcodeFilter) {
-            ProductSearchCandidates(descriptor: descriptor) { candidates in
-                // Se la ricerca è vuota, distinguere il catalogo vuoto dal
-                // filtro senza risultati sulla stessa query completa di prima.
-                productResults(candidates.isEmpty ? products : candidates)
+        let request = pageRequest
+        Group {
+            if catalogReadError == request {
+                Button(L("catalog.scan.failed")) { invalidateCatalog(reset: false) }
+            } else if request.filter.unrestricted && request.window == CatalogWindow() {
+                productResults(firstPage(request))
+            } else if let page = catalogPage, page.request.filter == request.filter,
+                      page.request.presentation == request.presentation, page.request.scope == request.scope {
+                productResults(page)
+            } else {
+                ProgressView()
             }
-        } else {
-            productResults(products)
+        }
+        .task(id: request) { await updateCatalog(request) }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+            .compactMap(Self.savedCatalogContainer).receive(on: DispatchQueue.main)) { changed in
+            if changed == ObjectIdentifier(context.container) { invalidateCatalog(reset: false) }
         }
     }
 
-    /// La ricerca originaria usa lowercased e sottostringa su quattro campi.
+    nonisolated private static func savedCatalogContainer(_ note: Notification) -> ObjectIdentifier? {
+        (note.object as? ModelContext).map { ObjectIdentifier($0.container) }
+    }
+
+    private func firstPage(_ request: PageRequest) -> DisplayedPage {
+        let rows = firstCatalogRows
+        let hasNext = rows.count > CatalogWindow.step
+        var total: Int? = hasNext ? nil : rows.count
+        #if DEBUG
+        if hasNext, Task145PerformanceConfiguration.measures {
+            total = try? context.fetchCount(FetchDescriptor<Product>())
+        }
+        #endif
+        return DisplayedPage(request: request, rows: Array(rows.prefix(CatalogWindow.step)),
+                             next: hasNext, total: total)
+    }
+
+    private func updateCatalog(_ request: PageRequest) async {
+        let prior = catalogPage
+        let restore = prior == nil || prior?.request.revision != request.revision
+            || prior?.request.scope != request.scope
+        let anchor = restoredAnchor ?? (restore ? productScrollAnchor : nil)
+        if request.filter.unrestricted && request.window == CatalogWindow() && anchor == nil { return }
+        if prior?.request == request && restoredAnchor == nil { return }
+        func current() -> Bool {
+            guard !Task.isCancelled && isCurrentModelGeneration else { return false }
+            // Anche una revoca avvenuta prima della notifica della vista annulla la pubblicazione.
+            if request.scope != pageRequest.scope {
+                if request.revision == catalogRevision { invalidateCatalog(reset: false) }
+                return false
+            }
+            return request == pageRequest && localReadIsAllowed(.catalog)
+        }
+        do {
+            if request.filter.exact == nil && !request.filter.term.isEmpty && prior?.request.filter.term != request.filter.term {
+                try await Task.sleep(for: .milliseconds(75))
+            }
+            guard current() else { return }
+            let page = try await request.window.read(container: context.container, filter: request.filter,
+                                                      anchor: anchor)
+            guard current() else { return }
+            if page.codes.isEmpty && request.window.offset > 0 {
+                restoredAnchor = nil
+                productScrollAnchor = nil
+                catalogWindow.offset = max(0, (page.total ?? request.window.offset) - request.window.limit)
+                return
+            }
+            let resolved = try page.resolve(in: context)
+            guard current() else { return }
+            guard resolved.allSatisfy(request.filter.includes) else { throw CatalogWindow.Issue.changed }
+            restoredAnchor = nil
+            if let anchor, resolved.contains(where: { $0.databaseRowID == anchor }) { productScrollAnchor = anchor }
+            catalogWindow = page.window
+            catalogPage = DisplayedPage(request: pageRequest, rows: resolved, next: page.hasNext, total: page.total)
+        } catch {
+            if current() { catalogReadError = request }
+        }
+    }
+
+    /// La ricerca per sottostringa copre anche fornitore e categoria.
     /// Una sequenza di cifre ASCII rimane invariata dopo la conversione in minuscolo.
-    /// Conserviamo tutti i candidati, poi riapplichiamo il filtro originale.
-    static func searchCandidates(for query: String) -> FetchDescriptor<Product>? {
+    /// La verifica letterale dell'intero termine segue la preselezione.
+    nonisolated static func searchCandidates(for query: String) -> FetchDescriptor<Product>? {
         let fragments = query.utf8.split { !(48...57).contains($0) }
         guard let digits = fragments.max(by: { $0.count < $1.count }), digits.count >= 3 else { return nil }
         let fragment = String(decoding: digits, as: UTF8.self)
-        // Comporre i nodi separatamente evita di risolvere insieme le
-        // tre catene opzionali, mantenendo un solo predicato SwiftData.
-        let predicate = Predicate<Product> { product in
-            let needle = PredicateExpressions.Value<String>(fragment)
-            let barcode = PredicateExpressions.build_contains(
-                PredicateExpressions.build_KeyPath(root: product, keyPath: \Product.barcode), needle)
-            func matches(_ key: KeyPath<Product, String?> & Sendable) -> some StandardPredicateExpression<Bool> {
-                let field = PredicateExpressions.build_KeyPath(root: product, keyPath: key)
-                let match = PredicateExpressions.build_flatMap(field) {
-                    PredicateExpressions.build_contains($0, needle)
-                }
-                return PredicateExpressions.build_Equal(lhs: match, rhs: PredicateExpressions.Value<Bool?>(true))
-            }
-            let codes = PredicateExpressions.build_Disjunction(lhs: barcode, rhs: matches(\Product.itemNumber))
-            let names = PredicateExpressions.build_Disjunction(
-                lhs: matches(\Product.productName), rhs: matches(\Product.secondProductName))
-            return PredicateExpressions.build_Disjunction(lhs: codes, rhs: names)
-        }
-        return FetchDescriptor(predicate: predicate, sortBy: [SortDescriptor(\Product.barcode)])
-    }
-
-    private struct ProductSearchCandidates<Content: View>: View {
-        @Query private var candidates: [Product]
-        let content: ([Product]) -> Content
-
-        init(descriptor: FetchDescriptor<Product>, @ViewBuilder content: @escaping ([Product]) -> Content) {
-            _candidates = Query(descriptor)
-            self.content = content
-        }
-
-        var body: some View { content(candidates) }
+        return CatalogWindow.candidates(fragment)
     }
 
     @ViewBuilder
-    private func productResults(_ load: @autoclosure () -> [Product]) -> some View {
+    private func productResults(_ value: @autoclosure () -> DisplayedPage) -> some View {
         #if DEBUG
         let _ = Task144RootObservation.recordCachedCatalogRowStage("products-query-entry")
         #endif
-        let currentProducts = load()
-        let visibleProducts: [Product] = currentProducts.isEmpty ? [] : filteredProducts(from: currentProducts)
+        let page = value()
+        let visibleProducts = page.rows
+        #if DEBUG
+        let _ = recordCatalogTotal(page)
+        #endif
         #if DEBUG
         let _ = Task144RootObservation.recordCachedCatalogRowStage(visibleProducts.isEmpty
             ? "products-query-returned-empty" : "products-query-returned-visible-products")
         #endif
-        if currentProducts.isEmpty {
+        if visibleProducts.isEmpty && firstCatalogRows.isEmpty {
             databaseEmptyState
                 .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.title")),
-                    validate: b6ExactEmptyQueryIsCurrent)
+                    validate: { b6ExactEmptyQueryIsCurrent(page) })
         } else if visibleProducts.isEmpty {
             filteredProductsEmptyState
                 .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.filtered_title")),
-                    validate: b6ExactEmptyQueryIsCurrent)
+                    validate: { b6ExactEmptyQueryIsCurrent(page) })
         } else {
             let rowImageScope = imageScope
             let rowStorefrontScope = storefrontScope
@@ -3966,9 +4016,15 @@ struct DatabaseView: View {
                             facts: product.productName ?? "", validate: { productToEdit == nil })
                     }
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .onAppear {
+                        guard page.request == pageRequest, page.next, visibleProducts.count >= 5,
+                              product.databaseRowID == visibleProducts[visibleProducts.count - 5].databaseRowID else { return }
+                        catalogPage = page
+                        catalogWindow.forward()
+                    }
                 }
                 .onDelete { offsets in
-                    deleteProducts(at: offsets, displayed: visibleProducts)
+                    deleteProducts(at: offsets, page: page)
                 }
                 if storefrontFilter != .all,
                    storefrontFilter != .conflict,
@@ -3990,25 +4046,41 @@ struct DatabaseView: View {
             .contentMargins(.top, 6, for: .scrollContent)
             .contentMargins(.bottom, 12, for: .scrollContent)
             .scrollPosition(id: $productScrollAnchor)
+            .onChange(of: productScrollAnchor) { _, anchor in
+                guard let anchor, page.request == pageRequest, catalogWindow.offset > 0,
+                      visibleProducts.prefix(5).contains(where: { $0.databaseRowID == anchor }) else { return }
+                catalogWindow.backward()
+            }
         }
     }
 
-    private func b6ExactEmptyQueryIsCurrent() -> Bool {
+    #if DEBUG
+    private func recordCatalogTotal(_ page: DisplayedPage) {
+        guard page.request == pageRequest, storefrontFilter == .all, let count = page.total else { return }
+        Task144RootObservation.performanceQueryResult(query: barcodeFilter.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                      count: count)
+    }
+    #endif
+
+    private func b6ExactEmptyQueryIsCurrent(_ page: DisplayedPage) -> Bool {
         // Existing @Query/filter output only. Never fetch or refresh to manufacture absence.
         !isFirstSnapshotPreparing && selectedDatabaseSection == .products && storefrontFilter == .all
-            && !barcodeFilter.isEmpty && filteredProducts.isEmpty && isCurrentModelGeneration
+            && !barcodeFilter.isEmpty && page.request == pageRequest && page.rows.isEmpty
+            && page.total == 0 && isCurrentModelGeneration
             && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
                 modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
     }
 
     @ViewBuilder
-    private var suppliersContent: some View {
+    private func suppliersContent(products: [Product]) -> some View {
         if suppliers.isEmpty {
             namedEntityEmptyState(kind: .supplier, isFiltered: false)
         } else if filteredSuppliers.isEmpty {
             namedEntityEmptyState(kind: .supplier, isFiltered: true)
         } else {
-            let counts = supplierProductCounts
+            let counts = products.reduce(into: [PersistentIdentifier: Int]()) { counts, product in
+                if let id = product.supplier?.persistentModelID { counts[id, default: 0] += 1 }
+            }
             List {
                 ForEach(filteredSuppliers) { supplier in
                     DatabaseNamedEntityRow(
@@ -4029,13 +4101,15 @@ struct DatabaseView: View {
     }
 
     @ViewBuilder
-    private var categoriesContent: some View {
+    private func categoriesContent(products: [Product]) -> some View {
         if categories.isEmpty {
             namedEntityEmptyState(kind: .category, isFiltered: false)
         } else if filteredCategories.isEmpty {
             namedEntityEmptyState(kind: .category, isFiltered: true)
         } else {
-            let counts = categoryProductCounts
+            let counts = products.reduce(into: [PersistentIdentifier: Int]()) { counts, product in
+                if let id = product.category?.persistentModelID { counts[id, default: 0] += 1 }
+            }
             List {
                 ForEach(filteredCategories) { category in
                     DatabaseNamedEntityRow(
@@ -4148,7 +4222,7 @@ struct DatabaseView: View {
     private var databaseRootSurface: some View {
         ZStack {
             VStack(spacing: 0) {
-                databaseHeader
+                if !isFirstSnapshotPreparing { databaseHeader }
                 if let conflictNavigationMessage {
                     Label(conflictNavigationMessage, systemImage: "exclamationmark.triangle")
                         .font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
@@ -4161,7 +4235,7 @@ struct DatabaseView: View {
                 databaseContent
             }
             .background(Color(.systemGroupedBackground))
-            .disabled(importProgress.isRunning || isFirstSnapshotPreparing)
+            .disabled(importProgress.isRunning)
 
             if importProgress.showsOverlay {
                 importProgressOverlay
@@ -4239,7 +4313,13 @@ struct DatabaseView: View {
             }
         }
         .onChange(of: barcodeFilter) { _, value in
-            localPresentation?.update(presentationID: mountedPresentationID) { $0.barcodeFilter = value }
+            if restoringBarcodeFilter != value { exactPreviewCode = nil }
+            invalidateCatalog(reset: restoringBarcodeFilter != value)
+            restoringBarcodeFilter = nil
+            localPresentation?.update(presentationID: mountedPresentationID) {
+                $0.barcodeFilter = value
+                $0.exactBarcode = exactPreviewCode
+            }
         }
         .onChange(of: namedEntityFilter) { _, value in
             localPresentation?.update(presentationID: mountedPresentationID) { $0.namedEntityFilter = value }
@@ -4248,6 +4328,8 @@ struct DatabaseView: View {
             localPresentation?.update(presentationID: mountedPresentationID) { $0.databaseSection = String(describing: value) }
         }
         .onChange(of: storefrontFilter) { _, value in
+            invalidateCatalog(reset: restoringStorefrontFilter != value)
+            restoringStorefrontFilter = nil
             localPresentation?.update(presentationID: mountedPresentationID) { $0.storefrontFilter = value.rawValue }
         }
         .onChange(of: productScrollAnchor) { _, value in
@@ -4397,15 +4479,17 @@ struct DatabaseView: View {
         }
         .sheet(item: $namedEntityEditor) { presentation in
             AnyView(NavigationStack {
-                DatabaseNamedEntityEditorView(
-                    kind: presentation.kind,
-                    supplier: presentation.supplier,
-                    category: presentation.category,
-                    suppliers: suppliers,
-                    categories: categories,
-                    products: products,
-                    pendingOwnerUserID: currentPendingOwnerUserID
-                )
+                LinkedProducts { products in
+                    DatabaseNamedEntityEditorView(
+                        kind: presentation.kind,
+                        supplier: presentation.supplier,
+                        category: presentation.category,
+                        suppliers: suppliers,
+                        categories: categories,
+                        products: products,
+                        pendingOwnerUserID: currentPendingOwnerUserID
+                    )
+                }
             })
         }
         .sheet(isPresented: $showingExportSheet) {
@@ -4434,17 +4518,40 @@ struct DatabaseView: View {
                 )
             })
         }
-        .sheet(isPresented: $showScanner) {
+        .sheet(item: $cameraScan) { scan in
             AnyView(ScannerView(
                 title: L("database.scanner_title"),
                 fallbackActionTitle: L("scanner.action.enter_manually"),
                 onFallbackRequested: {
-                    showScanner = false
+                    guard cameraScan?.id == scan.id else { return }
+                    cameraScan = nil
                     focusSearchAfterScannerFallback()
                 }
             ) { code in
-                handleDatabaseScan(code)
+                guard cameraScan?.id == scan.id else { return }
+                cameraScan = nil
+                catalogScan = scan
+                handleDatabaseScan(code, scan: scan)
             })
+        }
+        .sheet(item: $onlineScan) { notice in
+            CatalogPreviewView(scan: notice, valid: {
+                catalogScan?.id == notice.scan.id && productToEdit == nil && !showAddSheet
+                    && isCurrentModelGeneration && localReadIsAllowed(.catalog)
+                    && notice.scan.scope == .init(context, owner: currentPendingOwnerUserID)
+            }, create: {
+                handleDatabaseScan(notice.code, scan: notice.scan, verified: true)
+            })
+        }
+        .alert(item: $scanNotice) { notice in
+            let title = Text(L("database.scanner_title"))
+            let message = Text(L(notice.message))
+            if notice.canCreate {
+                return Alert(title: title, message: message, primaryButton: .default(Text(L("catalog.scan.create"))) {
+                    handleDatabaseScan(notice.code, scan: notice.scan, confirmed: true)
+                }, secondaryButton: .cancel())
+            }
+            return Alert(title: title, message: message, dismissButton: .default(Text(L("common.ok"))))
         }
         .sheet(item: $fullImportResultPayload) { payload in
             AnyView(FullImportResultView(
@@ -4647,6 +4754,8 @@ struct DatabaseView: View {
                 modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
         ) else { return }
         if editorPresentationID == nil {
+            let values = localPresentation?.resumeCatalog(presentationID: generationController.presentationID) ?? values
+            exactPreviewCode = values.exactBarcode
             // A fully admitted root with an empty draft has no editor to attach.
             // If admission was deferred, a later retained draft can still attach.
             if values.editor == nil {
@@ -4657,9 +4766,13 @@ struct DatabaseView: View {
             selectedDatabaseSection = DatabaseSection.allCases.first {
                 String(describing: $0) == values.databaseSection
             } ?? .products
+            let filter = StorefrontListFilter(rawValue: values.storefrontFilter) ?? .all
+            if barcodeFilter != values.barcodeFilter { restoringBarcodeFilter = values.barcodeFilter }
+            if storefrontFilter != filter { restoringStorefrontFilter = filter }
+            restoredAnchor = values.productScrollAnchor
             barcodeFilter = values.barcodeFilter
             namedEntityFilter = values.namedEntityFilter
-            storefrontFilter = StorefrontListFilter(rawValue: values.storefrontFilter) ?? .all
+            storefrontFilter = filter
             productScrollAnchor = values.productScrollAnchor
             return
         }
@@ -4817,7 +4930,9 @@ struct DatabaseView: View {
         deletionValidationTask = nil
         scannerFallbackFocusTask?.cancel()
         scannerFallbackFocusTask = nil
-        showScanner = false
+        cameraScan = nil
+        catalogScan = nil
+        scanNotice = nil
         // Image capabilities can disappear during same-scope recovery while
         // the operational local editor remains explicitly authorized.
         if !isCurrentModelGeneration
@@ -4830,23 +4945,50 @@ struct DatabaseView: View {
         productForHistory = nil
     }
 
-    private func handleDatabaseScan(_ code: String) {
+    private func handleDatabaseScan(_ code: String, scan: CatalogLocalReader.Scan, confirmed: Bool = false, verified: Bool = false) {
         let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-
-        // Aggiorna filtro come feedback visivo
+        func current() -> Bool {
+            catalogScan?.id == scan.id && isCurrentModelGeneration && !isFirstSnapshotPreparing
+                && productToEdit == nil && !showAddSheet
+                && !(localPresentation?.hasRetainedEditor(presentationID: generationController.presentationID)
+                    ?? hasRetainedEditor)
+                && scan.scope == .init(context, owner: currentPendingOwnerUserID)
+                && localReadIsAllowed(.catalog)
+        }
+        guard !cleaned.isEmpty, current() else { return }
         barcodeFilter = cleaned
-
-        if let existing = products.first(where: { $0.barcode == cleaned }) {
-            // Prodotto già presente → apri edit
+        func notify(_ key: String, canCreate: Bool = false) {
+            scanNotice = .init(scan: scan, code: cleaned, message: key, canCreate: canCreate)
+        }
+        switch CatalogLocalReader.lookup(cleaned, in: context, scan: scan,
+                                         current: current, canWrite: { localWriteIsAllowed() }) {
+        case .found(let existing):
+            catalogScan = nil
             productToEdit = existing
-        } else {
-            // Nessun prodotto → crea nuovo con barcode precompilato
+        case .absentOffline where confirmed:
+            catalogScan = nil
             pendingBarcodeForNewProduct = cleaned
             showAddSheet = true
+        case .absentOffline:
+            notify("catalog.scan.offline", canCreate: true)
+        case .verificationRequired:
+            if verified, localWriteIsAllowed(), Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: context.container, ownerUserID: scan.scope.owner) {
+                catalogScan = nil
+                pendingBarcodeForNewProduct = cleaned
+                showAddSheet = true
+            } else if verified {
+                notify("catalog.scan.verify")
+            } else {
+                onlineScan = .init(scan: scan, code: cleaned, message: "catalog.scan.verify", canCreate: false)
+            }
+        case .failed:
+            notify("catalog.scan.failed")
+        case .superseded:
+            return
         }
     }
-    
+
     static func deletionTargets(at offsets: IndexSet, displayed: [Product], current: [Product]) -> [Product] {
         // Gli indici appartengono alla lista mostrata. Una pubblicazione
         // concorrente non deve mai spostare il gesto su un altro prodotto.
@@ -4859,9 +5001,16 @@ struct DatabaseView: View {
         return targets
     }
 
-    private func deleteProducts(at offsets: IndexSet, displayed: [Product]) {
-        guard isCurrentModelGeneration else { return }
-        let candidates = Self.deletionTargets(at: offsets, displayed: displayed, current: filteredProducts)
+    private func deleteProducts(at offsets: IndexSet, page: DisplayedPage) {
+        guard isCurrentModelGeneration, page.request == pageRequest, localWriteIsAllowed() else { return }
+        var current = page.rows
+        for index in offsets {
+            guard current.indices.contains(index),
+                  let item = try? CatalogLocalReader.exact(current[index].barcode, in: context),
+                  page.request.filter.includes(item) else { return }
+            current[index] = item
+        }
+        let candidates = Self.deletionTargets(at: offsets, displayed: page.rows, current: current)
         guard !candidates.isEmpty else { return }
         let remoteIDs: [UUID] = candidates.compactMap { $0.remoteID }
         if remoteIDs.isEmpty {
@@ -5325,14 +5474,12 @@ struct DatabaseView: View {
     private func resolvedSupplierName(for product: Product) -> String {
         resolvedCurrentProduct(for: product)?.supplier?.name
             ?? product.supplier?.name
-            ?? products.first(where: { $0.barcode == product.barcode })?.supplier?.name
             ?? ""
     }
 
     private func resolvedCategoryName(for product: Product) -> String {
         resolvedCurrentProduct(for: product)?.category?.name
             ?? product.category?.name
-            ?? products.first(where: { $0.barcode == product.barcode })?.category?.name
             ?? ""
     }
 
@@ -5944,6 +6091,7 @@ struct DatabaseView: View {
                 row.contains { !$0.isEmpty }
             }
             var existingProductsByBarcode: [String: ProductDraft] = [:]
+            let products = try context.fetch(FetchDescriptor<Product>(sortBy: [SortDescriptor(\Product.barcode)]))
             for product in products where existingProductsByBarcode[product.barcode] == nil {
                 existingProductsByBarcode[product.barcode] = Self.makeDraft(product)
             }

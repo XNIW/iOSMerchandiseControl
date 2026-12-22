@@ -419,6 +419,13 @@ final class ShopContextTests: XCTestCase {
         XCTAssertEqual(shops.count, 1)
         XCTAssertEqual(shops.first?.shopID, shopID)
         XCTAssertEqual(shops.first?.name, "TASK068E REHEARSAL")
+        XCTAssertEqual(shops.first?.role, "shop_owner")
+        for role in ["shop_manager", "viewer", "unknown"] {
+            let alternative = String(decoding: payload, as: UTF8.self)
+                .replacingOccurrences(of: "shop_owner", with: role)
+            let decoded = try MobileLinkedShopRPCDecoder.decode(Data(alternative.utf8))
+            XCTAssertEqual(decoded.first?.role, role)
+        }
         XCTAssertTrue(shops.first?.isValidSelection == true)
     }
 

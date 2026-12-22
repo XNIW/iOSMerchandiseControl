@@ -391,6 +391,7 @@
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testImportRejectsProhibitedTextWithoutExposingRawInvisibleValue",
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testInboundCatalogApplyCanonicalizesWithoutCreatingLocalPendingChange",
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testInboundRejectsStrictIdentityWithControl",
+        "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testMobileCatalogPreviewRejectsStaleOrUnscopedRows",
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity",
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testPendingNFDDisplayRepairPersistsScalarsAndSecondPassLeavesContextClean",
         "iOSMerchandiseControlTests/CatalogTextIntegrationTests/testPendingRepairFiltersOwnerStoreScopeBeforeApplyingLimit",
@@ -511,6 +512,7 @@
         "iOSMerchandiseControlTests/LocalPendingChangeAccumulatorTests/testTask114PostsLocalPendingChangeNotificationForActiveChange",
         "iOSMerchandiseControlTests/LocalPendingChangeAccumulatorTests/testTask115CoalescingSameLogicalKeyDoesNotCrossOwnerBoundary",
         "iOSMerchandiseControlTests/LocalPendingChangeAccumulatorTests/testTemporaryFormEditsDoNotCreatePendingWithoutConfirmedRecord",
+        "iOSMerchandiseControlTests/LocalRootConflictReviewRoutingTests/testFirstCatalogPositionSurvivesOnlyOneMatchingActivation",
         "iOSMerchandiseControlTests/LocalRootConflictReviewRoutingTests/testSameScopeGenerationCarriesRequestButDifferentAccountWithdrawsIt",
         "iOSMerchandiseControlTests/LocalRootConflictReviewRoutingTests/testSameScopeQualificationWithdrawsDraftUntilReadmittedWithoutErasingIt",
         "iOSMerchandiseControlTests/LocalRootConflictReviewRoutingTests/testStaleDismissalCannotClearNewerRequestAndDoesNotDiscardDraft",
@@ -942,6 +944,7 @@
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationBlocksColdRestoreWithFailedKeychainOrLegacyDeletion",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalRevocationReportsStorageUnavailableWhenNeitherDenialCanBeWritten",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCanonicalSessionRemovalRejectsHeldRefreshAndPreservesFreshSameAccountLogin",
+        "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testCatalogDeviceStatusDenialDoesNotFallbackToOffline",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcurrentExpiredSessionConsumersOfOneProjectShareARefresh",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcreteAuthStoragePublishesLoginRefreshAndLogoutOnMainBeforeFence",
         "iOSMerchandiseControlTests/SupabaseAuthLifecycleTests/testConcreteAuthStorageRetiresHeldRefreshAndPublishesWorkerPKCEOnMain",
@@ -2414,7 +2417,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2130 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard and the native tab identity regression to ui-core and the relation editor visibility regression to ui-core-continuation. Includes six same-scope transient shop-discovery, cancellation, bounded retry and scope-retention regressions in unit-target.",
+  "source": "Runtime discovery must match all 2133 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard and the native tab identity regression to ui-core and the relation editor visibility regression to ui-core-continuation. Includes six same-scope transient shop-discovery, cancellation, bounded retry and scope-retention regressions in unit-target.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",
