@@ -4314,9 +4314,51 @@ struct DatabaseView: View {
                 }
             }
         }
-        // Keep the modal content types out of the initial catalog graph.
-        // Each existing presentation binding and dismissal callback remains
-        // on the stable database surface; the editor is built when requested.
+        .background {
+            if needsPresentations { databasePresentations }
+        }
+        .foregroundCloudWorkflowActivity(
+            .importExcel,
+            isActive: showingImportPicker
+                || importAnalysisSession != nil
+                || pendingFullImportContext != nil
+                || fullImportResultPayload != nil
+        )
+        .foregroundCloudWorkflowActivity(.exportShare, isActive: showingExportSheet || showingExportOptions)
+        .foregroundCloudWorkflowActivity(.scanner, isActive: showScanner)
+        .foregroundCloudWorkflowActivity(
+            .editing,
+            isActive: showAddSheet
+                || productToEdit != nil
+                || productForHistory != nil
+                || namedEntityEditor != nil
+        )
+        .foregroundCloudWorkflowActivity(
+            .confirmationDialog,
+            isActive: showingImportOptions || showingExportOptions || showingDeleteProductsConfirmation
+        )
+        .foregroundCloudWorkflowActivity(
+            .localProgress,
+            isActive: importProgress.isRunning || importProgress.showsOverlay
+        )
+    }
+
+    // Si conserva lo stesso presentatore dalla prima richiesta fino
+    // all'uscita dalla sezione, anche durante i callback di chiusura.
+    @State private var mountedPresentations = false
+
+    private var needsPresentations: Bool {
+        mountedPresentations || showAddSheet || productToEdit != nil
+            || showsUnresolvedProductDraft || productForHistory != nil
+            || namedEntityEditor != nil || showingExportSheet || importAnalysisSession != nil
+            || showScanner || fullImportResultPayload != nil || showingExportOptions
+            || showingImportOptions || showingDeleteProductsConfirmation || showingImportPicker
+            || importError != nil || importProgress.resultMessage != nil
+    }
+
+    private var databasePresentations: some View {
+        Color.clear
+        .onAppear { mountedPresentations = true }
         .sheet(isPresented: $showAddSheet, onDismiss: clearRetainedEditor) {
             AnyView(NavigationStack {
                 EditProductView(
@@ -4528,30 +4570,6 @@ struct DatabaseView: View {
         } message: {
             Text(importProgress.resultMessage ?? "")
         }
-        .foregroundCloudWorkflowActivity(
-            .importExcel,
-            isActive: showingImportPicker
-                || importAnalysisSession != nil
-                || pendingFullImportContext != nil
-                || fullImportResultPayload != nil
-        )
-        .foregroundCloudWorkflowActivity(.exportShare, isActive: showingExportSheet || showingExportOptions)
-        .foregroundCloudWorkflowActivity(.scanner, isActive: showScanner)
-        .foregroundCloudWorkflowActivity(
-            .editing,
-            isActive: showAddSheet
-                || productToEdit != nil
-                || productForHistory != nil
-                || namedEntityEditor != nil
-        )
-        .foregroundCloudWorkflowActivity(
-            .confirmationDialog,
-            isActive: showingImportOptions || showingExportOptions || showingDeleteProductsConfirmation
-        )
-        .foregroundCloudWorkflowActivity(
-            .localProgress,
-            isActive: importProgress.isRunning || importProgress.showsOverlay
-        )
     }
 
     private func presentImportPicker(_ kind: ImportPickerKind) {
