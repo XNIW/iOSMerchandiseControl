@@ -2291,6 +2291,17 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             let storeURL = try repository.storeURLForLocalBodyReadback(manifest)
                             var pending: Set<Task126LocalReadDomain> = [.catalog, .sessions, .priceHistory]
                             var rejected: Set<Task126LocalReadDomain> = []
+                            // La lettura usa un ModelContext indipendente e il registro in sola lettura.
+                            // La prova dei prezzi si pubblica solo dopo catalogo e sessioni, con gli
+                            // stessi vincoli di generazione e autorizzazione. Il figlio termina qui
+                            // anche in caso di annullamento della verifica o di rifiuto del catalogo.
+                            async let priceRead: Void = {
+                                if earlyMemoPublicationAllowed {
+                                    try Task.checkCancellation()
+                                    try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
+                                        storeURL: storeURL, domain: .priceHistory)
+                                }
+                            }()
                             while !pending.isEmpty {
                                 try Task.checkCancellation()
                                 let preferred = await MainActor.run { [weak self] in self?.preferredLocalReadDomain ?? .catalog }
@@ -2302,13 +2313,18 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                 else if pending.contains(.sessions) { domain = .sessions }
                                 else { domain = .priceHistory }
                                 pending.remove(domain)
-                                if domain == .priceHistory, rejected.contains(.catalog) { continue }
+                                if domain == .priceHistory, rejected.contains(.catalog), !earlyMemoPublicationAllowed { continue }
                                 #if DEBUG
                                 try await self?.localBodyQualificationBeforeDomainForTesting?(domain)
                                 #endif
                                 do {
-                                    try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
-                                        storeURL: storeURL, domain: domain)
+                                    if domain == .priceHistory && earlyMemoPublicationAllowed {
+                                        try await priceRead
+                                        if rejected.contains(.catalog) { continue }
+                                    } else {
+                                        try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
+                                            storeURL: storeURL, domain: domain)
+                                    }
                                 } catch SyncStoreGenerationError.activationReadBackFailed {
                                     rejected.insert(domain)
                                     continue

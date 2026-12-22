@@ -6859,7 +6859,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     func testPhysicalPriceParentPagesKeepActualRelationsAfterLegitimateEditAndReopen() async throws {
-        for corruption in ["different-valid-parent", "missing-parent"] {
+        for (corruption, count) in [("different-valid-parent", 257), ("missing-parent", 257),
+                                    ("different-valid-parent", 2_049), ("catalog-only", 3), ("catalog-and-ledger", 3)] {
             let fixture = try makeFixture()
             let original = localAvailabilityProduct(fixture: fixture)
             let other = RemoteInventoryProductRow(id: UUID(), ownerUserID: fixture.ownerUserID,
@@ -6868,7 +6869,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil,
                 updatedAt: original.updatedAt, deletedAt: nil)
             let products = [original, other].sorted { $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased() }
-            let prices = (0..<257).map { index in
+            let prices = (0..<count).map { index in
                 let effective = ProductPriceEffectiveAtCanonicalizer.canonicalString(
                     from: Date(timeIntervalSince1970: 1_784_635_200 + Double(index)))
                 return RemoteInventoryProductPriceRow(id: UUID(), ownerUserID: fixture.ownerUserID,
@@ -6905,23 +6906,44 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             do {
                 let context = ModelContext(edited.controller.modelContainer)
                 let row = try XCTUnwrap(context.fetch(FetchDescriptor<ProductPrice>()).first { $0.remoteID == lastPriceID })
-                if corruption == "different-valid-parent" {
+                if corruption.hasPrefix("catalog-") {
+                    let parent = try XCTUnwrap(row.product)
+                    parent.productName = "Modifica priva di intento corrispondente"
+                } else if corruption == "different-valid-parent" {
                     row.product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first { $0.remoteID == other.id })
                 } else { row.product = nil }
                 try context.save()
                 XCTAssertEqual(try context.fetchCount(FetchDescriptor<Product>()), 2)
-                XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), 257)
+                XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), count)
                 XCTAssertFalse(try context.fetch(FetchDescriptor<LocalPendingChange>()).contains { $0.entityKind == .productPrice })
             }
+            if corruption == "catalog-and-ledger" {
+                let repository = try physicalProofRepository(edited)
+                let file = try repository.storeURLForLocalBodyReadback(XCTUnwrap(admittedManifest))
+                    .deletingLastPathComponent().appendingPathComponent("recovery-ledger-v1/prices.ndjson")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+                try Data("{}\n".utf8).write(to: file)
+            }
             let corrupted = try reopenFixture(edited)
+            if corruption.hasPrefix("catalog-") {
+                corrupted.controller.startLocalBodyQualification(ownerUserID: corrupted.ownerUserID)
+            }
             let corruptQualified = await corrupted.controller.awaitLocalBodyQualification()
-            XCTAssertFalse(corruptQualified, "The second price page must read its actual \(corruption), never the expected ledger parent")
+            XCTAssertFalse(corruptQualified, "The last price page must read its actual \(corruption), never the expected ledger parent")
             XCTAssertEqual(corrupted.controller.activeManifest, admittedManifest)
             XCTAssertEqual(corrupted.controller.localBodyPhysicalReuseCountForTesting, 0)
             XCTAssertGreaterThan(corrupted.controller.localBodyFullReadbackCountForTesting, 0)
             XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
                 modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
                 defaults: corrupted.defaults))
+            if corruption.hasPrefix("catalog-") {
+                XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalRead(.catalog,
+                    modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
+                    defaults: corrupted.defaults))
+                XCTAssertEqual(Task126OwnerStoreGate.permitsSameScopeLocalRead(.sessions,
+                    modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
+                    defaults: corrupted.defaults), corruption == "catalog-only", corruption)
+            }
         }
     }
 

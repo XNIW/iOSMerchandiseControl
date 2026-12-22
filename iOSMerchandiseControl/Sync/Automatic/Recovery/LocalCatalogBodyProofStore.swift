@@ -440,6 +440,9 @@ nonisolated enum LocalCatalogBodyProofStore {
         let id: (Model) -> UUID?
         var descriptor: FetchDescriptor<Model>
         var rows: [Model] = []
+        // Il prelievo copre al massimo otto pagine fisiche di prezzi.
+        // La convalida di relazioni, override e identità resta su 256 elementi.
+        private var window: ArraySlice<Model> = []
         var prepareRows: (([Model]) throws -> Void)?
         var overrides: [UUID: Body] = [:]
         var offset = 0
@@ -473,12 +476,28 @@ nonisolated enum LocalCatalogBodyProofStore {
                     ? DispatchTime.now().uptimeNanoseconds : 0
 #endif
 // TASK145_PRICE_DETAIL_END pager-fetch-start
-                rows = try context.fetch(descriptor); index = 0
+                try Task.checkCancellation()
+                if kind == LocalPendingChangeEntityKind.productPrice.rawValue {
+                    if window.isEmpty {
+                        descriptor.fetchLimit = min(8 * batchSize, maximum - offset + 1)
+                        window = try context.fetch(descriptor)[...]
+                        guard window.count <= maximum - offset else {
+                            throw SyncStoreGenerationError.generationResourceBudgetExceeded
+                        }
+                        #if DEBUG
+                        pricePageFetches &+= 1
+                        #endif
+                    }
+                    rows = Array(window.prefix(batchSize))
+                    window = window.dropFirst(rows.count)
+                } else {
+                    rows = try context.fetch(descriptor)
+                }
+                index = 0
 // TASK145_PRICE_DETAIL_BEGIN pager-fetch-end
 #if DEBUG
                 if priceFetchStart != 0 {
                     priceFetchNS &+= DispatchTime.now().uptimeNanoseconds &- priceFetchStart
-                    pricePageFetches &+= 1
                 }
 #endif
 // TASK145_PRICE_DETAIL_END pager-fetch-end
@@ -617,6 +636,27 @@ nonisolated enum LocalCatalogBodyProofStore {
         }
         // Pure successful parses only, bounded to this validation invocation.
         // Every row still validates its own contract and complete current body.
+        // La cache vale solo per questa convalida. Confrontare i byte senza
+        // normalizzazione e memorizzare solo risultati positivi e limitati.
+        var validKeys = Set<Data>()
+        func validKey(_ value: String) -> Bool {
+            guard value.utf8.count <= 256 else { return ShopSyncRecoveryCanonical.isRedactedKey(value) }
+            let bytes = Data(value.utf8)
+            if validKeys.contains(bytes) { return true }
+            guard ShopSyncRecoveryCanonical.isRedactedKey(value) else { return false }
+            if validKeys.count < batchSize { validKeys.insert(bytes) }
+            return true
+        }
+        let posix = Locale(identifier: "en_US_POSIX")
+        var validAmounts: [Data: Decimal] = [:]
+        func parsedAmount(_ value: String) -> Decimal? {
+            guard value.utf8.count <= 64 else { return Decimal(string: value, locale: posix) }
+            let bytes = Data(value.utf8)
+            if let amount = validAmounts[bytes] { return amount }
+            guard let amount = Decimal(string: value, locale: posix) else { return nil }
+            if validAmounts.count < batchSize { validAmounts[bytes] = amount }
+            return amount
+        }
         var parsedDates: [Data: Date] = [:]
         func parsedDate(_ value: String) -> Date? {
             let bytes = Data(value.utf8)
@@ -642,12 +682,12 @@ nonisolated enum LocalCatalogBodyProofStore {
                 let parts = record.versionLine.components(separatedBy: ShopSyncRecoveryCanonical.separator)
                 guard parts.count == 9, let id = UUID(uuidString: parts[0]), let parent = UUID(uuidString: parts[2]),
                       id.uuidString.lowercased() == record.orderingID, !record.isTombstone,
-                      let amount = Decimal(string: parts[3], locale: Locale(identifier: "en_US_POSIX")),
+                      let amount = parsedAmount(parts[3]),
                       let type = SupabasePullPreviewNormalizer.normalizedPriceType(parts[4]),
                       let effective = parsedDate(parts[5]),
                       let created = parts[6].utf8.elementsEqual(parts[5].utf8)
                         ? effective : parsedDate(parts[6]),
-                      ShopSyncRecoveryCanonical.isRedactedKey(parts[7]), ShopSyncRecoveryCanonical.isRedactedKey(parts[8]) else {
+                      validKey(parts[7]), validKey(parts[8]) else {
                     throw SyncStoreGenerationError.activationReadBackFailed
                 }
                 let price = NSDecimalNumber(decimal: amount).doubleValue
