@@ -8591,6 +8591,7 @@ extension LocalAvailabilityRootUITests {
                 app.terminate()
                 var measurements: [(kind: String, offline: Bool, variant: String, values: [String: Double])] = []
                 var expectedName = "Synthetic T20 20000", expectedRetail = "20"
+                var expectedPriceRows = 40_000
                 var expectedSupplier = "T20 Supplier One", expectedCategory = "T20 Category One"
                 var precedingColdPID: Int?
                 var pairPID: Int?
@@ -8603,6 +8604,7 @@ extension LocalAvailabilityRootUITests {
                     let variant = index <= 0 ? "name" : ["name", "price", "relations"][(index - 1) % 3]
                     app.launchEnvironment["TASK145_PERF_OFFLINE"] = offline ? "1" : "0"
                     app.launchEnvironment["TASK145_PERF_EXPECTED_EDITOR_NAME"] = expectedName
+                    app.launchEnvironment["TASK145_PERF_EXPECTED_PRICE_ROWS"] = String(expectedPriceRows)
                     app.launchEnvironment["TASK145_PERF_VARIANT"] = variant
                     app.launchEnvironment["TASK145_PERF_INDEX"] = String(index)
                     app.launch()
@@ -8652,6 +8654,7 @@ extension LocalAvailabilityRootUITests {
                             expectedPID: kind == "warm" ? pairPID : nil, precedingColdPID: kind == "cold" ? precedingColdPID : nil)
                         if kind == "cold" { precedingColdPID = observation.pid; pairPID = observation.pid }
                         expectedName = "T20 edited " + id; expectedRetail = afterRetail
+                        if variant == "price" { expectedPriceRows += 1 }
                         expectedSupplier = afterSupplier; expectedCategory = afterCategory
                         if !warmup { measurements.append((kind, offline, variant, observation.values)) }
                     }

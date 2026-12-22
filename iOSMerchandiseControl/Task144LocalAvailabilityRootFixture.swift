@@ -1030,6 +1030,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         b2InitStage = "active-manifest-read"
         let existingManifest = (Task145PerformanceConfiguration.measures || t10Enabled || r4Enabled || saveBEnabled || restartScenario != nil || domain != nil || retryEnabled || seq6Scenario != nil || isolationScenario != nil || interruptionScenario != nil || independentDomainPhase != nil)
             ? try repository.activeManifest() : nil
+        // Il lancio misurato può solo riaprire l'archivio della preparazione.
+        // Non creare una nuova selezione o un nuovo vincolo se manca il manifesto.
+        if Task145PerformanceConfiguration.measures, existingManifest == nil {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
         b2InitStage = "phase-existing-manifest-and-memo"
         if let independentDomainPhase, independentDomainPhase != .seed {
             guard existingManifest != nil else { throw SyncStoreGenerationError.activationReadBackFailed }
@@ -1940,6 +1945,20 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     guard qualified else {
                         facts.insert("task144.controlled.reopen-terminal.not-run")
                         throw SyncStoreGenerationError.activationReadBackFailed
+                    }
+                    if Task145PerformanceConfiguration.measures {
+                        guard let expected = Int(Task145PerformanceConfiguration.environment["TASK145_PERF_EXPECTED_PRICE_ROWS"] ?? ""),
+                              (40_000...40_010).contains(expected),
+                              controller.modelContainer === cacheContainer else {
+                            throw SyncStoreGenerationError.activationReadBackFailed
+                        }
+                        try verifyPerformanceCounts(in: ModelContext(cacheContainer), prices: expected)
+                        performanceExpectedPrices = expected
+                        Task144RootObservation.performanceMetadata(["reopenedProducts": "20000",
+                            "reopenedPrices": String(expected)])
+                        // Il riscontro ordinario richiede un solo prodotto e zero
+                        // prezzi. Il catalogo T20 ha un riscontro distinto.
+                        return
                     }
                     if observesT18OSOffline {
                         // Reopen the already persisted body; no recovery or transport release.
@@ -4054,6 +4073,48 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }
 
+    private var performanceExpectedPrices: Int?
+
+    private func verifyPerformancePrice(in context: ModelContext, product: Product,
+                                        receipt: LocalProductSaveReceipt) throws {
+        let changes = receipt.intents.filter { $0.entityKindRaw == LocalPendingChangeEntityKind.productPrice.rawValue }
+        guard Task145PerformanceConfiguration.environment["TASK145_PERF_VARIANT"] == "price" else {
+            guard changes.isEmpty else { throw SyncStoreGenerationError.activationReadBackFailed }
+            return
+        }
+        guard changes.count == 1, let token = changes.first, let amount = product.retailPrice,
+              product.remoteID == Task145PerformanceConfiguration.targetID else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        // Gli importi delle modifiche T20 sono univoci e distinti dal seme.
+        // Il secondo riscontro deve rivelare anche un eventuale duplicato.
+        var request = FetchDescriptor<ProductPrice>(predicate: #Predicate { $0.price == amount })
+        request.fetchLimit = 2
+        let found = try context.fetch(request)
+        guard found.count == 1, let price = found.first, price.type == .retail,
+              price.product?.persistentModelID == product.persistentModelID,
+              LocalPendingChangeLogicalKey.productPrice(productRemoteID: product.remoteID,
+                  productBarcode: product.barcode, type: price.type, effectiveAt: price.effectiveAt) == token.logicalKey,
+              LocalPendingChangeLogicalKey.productPriceFingerprintHash(price) == token.intendedFingerprintHash else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+    }
+
+    private func verifyPerformanceCounts(in context: ModelContext, prices: Int) throws {
+        guard let manifest = controller.activeManifest, controller.modelContainer === context.container,
+              authViewModel.isSignedIn, authViewModel.localMutationOwnerUserID == owner,
+              shopContextStore.context.syncAllowed, shopContextStore.context.selectedShop?.shopID == shop,
+              manifest.shopID == shop, manifest.accountHash == AccountBindingStore.accountHash(for: owner),
+              Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container, ownerUserID: owner),
+              try context.fetchCount(FetchDescriptor<Product>()) == 20_000,
+              try context.fetchCount(FetchDescriptor<ProductPrice>()) == prices,
+              try context.fetchCount(FetchDescriptor<Supplier>()) == 2,
+              try context.fetchCount(FetchDescriptor<ProductCategory>()) == 2,
+              try context.fetchCount(FetchDescriptor<HistoryEntry>()) == 0 else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+    }
+
     // TASK145_PERF controls run AFTER the timed path. No test-control poll in Save.
     func exportPerformanceSample(failed: Bool = false) {
         var failure: String? = failed ? "first_functional_gate_failed" : nil
@@ -4106,6 +4167,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
                 }
+                guard let previousPrices = performanceExpectedPrices else {
+                    throw SyncStoreGenerationError.activationReadBackFailed
+                }
+                let afterSave = previousPrices + (variant == "price" ? 1 : 0)
+                try verifyPerformanceCounts(in: context, prices: afterSave)
+                try verifyPerformancePrice(in: context, product: rows[0], receipt: observed.receipt)
+                performanceExpectedPrices = afterSave
+                Task144RootObservation.performanceMetadata(["savedProducts": "20000", "savedPrices": String(afterSave)])
                 Task144RootObservation.performanceMetadata(["saveIntentIDs": ids.sorted().joined(separator: ","),
                     "saveTokenFingerprints": observed.receipt.intents.map(\.eventFingerprint).joined(separator: ","),
                     "saveVariant": variant, "savedRetailPrice": String(rows[0].retailPrice ?? -1),
@@ -4133,11 +4202,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         let context = ModelContext(controller.modelContainer), remoteID = Task145PerformanceConfiguration.targetID
         var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID }); request.fetchLimit = 2
         let rows = try context.fetch(request)
+        guard let prices = performanceExpectedPrices else { throw SyncStoreGenerationError.activationReadBackFailed }
+        try verifyPerformanceCounts(in: context, prices: prices)
         guard rows.count == 1, let saved = performanceSaveReceipt,
               saved.sampleID == Task144RootObservation.performanceSampleID(),
               saved.receipt.matches(controller.activeManifest), saved.receipt.matches(rows[0]) else {
             throw SyncStoreGenerationError.activationReadBackFailed
         }
+        try verifyPerformancePrice(in: context, product: rows[0], receipt: saved.receipt)
     }
 
     // Al termine del recupero il nuovo host può avviare un invio ordinario.
