@@ -391,6 +391,9 @@ final class OptionsSyncSummaryProviderTests: XCTestCase {
         XCTAssertEqual(provider.businessReadCountForTesting, 3)
         XCTAssertEqual(remote.fetchCount, 0)
         XCTAssertNil(provider.accountSyncDecision)
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: nil))
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: UUID()))
+        XCTAssertTrue(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: fixture.owner))
         let otherOwner = UUID()
         provider.refreshAll(context: fixture.context,
             authSnapshot: OptionsSyncAuthSnapshot(isSignedIn: true, userID: otherOwner),
@@ -401,6 +404,17 @@ final class OptionsSyncSummaryProviderTests: XCTestCase {
         XCTAssertEqual(remote.fetchCount, 0, "Cloud owner B must never reconcile against local owner A.")
         XCTAssertNil(provider.syncCountDriftReport)
         XCTAssertFalse(provider.isCheckingRemoteCounts)
+
+        // Il riepilogo è già pubblicato. A parità di proprietario,
+        // contenitore e generazione, il registro va comunque riletto.
+        let generation = Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
+        try Data([0xde, 0xad, 0xbe, 0xef]).write(to: fixture.repository.recoveryJournalURL, options: [.atomic])
+        XCTAssertEqual(Task126OwnerStoreGate.localBodyProofAdmissionGeneration(), generation)
+        XCTAssertTrue(provider.isBusinessSummaryAvailable)
+        XCTAssertTrue(AccountBindingStore(defaults: fixture.defaults).hasPendingReplacementJournal)
+        XCTAssertNil(AccountBindingStore(defaults: fixture.defaults).pendingRecoveryJournal)
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: fixture.owner))
+        XCTAssertEqual(remote.fetchCount, 0)
     }
 
     private func refresh(_ provider: OptionsSyncSummaryProvider, fixture: OptionsQualifiedSummaryFixture,
