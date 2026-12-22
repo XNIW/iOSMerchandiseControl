@@ -652,14 +652,18 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }()
 
-    @Published private(set) var facts: Set<String> = []
-    @Published private(set) var cachedCatalogDiagnosticsReady = false
-    @Published private(set) var automaticReadback = ""
-    @Published private(set) var rootPresentationObservation = ""
+    // Le viste della fixture osservano l'intero oggetto. Un solo
+    // publisher esplicito evita la scansione riflessiva di tutti i campi
+    // alla prima iscrizione, mantenendo una notifica prima di ogni scrittura.
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var facts: Set<String> = [] { willSet { objectWillChange.send() } }
+    private(set) var cachedCatalogDiagnosticsReady = false { willSet { objectWillChange.send() } }
+    private(set) var automaticReadback = "" { willSet { objectWillChange.send() } }
+    private(set) var rootPresentationObservation = "" { willSet { objectWillChange.send() } }
     private var rootPresentationObservationOrdinal = 0
     private weak var rootPresentationRuntime: Task144ObservedAutomaticRuntime?
-    @Published private(set) var safeStoreFailureObservation = ""
-    @Published private(set) var authStorageObservation = ""
+    private(set) var safeStoreFailureObservation = "" { willSet { objectWillChange.send() } }
+    private(set) var authStorageObservation = "" { willSet { objectWillChange.send() } }
     let provesTransientAuthStorageFailure = ProcessInfo.processInfo.environment["TASK145_AUTH_STORAGE_UI"] == "cached-read-failure"
     private var t13AuthStorage: Task144ControlledAuthStorage?
     private var t13AuthProvider: SupabaseClientProvider?
@@ -669,7 +673,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private var t13ObservationOrdinal = 0
     private var t13CatalogEntries = 0
     let provesSafeStoreLoadFailure = ProcessInfo.processInfo.environment["TASK145_SAFE_STORE_FAILURE_UI"] == "malformed-manifest"
-    @Published private(set) var isPreparedForRoot = false
+    private(set) var isPreparedForRoot = false { willSet { objectWillChange.send() } }
     let authViewModel: SupabaseAuthViewModel
     let controller: SyncStoreGenerationController
     let shopContextStore: ShopContextStore
@@ -708,9 +712,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private let emptyBootstrap: Bool
     private var emptyBootstrapCompleted = false
     private var appliedEmptyShopContext: ShopContext?
-    @Published private(set) var performanceExport = ""
-    @Published private(set) var performanceSeedManifest = ""
-    @Published private(set) var performanceWarmReady = false
+    private(set) var performanceExport = "" { willSet { objectWillChange.send() } }
+    private(set) var performanceSeedManifest = "" { willSet { objectWillChange.send() } }
+    private(set) var performanceWarmReady = false { willSet { objectWillChange.send() } }
     private var performanceInvocations: [UUID: any SyncAutomaticRuntimeProviding] = [:]
     private var performanceResults: [UUID: SyncAutomaticRunResult] = [:]
     private var performanceSummaries: [UUID: SyncRecoverySnapshotPullSummary] = [:]
@@ -786,7 +790,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     let provesR23EditorConflict = ProcessInfo.processInfo.environment["TASK145_EDITOR_CONFLICT_PROBE"] == "1"
     let r23DraftReviewScenario = ProcessInfo.processInfo.environment["TASK145_DRAFT_REVIEW_UI"]
     var hasR23DraftReview: Bool { r23DraftReviewScenario != nil }
-    @Published private(set) var r23DraftLedger = ""
+    private(set) var r23DraftLedger = "" { willSet { objectWillChange.send() } }
     private var r23DraftPeerStep = 0
     private var r23DraftOperationInFlight = false
     private var r23DraftObservation = 0
