@@ -1562,6 +1562,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 ownerUserID: authViewModel.localMutationOwnerUserID) else { return }
         t13OriginalGeneration = service.authGeneration
         t13OriginalStorageDigest = storage.rawDigest()
+        shopFetcher.holdT13Discovery()
         storage.setReadFailure(true)
         // Genuine SDK SessionStorage.get catches this controlled read error.
         // No signedOut event or app session value is manufactured here.
@@ -1573,12 +1574,13 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     func restoreAuthStorageRead() {
         guard provesTransientAuthStorageFailure, let storage = t13AuthStorage,
               storage.rawDigest() == t13OriginalStorageDigest else { return }
+        shopFetcher.holdT13Discovery()
         storage.setReadFailure(false)
         authViewModel.refreshCurrentSessionSnapshot()
         observeAuthStorageBoundary()
     }
 
-    func observeAuthStorageBoundary() {
+    func observeAuthStorageBoundary(releaseDiscovery: Bool = false) {
         guard provesTransientAuthStorageFailure, let storage = t13AuthStorage,
               let provider = t13AuthProvider, let service = t13AuthService,
               let generation = t13OriginalGeneration else { return }
@@ -1614,6 +1616,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     ownerUserID: localOwner) { _ in writerEntered = true }
             } catch { writerDenied = true }
         }
+        // Prima si fotografa la richiesta sospesa, poi il gesto esplicito libera la risposta.
+        let discovery = shopFetcher.t13Observation
+        if releaseDiscovery { shopFetcher.releaseT13Discovery() }
         t13ObservationOrdinal += 1
         let values: [String: Any] = [
             "namespace": namespace.uuidString.lowercased(), "observation": t13ObservationOrdinal,
@@ -1626,6 +1631,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             "hasLocalOwner": localOwner == owner, "localCapability": admitted,
             "freshSavedProduct": freshSavedProduct, "freshPendingIntent": freshPendingIntent,
             "readFailure": readFailure, "writerEnteredAfterLogout": writerEntered, "writerDeniedAfterLogout": writerDenied,
+            "discovery": discovery,
             "catalogEntries": t13CatalogEntries, "authHTTPEntries": Task144ControlledNetworkBlocker.t13RequestCount
         ]
         authStorageObservation = (try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]).base64EncodedString()) ?? "invalid"
@@ -6799,7 +6805,7 @@ private struct Task144ControlledRootControls: View {
                         .accessibilityIdentifier("task145.t13.storage-restore")
                     Text("Observe SDK and local scope")
                         .padding(8).contentShape(Rectangle())
-                        .onLongPressGesture(minimumDuration: 1) { fixture.observeAuthStorageBoundary() }
+                        .onLongPressGesture(minimumDuration: 1) { fixture.observeAuthStorageBoundary(releaseDiscovery: true) }
                         .accessibilityAddTraits(.isButton)
                         .accessibilityIdentifier("task145.t13.observe")
                     Text("SDK local access observation")
@@ -7343,6 +7349,19 @@ extension View {
 
 @MainActor
 private final class Task144ControlledShopFetcher: LinkedShopFetching {
+    // Solo T13 arma il contatore dopo la preparazione e il bootstrap iniziale.
+    private var t13Transition = 0
+    private var t13Entries = 0
+    private var t13Returns = 0
+    private var t13Released = 0
+
+    func holdT13Discovery() { t13Transition += 1 }
+    func releaseT13Discovery() { t13Released = t13Transition }
+    var t13Observation: [String: Int] {
+        ["transition": t13Transition, "entries": t13Entries, "returned": t13Returns,
+         "released": t13Released]
+    }
+
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-fetcher-property
     var scopeSwitchControl: Task145ScopeSwitchControl?
 // TASK145_SCOPE_SWITCH_INSERT_END C-fetcher-property
@@ -7351,6 +7370,16 @@ private final class Task144ControlledShopFetcher: LinkedShopFetching {
     let shop: LinkedShop
     init(shop: LinkedShop) { self.shop = shop }
     func fetchLinkedShops() async throws -> [LinkedShop] {
+        if t13Transition > 0 {
+            let transition = t13Transition
+            t13Entries += 1
+            let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+            while t13Released < transition {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            t13Returns += 1
+        }
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-membership-provider
         if let scopeSwitchControl { return try await scopeSwitchControl.fetchLinkedShops() }
 // TASK145_SCOPE_SWITCH_INSERT_END C-membership-provider

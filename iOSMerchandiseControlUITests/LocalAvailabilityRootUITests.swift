@@ -366,6 +366,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         require(app.staticTexts["task144.controlled.local-save-durable"].waitForExistence(timeout: 5), "fresh-durable-Save-readback")
         pressAndObserve("observe")
         let saved = try readLedger()
+        require(saved["discovery"] as? [String: Int] ==
+            ["transition": 1, "entries": 1, "returned": 0, "released": 0],
+            "one-held-discovery-on-simultaneous-session-loss")
         require(saved["freshSavedProduct"] as? Bool == true && saved["freshPendingIntent"] as? Bool == true
             && saved["readFailure"] as? Bool == false, "fresh-product-plus-intent-after-real-Save")
         require(saved["SDKSessionNil"] as? Bool == true && saved["storedBytesUnchanged"] as? Bool == true
@@ -378,6 +381,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let restored = try readLedger()
         require(restored["isSignedIn"] as? Bool == true && restored["storedBytesUnchanged"] as? Bool == true,
             "same-SDK-session-readable-again")
+        pressAndObserve("observe")
+        let restoredDiscovery = try readLedger()
+        require(restoredDiscovery["discovery"] as? [String: Int] ==
+            ["transition": 2, "entries": 2, "returned": 1, "released": 1],
+            "one-held-discovery-on-simultaneous-session-restoration")
         let signOut = app.buttons["Sign out"]
         r4Reveal(signOut)
         require(signOut.isHittable && signOut.isEnabled, "real-Options-Sign-out-action")
@@ -388,6 +396,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         require(XCTWaiter.wait(for: [signedOut], timeout: 5) == .completed, "real-local-logout-published")
         pressAndObserve("observe")
         let retired = try readLedger()
+        require(retired["discovery"] as? [String: Int] ==
+            ["transition": 2, "entries": 2, "returned": 2, "released": 2],
+            "logout-must-not-reuse-retired-authority")
         require(retired["generationAccepted"] as? Bool == false && retired["hasLocalOwner"] as? Bool == false
             && retired["localCapability"] as? Bool == false, "logout-revoked-cached-local-identity")
         require(retired["writerEnteredAfterLogout"] as? Bool == false
