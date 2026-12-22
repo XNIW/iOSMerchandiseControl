@@ -533,7 +533,19 @@ final class CatalogTextIntegrationTests: XCTestCase {
     }
 
     func testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity() throws {
-        let context = try makeContext()
+        try assertNumericSearch(in: makeContext())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema([Product.self, Supplier.self, ProductCategory.self, ProductPrice.self, HistoryEntry.self])
+        let configuration = ModelConfiguration(schema: schema, url: directory.appendingPathComponent("catalog.store"),
+                                               cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        let context = ModelContext(container)
+        try assertNumericSearch(in: context)
+    }
+
+    private func assertNumericSearch(in context: ModelContext) throws {
         XCTAssertNil(DatabaseView.searchCandidates(for: "Test 45"))
         XCTAssertNil(DatabaseView.searchCandidates(for: "１２３"))
         let rows = [

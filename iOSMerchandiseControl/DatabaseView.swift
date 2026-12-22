@@ -3860,9 +3860,23 @@ struct DatabaseView: View {
         let fragments = query.utf8.split { !(48...57).contains($0) }
         guard let digits = fragments.max(by: { $0.count < $1.count }), digits.count >= 3 else { return nil }
         let fragment = String(decoding: digits, as: UTF8.self)
-        let predicate = #Predicate<Product> {
-            $0.barcode.contains(fragment) || $0.itemNumber?.contains(fragment) == true
-                || $0.productName?.contains(fragment) == true || $0.secondProductName?.contains(fragment) == true
+        // Comporre i nodi separatamente evita di risolvere insieme le
+        // tre catene opzionali, mantenendo un solo predicato SwiftData.
+        let predicate = Predicate<Product> { product in
+            let needle = PredicateExpressions.Value<String>(fragment)
+            let barcode = PredicateExpressions.build_contains(
+                PredicateExpressions.build_KeyPath(root: product, keyPath: \Product.barcode), needle)
+            func matches(_ key: KeyPath<Product, String?> & Sendable) -> some StandardPredicateExpression<Bool> {
+                let field = PredicateExpressions.build_KeyPath(root: product, keyPath: key)
+                let match = PredicateExpressions.build_flatMap(field) {
+                    PredicateExpressions.build_contains($0, needle)
+                }
+                return PredicateExpressions.build_Equal(lhs: match, rhs: PredicateExpressions.Value<Bool?>(true))
+            }
+            let codes = PredicateExpressions.build_Disjunction(lhs: barcode, rhs: matches(\Product.itemNumber))
+            let names = PredicateExpressions.build_Disjunction(
+                lhs: matches(\Product.productName), rhs: matches(\Product.secondProductName))
+            return PredicateExpressions.build_Disjunction(lhs: codes, rhs: names)
         }
         return FetchDescriptor(predicate: predicate, sortBy: [SortDescriptor(\Product.barcode)])
     }
