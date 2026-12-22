@@ -3842,11 +3842,49 @@ struct DatabaseView: View {
 
     @ViewBuilder
     private var productsContent: some View {
-        // One @Query read and one filter per render; actions still query current state.
+        if let descriptor = Self.searchCandidates(for: barcodeFilter) {
+            ProductSearchCandidates(descriptor: descriptor) { candidates in
+                // Se la ricerca è vuota, distinguere il catalogo vuoto dal
+                // filtro senza risultati sulla stessa query completa di prima.
+                productResults(candidates.isEmpty ? products : candidates)
+            }
+        } else {
+            productResults(products)
+        }
+    }
+
+    /// La ricerca originaria usa lowercased e sottostringa su quattro campi.
+    /// Una sequenza di cifre ASCII rimane invariata dopo la conversione in minuscolo.
+    /// Conserviamo tutti i candidati, poi riapplichiamo il filtro originale.
+    static func searchCandidates(for query: String) -> FetchDescriptor<Product>? {
+        let fragments = query.utf8.split { !(48...57).contains($0) }
+        guard let digits = fragments.max(by: { $0.count < $1.count }), digits.count >= 3 else { return nil }
+        let fragment = String(decoding: digits, as: UTF8.self)
+        let predicate = #Predicate<Product> {
+            $0.barcode.contains(fragment) || $0.itemNumber?.contains(fragment) == true
+                || $0.productName?.contains(fragment) == true || $0.secondProductName?.contains(fragment) == true
+        }
+        return FetchDescriptor(predicate: predicate, sortBy: [SortDescriptor(\Product.barcode)])
+    }
+
+    private struct ProductSearchCandidates<Content: View>: View {
+        @Query private var candidates: [Product]
+        let content: ([Product]) -> Content
+
+        init(descriptor: FetchDescriptor<Product>, @ViewBuilder content: @escaping ([Product]) -> Content) {
+            _candidates = Query(descriptor)
+            self.content = content
+        }
+
+        var body: some View { content(candidates) }
+    }
+
+    @ViewBuilder
+    private func productResults(_ load: @autoclosure () -> [Product]) -> some View {
         #if DEBUG
         let _ = Task144RootObservation.recordCachedCatalogRowStage("products-query-entry")
         #endif
-        let currentProducts = products
+        let currentProducts = load()
         let visibleProducts: [Product] = currentProducts.isEmpty ? [] : filteredProducts(from: currentProducts)
         #if DEBUG
         let _ = Task144RootObservation.recordCachedCatalogRowStage(visibleProducts.isEmpty
@@ -3915,7 +3953,9 @@ struct DatabaseView: View {
                     }
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 }
-                .onDelete(perform: deleteProducts)
+                .onDelete { offsets in
+                    deleteProducts(at: offsets, displayed: visibleProducts)
+                }
                 if storefrontFilter != .all,
                    storefrontFilter != .conflict,
                    storefrontAuthoringStore.filterHasNextPage {
@@ -4775,11 +4815,21 @@ struct DatabaseView: View {
         }
     }
     
-    private func deleteProducts(at offsets: IndexSet) {
-        let candidates: [Product] = offsets.compactMap { index -> Product? in
-            guard filteredProducts.indices.contains(index) else { return nil }
-            return filteredProducts[index]
+    static func deletionTargets(at offsets: IndexSet, displayed: [Product], current: [Product]) -> [Product] {
+        // Gli indici appartengono alla lista mostrata. Una pubblicazione
+        // concorrente non deve mai spostare il gesto su un altro prodotto.
+        var targets: [Product] = []
+        for index in offsets {
+            guard displayed.indices.contains(index), current.indices.contains(index),
+                  displayed[index].persistentModelID == current[index].persistentModelID else { return [] }
+            targets.append(current[index])
         }
+        return targets
+    }
+
+    private func deleteProducts(at offsets: IndexSet, displayed: [Product]) {
+        guard isCurrentModelGeneration else { return }
+        let candidates = Self.deletionTargets(at: offsets, displayed: displayed, current: filteredProducts)
         guard !candidates.isEmpty else { return }
         let remoteIDs: [UUID] = candidates.compactMap { $0.remoteID }
         if remoteIDs.isEmpty {

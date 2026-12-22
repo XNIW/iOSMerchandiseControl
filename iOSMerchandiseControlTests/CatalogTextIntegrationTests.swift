@@ -532,6 +532,76 @@ final class CatalogTextIntegrationTests: XCTestCase {
         XCTAssertEqual(try context.fetch(FetchDescriptor<LocalPendingChange>()).map(\.changeID), [change.changeID])
     }
 
+    func testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity() throws {
+        let context = try makeContext()
+        XCTAssertNil(DatabaseView.searchCandidates(for: "Test 45"))
+        XCTAssertNil(DatabaseView.searchCandidates(for: "１２３"))
+        let rows = [
+            Product(barcode: "A", productName: "Tè 456z"),
+            Product(barcode: "D456"),
+            Product(barcode: "B", itemNumber: "foo456"),
+            Product(barcode: "C", secondProductName: "变456"),
+            Product(barcode: "E", productName: "senza cifre")
+        ]
+        rows.forEach(context.insert)
+        for i in 0..<1_000 {
+            context.insert(Product(barcode: "Z" + String(10000 + i), productName: "campione456"))
+        }
+        try context.save()
+        let search = try XCTUnwrap(DatabaseView.searchCandidates(for: "456"))
+        XCTAssertNil(search.fetchLimit)
+        let candidates = try context.fetch(search)
+        let all = try context.fetch(FetchDescriptor<Product>(sortBy: [SortDescriptor(\Product.barcode)]))
+        let expected = all.filter { row in
+            [row.barcode, row.itemNumber, row.productName, row.secondProductName]
+                .contains(where: { $0?.contains("456") == true })
+        }
+        XCTAssertEqual(candidates.count, 1_004)
+        XCTAssertEqual(candidates.map(\.databaseRowID), expected.map(\.databaseRowID))
+        let anchor = candidates[999].databaseRowID
+        let offsets = IndexSet(integer: 999)
+        XCTAssertTrue(DatabaseView.deletionTargets(at: offsets, displayed: candidates, current: all).isEmpty)
+        let selected = DatabaseView.deletionTargets(at: offsets, displayed: candidates, current: expected)
+        XCTAssertEqual(selected.map(\.databaseRowID), [anchor])
+        let target = try XCTUnwrap(selected.first)
+        target.productName = "articolo 456 modificato"
+        try context.save()
+        XCTAssertEqual(try context.fetch(search)[999].databaseRowID, anchor)
+        context.delete(target)
+        try context.save()
+        let updated = try context.fetch(search)
+        XCTAssertFalse(updated.contains { $0.databaseRowID == anchor })
+        XCTAssertEqual(updated.count, 1_003)
+        XCTAssertTrue(DatabaseView.deletionTargets(at: offsets, displayed: candidates, current: updated).isEmpty)
+    }
+
+    func testEditedBarcodeConflictRetainsTrimmedAndScalarIdentityOnDisk() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema([Product.self, Supplier.self, ProductCategory.self, ProductPrice.self, HistoryEntry.self])
+        let configuration = ModelConfiguration(schema: schema, url: directory.appendingPathComponent("catalog.store"),
+                                               cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        let context = ModelContext(container)
+        let target = Product(barcode: "A-456")
+        context.insert(target)
+        let values = ["AAA-456", "a-456", "e\u{301}", "ABC%_456", " 456 ", "XXA-456XX"]
+        for value in values { context.insert(Product(barcode: value)) }
+        try context.save()
+        func conflict(_ barcode: String) throws -> Bool {
+            try EditProductView.hasBarcodeConflict(barcode, excluding: target, in: context)
+        }
+        XCTAssertFalse(try conflict("A-456"))
+        XCTAssertTrue(try conflict("456"))
+        XCTAssertTrue(try conflict("ABC%_456"))
+        XCTAssertFalse(try conflict("é"))
+        XCTAssertTrue(try conflict("e\u{301}"))
+        context.insert(Product(barcode: "\u{00a0}A-456  "))
+        try context.save()
+        XCTAssertTrue(try conflict("A-456"))
+    }
+
     func testPendingRepairIndexesTargetsAcrossReasonableCatalogScale() throws {
         let context = try makeContext()
         let owner = UUID()
