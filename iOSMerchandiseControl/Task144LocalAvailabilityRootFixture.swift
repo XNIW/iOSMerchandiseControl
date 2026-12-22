@@ -1568,17 +1568,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         nextFacts.insert(typePrefix + (dynamicTypeSize == .accessibility5 ? "accessibility5" : "other"))
         nextFacts.insert(layoutPrefix + (usesAccessibilityStack ? "accessibility-stack" : "ordinary-fit"))
 
-        let changed = nextFacts != facts
-        let observes = Task146T19TabObservation.enabled
-        if observes {
-            let started = ProcessInfo.processInfo.systemUptime
-            var notifications = 0
-            let observer = objectWillChange.sink { _ in notifications += 1 }
-            if changed { facts = nextFacts }
-            observer.cancel()
-            Task146T19TabObservation.recordOptionsLayoutPublications(started: started,
-                count: notifications, changed: changed)
-        } else if changed {
+        if nextFacts != facts {
             facts = nextFacts
         }
     }

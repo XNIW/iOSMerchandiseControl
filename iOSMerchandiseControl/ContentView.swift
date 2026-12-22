@@ -157,14 +157,10 @@ struct ContentView: View {
         nonmutating set {
             #if DEBUG
             let observedPresentation = syncStoreGenerationController.presentationID
-            let observedRequest = Task146T19TabObservation.bindingRequested(from: selectedTab, to: newValue,
-                presentationID: observedPresentation)
             let t18Fixture = Task144LocalAvailabilityRootFixture.current
             t18Fixture?.recordT18TabTransition("requested", tab: newValue,
                 currentTab: selectedTab, presentationID: observedPresentation)
             defer {
-                Task146T19TabObservation.bindingAssignmentReturned(request: observedRequest,
-                    tab: newValue, presentationID: observedPresentation)
                 t18Fixture?.recordT18TabTransition("setter-returned", tab: newValue,
                     currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
             }
@@ -181,15 +177,7 @@ struct ContentView: View {
     }
     private var selectedTabBinding: Binding<Int> {
         Binding(get: {
-            let value = selectedTab
-            #if DEBUG
-            if Task146T19TabObservation.enabled {
-                Task146T19TabObservation.bindingValueRead(value,
-                    presentationID: syncStoreGenerationController.presentationID,
-                    mountedPresentationID: mountedPresentationID)
-            }
-            #endif
-            return value
+            selectedTab
         }, set: { selectedTab = $0 })
     }
     @State private var mountedPresentationID: String?
@@ -367,8 +355,6 @@ struct ContentView: View {
         .onChange(of: syncStoreGenerationController.presentationID) { _, _ in restoreLocalPresentation() }
         .onChange(of: selectedTab) { _, value in
             #if DEBUG
-            Task146T19TabObservation.publicationObserved(tab: value,
-                presentationID: syncStoreGenerationController.presentationID)
             Task144LocalAvailabilityRootFixture.current?.recordT18TabTransition("published", tab: value,
                 currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
             #endif
@@ -655,32 +641,6 @@ struct ContentView: View {
         .onChange(of: selectedTab, initial: true) { _, tab in
             if !openedTabs.contains(tab) { openedTabs.insert(tab) }
         }
-        #if DEBUG
-        .background {
-            if Task146T19TabObservation.enabled {
-                let tab = selectedTab
-                let presentation = syncStoreGenerationController.presentationID
-                let request = Task146T19TabObservation.requestOrdinal
-                ZStack {
-                    Task145PerformanceRenderBoundary(event: "t19-native-tab-selection", qualifies: true,
-                        facts: "\(request):\(tab):\(presentation)",
-                        validateNative: { view in
-                            Task146T19TabObservation.nativeQualifies(view, tab: tab,
-                                request: request, presentationID: presentation)
-                        }, onNativeRendered: { view in
-                            Task146T19TabObservation.nativeCommitted(view, tab: tab,
-                                request: request, presentationID: presentation)
-                        }, onNativeObservationEnded: { _, reason in
-                            Task146T19TabObservation.nativeObservationEnded(reason,
-                                tab: tab, request: request, presentationID: presentation)
-                        })
-                    Task145PerformanceReadback(identifier: "task146.t19.tab-observation",
-                        readValue: { Task146T19TabObservation.readback() })
-                        .frame(width: 1, height: 1)
-                }.allowsHitTesting(false)
-            }
-        }
-        #endif
         .task145PerformanceRender("tabsRender")
     }
 

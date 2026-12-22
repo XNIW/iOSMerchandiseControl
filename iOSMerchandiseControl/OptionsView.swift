@@ -227,10 +227,6 @@ struct OptionsView: View {
     }
 
     var body: some View {
-        #if DEBUG
-        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
-        defer { Task146T19TabObservation.finishFirstOptionsWork("options-body", startedAt: startedAt) }
-        #endif
         return Form {
             Section {
                 cloudAccountAndSyncPublicCard
@@ -1068,10 +1064,6 @@ struct OptionsView: View {
     }
 
     private func refreshOptionsSummaryProvider() {
-        #if DEBUG
-        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
-        defer { Task146T19TabObservation.finishFirstOptionsWork("options-summary-request", startedAt: startedAt) }
-        #endif
         syncSummaryProvider.refreshAll(
             context: modelContext,
             authViewModel: supabaseAuthViewModel,
