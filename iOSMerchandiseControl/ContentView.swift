@@ -902,6 +902,13 @@ private struct AppSyncRootHost<Content: View>: View {
         #endif
     }
 
+    // Un solo aggiornamento SwiftUI può cambiare sia utente sia accesso.
+    // L'autorità viene verificata di nuovo quando si gestisce l'evento.
+    private struct AuthenticationChange: Equatable {
+        let userID: UUID?
+        let isSignedIn: Bool
+    }
+
     private var publishedPresentation: SyncRootPresentationState {
         // Resolving the current phase validates the persisted sync receipt.
         // No banner can be shown until this invocation becomes visible.
@@ -959,13 +966,8 @@ private struct AppSyncRootHost<Content: View>: View {
             .onChange(of: authViewModel.canSignIn) { _, _ in
                 syncOrchestrator.handleAuthPresentationChanged()
             }
-            .onChange(of: authViewModel.sessionInfo?.userID) { _, _ in
-                Task { @MainActor in
-                    await refreshShopContextAndResumeSync()
-                }
-                syncOrchestrator.handleAuthPresentationChanged()
-            }
-            .onChange(of: authViewModel.isSignedIn) { _, _ in
+            .onChange(of: AuthenticationChange(userID: authViewModel.sessionInfo?.userID,
+                isSignedIn: authViewModel.isSignedIn)) { _, _ in
                 Task { @MainActor in
                     await refreshShopContextAndResumeSync()
                 }
