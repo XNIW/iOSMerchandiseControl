@@ -6054,6 +6054,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     func testSameScopeShopRefreshAfterPublicationCompletesOnlyThePublishedGeneration() async throws {
         let fixture = try makeFixture()
+        let bootstrap = SyncStoreBootstrap(opened: fixture.controller)
+        let initialContainer = fixture.controller.modelContainer
+        var rootChanges = 0
+        let observation = bootstrap.objectWillChange.sink { rootChanges += 1 }
+        defer { observation.cancel() }
+        XCTAssertEqual(rootChanges, 0)
         let product = localAvailabilityProduct(fixture: fixture)
         let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
             seed: "same-scope-finalization-refresh", products: [product], prices: [])
@@ -6097,6 +6103,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let summary = try await service.recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
         XCTAssertTrue(refreshed)
         XCTAssertTrue(summary.completedRecoveryJournal)
+        XCTAssertEqual(rootChanges, 1, "La sostituzione deve aggiornare la radice una sola volta senza dipendere dalle immagini")
+        XCTAssertTrue(bootstrap.controller === fixture.controller)
+        XCTAssertFalse(initialContainer === fixture.controller.modelContainer)
         XCTAssertEqual(fixture.controller.activeManifest?.generationID, publishedGeneration)
         XCTAssertEqual(fixture.controller.activeManifest?.checkpoint, publishedCheckpoint)
         XCTAssertNil(AccountBindingStore(defaults: fixture.defaults).pendingRecoveryJournal)
