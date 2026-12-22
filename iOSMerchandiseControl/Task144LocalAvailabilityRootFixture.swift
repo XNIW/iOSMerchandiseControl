@@ -7071,7 +7071,7 @@ private final class Task144NativeNameReadbackView: UIView {
         result["accessibilityActivationPointInScreen"] = String(describing: activation)
         result["isFirstResponder"] = field.isFirstResponder
         result["isEnabled"] = field.isEnabled
-        if fixture.hasR23DraftReview {
+        if fixture.hasR23DraftReview || Task145PerformanceConfiguration.measures {
             if let text = field.text, text.utf8.count <= 256 { result["draft"] = text }
             if let range = field.selectedTextRange {
                 let start = field.offset(from: field.beginningOfDocument, to: range.start)

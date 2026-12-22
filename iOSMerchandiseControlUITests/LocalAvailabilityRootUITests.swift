@@ -2811,6 +2811,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             attachment.lifetime = .keepAlways; add(attachment)
         }
         try r3Require(qualified, "native-focus-selection-restored")
+        if app.launchEnvironment["TASK145_PERF_MODE"] == "measure" {
+            // Conservare la stessa osservazione che ha verificato l’intervallo.
+            let evidence = XCTAttachment(string: try XCTUnwrap(lastRaw))
+            evidence.name = "T20 selezione completa del nome"
+            evidence.lifetime = .keepAlways
+            add(evidence)
+            return
+        }
         _ = try r3Native("restored focus and exact selection")
     }
     private func r3SelectAllName(_ field: XCUIElement) throws {
@@ -8567,6 +8575,7 @@ extension LocalAvailabilityRootUITests {
                 runID = UUID().uuidString.lowercased()
                 app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_FIXTURE"] = runID
                 app.launchEnvironment["TASK145_PERF_MODE"] = "seed"
+                app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_NATIVE_NAME"] = "1"
                 app.launchEnvironment["TASK145_PERF_GROUP"] = group
                 app.launchEnvironment["TASK145_PERF_SOURCE_PIN"] = sourcePin
                 app.launchEnvironment["TASK145_PERF_ARTIFACT_PIN"] = artifactPin
@@ -8876,13 +8885,14 @@ extension LocalAvailabilityRootUITests {
                 format: "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
             let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
-            let ready = selectAll.exists
-            let remaining = selectionDeadline - ProcessInfo.processInfo.systemUptime
-            guard (ready || (remaining > 0 && selectAll.waitForExistence(timeout: remaining))),
+            guard selectAll.waitForExistence(timeout: 5), selectAll.isHittable,
                   ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing")
             }
             selectAll.tap()
+            if field.identifier == "task144.product.name" {
+                try r3WaitNativeSelection(text: previous, start: 0, end: previous.utf16.count)
+            }
         }
         field.typeText(value.isEmpty ? XCUIKeyboardKey.delete.rawValue : value)
         guard field.value as? String == value else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_input_incomplete") }
