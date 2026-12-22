@@ -8074,7 +8074,10 @@ extension LocalAvailabilityRootUITests {
             #endif
             for number in 1...cycles {
                 stage = "cycle-\(number)"
-                let state = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + (mode == "cycles" ? 45 : 80))) {
+                let state = try t19Wait(
+                    deadline: min(deadline, ProcessInfo.processInfo.systemUptime + (mode == "cycles" ? 45 : 80)),
+                    waitingForPeriodicCycle: mode == "cycles"
+                ) {
                     ($0["completed"] as? Int ?? 0) >= number
                 }
                 let completedBeforeTabs = try XCTUnwrap(state["completed"] as? Int)
@@ -8473,7 +8476,7 @@ extension LocalAvailabilityRootUITests {
         return value
     }
 
-    private func t19Wait(deadline: TimeInterval, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
+    private func t19Wait(deadline: TimeInterval, waitingForPeriodicCycle: Bool = false, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
         // Every poll observes the current, exact native control. XCUIElementSnapshot
         // exposes a bounded value, so retrieve the complete live state only upon
         // a new digest. The digest never substitutes for the full state checks.
@@ -8483,31 +8486,43 @@ extension LocalAvailabilityRootUITests {
         var snapshots = 0
         var liveReads = 0
         var observedDigest: String?
+        var interval: TimeInterval = 0.2
         defer {
             print("TASK146_T19_PASSIVE_WAIT snapshots=\(snapshots) live-reads=\(liveReads) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
         }
         while ProcessInfo.processInfo.systemUptime < deadline {
             snapshots += 1
+            var unchanged = false
             if let snapshot = try? control.snapshot(), snapshot.elementType == .button,
                snapshot.identifier == identifier, let boundedValue = snapshot.value as? String,
                let digest = boundedValue.components(separatedBy: ";").first,
-               digest.hasPrefix(Self.t19StateDigestPrefix), digest != observedDigest {
-                liveReads += 1
-                let readback = control.value as? String ?? ""
-                if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
-                    // A publication may arrive between the two native reads.
-                    // Validate the actual live state and its own digest together.
-                    let value = try t19State(readback)
-                    observedDigest = readback.components(separatedBy: ";").first
-                    if value["error"] != nil {
-                        let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
-                        evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
-                        throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+               digest.hasPrefix(Self.t19StateDigestPrefix) {
+                if digest == observedDigest {
+                    unchanged = true
+                } else {
+                    liveReads += 1
+                    let readback = control.value as? String ?? ""
+                    if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
+                        // A publication may arrive between the two native reads.
+                        // Validate the actual live state and its own digest together.
+                        let value = try t19State(readback)
+                        observedDigest = readback.components(separatedBy: ";").first
+                        if value["error"] != nil {
+                            let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
+                            evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
+                            throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+                        }
+                        if predicate(value) { return value }
                     }
-                    if predicate(value) { return value }
                 }
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            // Only back off between identical snapshots of the periodic ledger.
+            // Every changed publication is validated above, before any sleep.
+            // Restore the fast cadence for the final seconds of the same window.
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            interval = waitingForPeriodicCycle && unchanged && remaining > 3.2
+                ? min(1.6, interval * 2) : 0.2
+            Thread.sleep(forTimeInterval: max(0, min(interval, remaining)))
         }
         throw NSError(domain: "Task145T19", code: 2, userInfo: [NSLocalizedDescriptionKey: "Bounded T19 observation timeout; do not retry or count missing cycles"])
     }
