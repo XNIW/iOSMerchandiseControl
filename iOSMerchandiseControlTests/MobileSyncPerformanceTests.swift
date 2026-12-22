@@ -124,7 +124,7 @@ final class MobileSyncPerformanceRecorder {
             measurements[metric] = seconds
             let pass = seconds <= maxSeconds
             gateRows.append(["metric": metric, "status": pass ? "PASS" : "FAIL", "seconds": seconds, "max_seconds": maxSeconds])
-            if !pass { failure = metric + "_absolute_max_exceeded" }
+            if !pass, failure == nil { failure = metric + "_absolute_max_exceeded" }
         }
         if failure == nil, let commit = names["saveCommit"], let render = names["saveRender"], commit > render {
             failure = "save_render_preceded_durable_commit"
@@ -290,7 +290,7 @@ final class MobileSyncPerformanceRecoveryProbe {
 
 @MainActor
 final class MobileSyncPerformanceProbeTests: XCTestCase {
-    func testRecoveryHoldQualificationRejectsLateEntryEarlyReleaseAndMissingEndpoints() {
+    func testRecoveryHoldQualificationRejectsLateEntryEarlyReleaseAndMissingEndpoints() throws {
         let second: UInt64 = 1_000_000_000
         let qualified: [String: UInt64] = ["t0": 0, "requestHeld": second,
             "optionsRender": 2 * second, "dataRender": 3 * second,
@@ -319,6 +319,26 @@ final class MobileSyncPerformanceProbeTests: XCTestCase {
         tooShort["durableReadbackVerified"] = 10 * second
         XCTAssertEqual(MobileSyncPerformanceRecorder.recoveryHoldQualificationFailure(marks: tooShort),
             "recovery_hold_shorter_than_10s")
+
+        // Un salvataggio lento non deve sostituire il primo errore osservato.
+        let recorder = try MobileSyncPerformanceRecorder(caseName: "first-failure")
+        defer { try? FileManager.default.removeItem(at: recorder.directory) }
+        let marks: [[String: Any]] = [
+            ["name": "t0", "ns": 0], ["name": "optionsRender", "ns": 3 * second],
+            ["name": "saveTap", "ns": 4 * second], ["name": "saveRender", "ns": 6 * second]
+        ]
+        let payload: [String: Any] = ["status": "PASS", "marks": marks]
+        for reason in [nil, "actual_held_request_minimum_or_ownership_missing"] as [String?] {
+            let id = reason ?? "first-metric"
+            XCTAssertThrowsError(try recorder.recordObservedUI(payload, sampleID: id, warmup: true,
+                                                               functionalFailure: reason)) { error in
+                guard case MobileSyncPerformanceRecorder.RecorderError.invariant(let first) = error else {
+                    return XCTFail("Errore di registrazione inatteso")
+                }
+                XCTAssertEqual(first, reason ?? "shell_absolute_max_exceeded")
+            }
+            XCTAssertTrue(recorder.hasRecordedUI(id))
+        }
     }
 
     func testHeldProbeRejectsMissingEntryAndTaskTermination() throws {

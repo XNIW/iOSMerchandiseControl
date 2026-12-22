@@ -4102,6 +4102,12 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         var failure = initialFailure
         let start = DispatchTime.now().uptimeNanoseconds
         var cancellationAt: UInt64?
+        func recordTerminationFailure(_ reason: String) {
+            if failure == nil { failure = reason }
+            else if failure != reason {
+                Task144RootObservation.performanceMetadata(["terminationFailure": reason])
+            }
+        }
         if failure == nil { transport.performance?.release() }
         while true {
             let flight = await AutomaticSyncSingleFlight.processShared.isRunning
@@ -4124,14 +4130,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             }
             if let terminal = remote?.lastFailedRequestTerminalNS, terminal >= start, now > terminal,
                now - terminal > 1_000_000_000, performanceHasActiveInvocation || flight {
-                failure = "owner_not_released_1s_after_failed_transport_terminal"
+                recordTerminationFailure("owner_not_released_1s_after_failed_transport_terminal")
             }
             if let request, now > request.requestDeadlineNS + 5_000_000_000 {
-                failure = "stalled_cancellation_request_alive_after_deadline_plus5s"; break
+                recordTerminationFailure("stalled_cancellation_request_alive_after_deadline_plus5s"); break
             }
             if !performanceHasActiveInvocation && !flight && request == nil { break }
             if let cancellationAt, now - cancellationAt > 5_000_000_000 {
-                failure = "stalled_owner_after_cancellation_5s"; break
+                recordTerminationFailure("stalled_owner_after_cancellation_5s"); break
             }
             // A live request before its deadline is WAITING. Neither request
             // count, polling nor phase labels can advance durable progress.
