@@ -8190,8 +8190,15 @@ extension LocalAvailabilityRootUITests {
                             XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 \(tab) tap must start within the original deadline")
                             point.tap()
                         } else {
+                            // XCTest sent a 50 ms tap to the center of History.
+                            // No selection request followed in the failing run.
+                            // Keep one native gesture, the original clock and the
+                            // same selected-state check. Never repeat a missed tap.
+                            let shortPress = mode == "repeated-material" && tab == "History"
+                            if shortPress { diagnostic["tapDriver"] = "native-element-press-150ms" }
                             diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
-                            button.tap()
+                            if shortPress { button.press(forDuration: 0.15) }
+                            else { button.tap() }
                         }
                         diagnostic["tapReturned"] = ProcessInfo.processInfo.systemUptime
                     }
