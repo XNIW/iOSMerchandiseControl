@@ -4078,6 +4078,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                       let scope = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner, allowsPendingSameScopeRecovery: true) else {
                     throw SyncStoreGenerationError.activationReadBackFailed
                 }
+                if variant == "price", !observed.receipt.intents.contains(where: {
+                    $0.entityKindRaw == LocalPendingChangeEntityKind.productPrice.rawValue
+                }) { throw SyncStoreGenerationError.activationReadBackFailed }
                 let ids = observed.receipt.intents.map(\.changeID)
                 var intents = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) }); intents.fetchLimit = 6
                 let pending = try context.fetch(intents)
@@ -4116,8 +4119,44 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             await finishPerformanceObservation(initialFailure: failure)
         }
     }
+    private func verifyPerformanceSavedBody() throws {
+        let context = ModelContext(controller.modelContainer), remoteID = Task145PerformanceConfiguration.targetID
+        var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID }); request.fetchLimit = 2
+        let rows = try context.fetch(request)
+        guard rows.count == 1, let saved = performanceSaveReceipt,
+              saved.sampleID == Task144RootObservation.performanceSampleID(),
+              saved.receipt.matches(controller.activeManifest), saved.receipt.matches(rows[0]) else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+    }
+
+    // Al termine del recupero il nuovo host può avviare un invio ordinario.
+    // Una pausa fra i due runtime non conferma gli intenti trasferiti. Leggere
+    // solo le conferme esatte su disco, senza avviare o anticipare la sync.
+    private func performanceSaveAcknowledged() throws -> Bool {
+        guard let saved = performanceSaveReceipt,
+              saved.sampleID == Task144RootObservation.performanceSampleID(),
+              saved.receipt.matches(controller.activeManifest),
+              saved.receipt.remoteID == Task145PerformanceConfiguration.targetID else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        let ids = saved.receipt.intents.map(\.changeID)
+        guard !ids.isEmpty, ids.count <= 5, Set(ids).count == ids.count else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        let context = ModelContext(controller.modelContainer)
+        var request = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) })
+        request.fetchLimit = 6
+        let changes = try context.fetch(request)
+        guard changes.count == ids.count, Set(changes.map(\.changeID)) == Set(ids) else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        return saved.receipt.isCloudConfirmed(by: changes)
+    }
+
     private func finishPerformanceObservation(initialFailure: String?) async {
         var failure = initialFailure
+        var lastCheckedResults: Int?
         let start = DispatchTime.now().uptimeNanoseconds
         var cancellationAt: UInt64?
         func recordTerminationFailure(_ reason: String) {
@@ -4153,7 +4192,42 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             if let request, now > request.requestDeadlineNS + 5_000_000_000 {
                 recordTerminationFailure("stalled_cancellation_request_alive_after_deadline_plus5s"); break
             }
-            if !performanceHasActiveInvocation && !flight && request == nil { break }
+            if !performanceHasActiveInvocation && !flight && request == nil {
+                guard failure == nil, Task145PerformanceConfiguration.recovery,
+                      !performanceObservationCapacityExceeded,
+                      performanceResults.values.allSatisfy({ result in
+                          [.success, .noWork, .busy].contains(result.status)
+                              && result.errorCode == nil && result.blockReason == nil
+                      }) else { break }
+                let boundary = max(start, max(remote?.lastRequestTerminalNS ?? start,
+                    Task144RootObservation.performanceLastDurableProgressNS() ?? start))
+                guard now <= boundary || now - boundary <= 10_000_000_000 else {
+                    failure = "local_no_durable_progress_10s"
+                    break
+                }
+                if lastCheckedResults != performanceResults.count {
+                    guard performanceRecoveryFinalizationIsCurrent() else {
+                        failure = "exact_success_finalization_journal_scope_body_not_qualified"
+                        break
+                    }
+                    do { try verifyPerformanceSavedBody() }
+                    catch {
+                        failure = "saved_body_not_preserved_after_actual_cutover"
+                        break
+                    }
+                    do {
+                        if try performanceSaveAcknowledged() {
+                            Task144RootObservation.performanceMark("postCutoverSaveAcknowledged",
+                                facts: "fresh-current-generation;all-exact-save-intents-acknowledged")
+                            break
+                        }
+                    } catch {
+                        failure = "post_cutover_intent_readback_failed"
+                        break
+                    }
+                    lastCheckedResults = performanceResults.count
+                }
+            }
             if let cancellationAt, now - cancellationAt > 5_000_000_000 {
                 recordTerminationFailure("stalled_owner_after_cancellation_5s"); break
             }
@@ -4169,6 +4243,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             "terminalActiveRequest": String(transport.performance?.activeRequest != nil),
             "actualLastInvocationTerminalNS": releaseNS.map(String.init) ?? "NOT_OBSERVED",
             "persistedJournalPhase": AccountBindingStore().pendingRecoveryJournal?.phase.rawValue ?? "none"])
+        if failure == nil, sharedFlight || performanceHasActiveInvocation || transport.performance?.activeRequest != nil {
+            failure = "runtime_restarted_before_final_observation"
+        }
         if failure == nil, performanceObservationCapacityExceeded { failure = "invocation_observation_capacity_exceeded" }
         if failure == nil, !Task145PerformanceConfiguration.offline {
             // A stopped runtime can have failed; inspect every exact completed invocation.
@@ -4184,20 +4261,37 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
         if failure == nil, Task145PerformanceConfiguration.recovery {
             do {
-                let context = ModelContext(controller.modelContainer), remoteID = Task145PerformanceConfiguration.targetID
-                var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID }); request.fetchLimit = 2
-                let rows = try context.fetch(request)
-                guard rows.count == 1, let saved = performanceSaveReceipt,
-                      saved.sampleID == Task144RootObservation.performanceSampleID(),
-                      saved.receipt.matches(controller.activeManifest), saved.receipt.matches(rows[0]) else {
-                    throw SyncStoreGenerationError.activationReadBackFailed
-                }
+                try verifyPerformanceSavedBody()
                 Task144RootObservation.performanceMark("postCutoverSavedBodyVerified", facts: "fresh-current-generation;actual-save-body-preserved;no-ACK-inference")
             } catch { failure = "saved_body_not_preserved_after_actual_cutover" }
         }
         if failure == nil {
             Task144RootObservation.performanceMark("runtimeReleased", facts: "all-exact-invocations-terminated;shared-flight-idle;no-active-request")
             try? await Task.sleep(for: .milliseconds(200)) // observe actual frame spanning cutover, outside UI latency windows
+        }
+        if failure == nil {
+            let active = await AutomaticSyncSingleFlight.processShared.isRunning
+            Task144RootObservation.performanceMetadata([
+                "terminalActiveInvocations": String(performanceInvocations.count),
+                "terminalSharedFlight": String(active),
+                "terminalActiveRequest": String(transport.performance?.activeRequest != nil)])
+            if active || performanceHasActiveInvocation || transport.performance?.activeRequest != nil {
+                failure = "runtime_restarted_during_final_observation"
+            } else if performanceObservationCapacityExceeded {
+                failure = "invocation_observation_capacity_exceeded"
+            } else if !Task145PerformanceConfiguration.offline, performanceResults.values.contains(where: {
+                ![SyncAutomaticRunStatus.success, .noWork, .busy].contains($0.status)
+                    || $0.errorCode != nil || $0.blockReason != nil
+            }) {
+                failure = "actual_invocation_outcome_not_successful"
+            } else if Task145PerformanceConfiguration.recovery {
+                do {
+                    guard performanceRecoveryFinalizationIsCurrent(), try performanceSaveAcknowledged() else {
+                        throw SyncStoreGenerationError.activationReadBackFailed
+                    }
+                    try verifyPerformanceSavedBody()
+                } catch { failure = "post_cutover_confirmation_not_current" }
+            }
         }
         performanceExport = Task144RootObservation.performanceSeal(status: failure == nil ? "PASS" : "FAIL", reason: failure ?? "")
     }
