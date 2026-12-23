@@ -1672,11 +1672,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let nativeWriter = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
         let adoptedIdentifier = "task145.r4.adopted-durable"
         let ownerBusyLabel = "Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."
-        // Both the root and editor can expose the same durable fixture fact.
-        // This is a status observation, not the action control's unique admission.
-        let adoptedFact = app.staticTexts.matching(identifier: adoptedIdentifier).firstMatch
-        let outcomeFact = app.staticTexts.matching(NSPredicate(format: "identifier == %@ OR label == %@",
-            adoptedIdentifier, ownerBusyLabel)).firstMatch
         var adoptedObserved = false
         for attempt in 0..<2 {
             let requestedAt = ProcessInfo.processInfo.systemUptime
@@ -1728,29 +1723,38 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             adoptionTiming.append("attempt=\(attempt + 1); geometry-start=\(geometryStarted); tap-start=\(tapStarted); tap-return=\(ProcessInfo.processInfo.systemUptime); deadline=\(adoptionDeadline); target=\(target.frame)")
             var ownerBusyObserved = false
             var observations = 0
+            // Observe both outcomes in one native hierarchy. Resolving three
+            // separate AX queries can span different writer states and consume
+            // the remaining time before a legitimate busy retry is admitted.
+            var observationError: Error?
+            var snapshotSeconds: TimeInterval = 0
             let outcome = NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else { return false }
                 observations += 1
-                let present = outcomeFact.exists
-                guard present, ProcessInfo.processInfo.systemUptime <= adoptionDeadline,
-                      let native = try? outcomeFact.snapshot(), native.elementType == .staticText,
-                      ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                if native.identifier == adoptedIdentifier {
-                    adoptedObserved = true
-                } else if native.label == ownerBusyLabel {
-                    // Preserve the original success-first precedence before an
-                    // actual ownerBusy result can admit the sole fresh retry.
-                    adoptedObserved = adoptedFact.exists
+                do {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let snapshot = try self.app.snapshot()
+                    snapshotSeconds += ProcessInfo.processInfo.systemUptime - start
+                    let nodes = try self.c3OptionsSnapshotNodes(snapshot, stage: "R4-adoption-outcome", downstream: [])
                     guard ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                    ownerBusyObserved = !adoptedObserved
+                    // Both root and editor can expose the same durable fact.
+                    // A concurrent success always takes precedence over busy.
+                    adoptedObserved = nodes.contains { $0.elementType == .staticText && $0.identifier == adoptedIdentifier }
+                    ownerBusyObserved = !adoptedObserved && nodes.contains {
+                        $0.elementType == .staticText && $0.label == ownerBusyLabel
+                    }
+                    return adoptedObserved || ownerBusyObserved
+                } catch {
+                    observationError = error
+                    return true // End the predicate wait and propagate the failure below.
                 }
-                return (adoptedObserved || ownerBusyObserved) && ProcessInfo.processInfo.systemUptime <= adoptionDeadline
             }
             let immediatelyObserved = outcome.evaluate(with: nil)
             let outcomeRemaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
             let completed = immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
                 XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)
-            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); snapshot-seconds=\(snapshotSeconds); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            if let observationError { throw observationError }
             guard completed, ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption outcome not observed within the same15second budget"); return
@@ -1854,8 +1858,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // the live enable/hit checks before a coordinate can be dispatched.
         let currentButtons = sheet.buttons.matching(identifier: "task145.product.resolution.adopt-remote")
         let adopt = currentButtons.element
-        guard currentButtons.count == 1, adopt.label == "Adopt current remote version",
-              adopt.isEnabled, adopt.isHittable, adopt.frame == button,
+        guard currentButtons.count == 1, adopt.isHittable,
+              let current = try? adopt.snapshot(), current.elementType == .button,
+              current.identifier == "task145.product.resolution.adopt-remote",
+              current.label == "Adopt current remote version", current.isEnabled, current.frame == button,
               window.frame == windowFrame, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let offset = CGVector(dx: (center.x - windowFrame.minX) / windowFrame.width,
                               dy: (center.y - windowFrame.minY) / windowFrame.height)
@@ -3715,7 +3721,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let pressStarted = ProcessInfo.processInfo.systemUptime
                 // The genuine field press avoids repeated root-coordinate
                 // resolutions during native event synthesis and retains one hold.
-                field.press(forDuration: 1.1)
+                do {
+                    // In the feedback editor, XCTest waited another 19.46s for
+                    // animations after the main loop had already reported idle.
+                    // Scope the runner setting to the one press. Keep the actual
+                    // menu observation, native input and original deadline.
+                    let ownsDriver = feedbackUI && task146OriginalAnimationIdleWait == nil
+                    defer { if ownsDriver { task146RestoreAnimationIdleDriver() } }
+                    if feedbackUI { try task146ConfigureAnimationIdleDriver() }
+                    guard ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                        throw NSError(domain: "Task145DomainUI", code: 2)
+                    }
+                    field.press(forDuration: 1.1)
+                }
                 let pressReturned = ProcessInfo.processInfo.systemUptime
                 let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: historyInputDeadline)
                 defer {
@@ -7206,7 +7224,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectNativeTab(route: route, label: titles[index],
-                                           identifier: try XCTUnwrap(nativeIdentifier), timing: &timing)
+                                           identifier: try XCTUnwrap(nativeIdentifier),
+                                           verifyStableTarget: observesInventoryTransition && state == "recovery",
+                                           timing: &timing)
                 } else {
                     var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7688,7 +7708,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
 
     private func t18SelectNativeTab(route: String, label: String, identifier: String,
-                                     timing: inout [String: Any]) throws {
+                                     verifyStableTarget: Bool, timing: inout [String: Any]) throws {
         let admissionStarted = ProcessInfo.processInfo.systemUptime
         let admissionDeadline = admissionStarted + 5
         timing["admissionStartedUptime"] = admissionStarted
@@ -7701,7 +7721,28 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // post-tap deadline. No fixed coordinate or alternate tap is allowed.
         var target = nativeAppTabTarget(label: label, identifier: identifier)
         var admissionAttempts = 1
-        if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
+        // The first recovery tap can race a replacement of the native bar.
+        // Require two consecutive, valid observations of the same geometry
+        // in the original admission window. Never replay a missed event.
+        if verifyStableTarget {
+            var stable = false
+            try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+            while ProcessInfo.processInfo.systemUptime < admissionDeadline {
+                let previous = target
+                admissionAttempts += 1
+                target = nativeAppTabTarget(label: label, identifier: identifier)
+                try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+                if let previous, let target {
+                    if previous.window == target.window && previous.bar == target.bar
+                        && previous.button.frame == target.button.frame && previous.offset == target.offset {
+                        stable = true
+                        break
+                    }
+                }
+            }
+            timing["stableTarget"] = stable
+            if !stable { target = nil }
+        } else if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
             let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
                 admissionAttempts += 1
@@ -8098,7 +8139,11 @@ extension LocalAvailabilityRootUITests {
                 let pid = try XCTUnwrap(row["pid"] as? Int)
                 let frame = try XCTUnwrap(row["frame"] as? Int)
                 XCTAssertGreaterThan(frame, 0)
-                let coordinateDrivenTabs = ["Database": "shippingbox", "Options": "gearshape"]
+                // History can be re-resolved by XCTest during a root replacement.
+                // Use the same current geometry and fresh selection proof as
+                // Database and Options for the thirty-cycle sequence only.
+                let coordinateDrivenTabs = ["Database": "shippingbox", "History": "clock.arrow.circlepath",
+                                            "Options": "gearshape"]
                 for tab in ["Database", "History", "Inventory", "Options"] {
                     XCTAssertEqual(app.state, .runningForeground)
                     let tabStart = ProcessInfo.processInfo.systemUptime
@@ -8290,7 +8335,7 @@ extension LocalAvailabilityRootUITests {
     }
 
     private func nativeAppTabTarget(label: String, identifier: String)
-        -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        -> (button: XCUIElementSnapshot, offset: CGVector, window: CGRect, bar: CGRect)? {
         guard let root = try? app.snapshot(), root.elementType == .application else { return nil }
         var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
         var bars: [(XCUIElementSnapshot, CGRect)] = []
@@ -8316,7 +8361,8 @@ extension LocalAvailabilityRootUITests {
         // Synthesize the native hit using the same snapshot's application frame.
         // XCTest no longer needs to re-resolve the TabBar during each coordinate step.
         return (target.button, CGVector(dx: (bounds.midX - rootFrame.minX) / rootFrame.width,
-                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height))
+                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height),
+                windowFrame, bar.frame)
     }
 
     private struct NativeTabButtonObservation {
@@ -8336,6 +8382,7 @@ extension LocalAvailabilityRootUITests {
         switch identifier {
         case "doc.on.doc": return image == "document.on.document.fill"
         case "shippingbox": return image == "shippingbox.fill"
+        case "clock.arrow.circlepath": return image == "clock.arrow.trianglehead.counterclockwise.rotate.90"
         case "gearshape": return image == "gearshape.fill"
         default: return false
         }
@@ -8421,6 +8468,22 @@ extension LocalAvailabilityRootUITests {
         ]
         XCTAssertEqual(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                              buttons: english), 0)
+        XCTAssertEqual(nativeTabTargetIndex(label: "历史", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: captured), 2)
+        XCTAssertEqual(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: english), 2)
+        let historyImage = "clock.arrow.trianglehead.counterclockwise.rotate.90"
+        for invalid in [
+            [button("History", "other", [historyImage], historyFrame)],
+            [button("History", "", [historyImage, "other"], historyFrame)],
+            [button("History", "", ["other"], historyFrame)],
+            [button("History", "clock.arrow.circlepath", [], historyFrame, enabled: false)],
+            english + [button("Other", "", [historyImage], inventoryFrame)],
+            english + [button("Other", "other", [], english[2].frame)]
+        ] {
+            XCTAssertNil(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath",
+                                              frame: bar, buttons: invalid))
+        }
         let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
         XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                            buttons: overlapping))

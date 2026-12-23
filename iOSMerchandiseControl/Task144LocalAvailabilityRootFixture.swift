@@ -1688,7 +1688,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         try control.note("c3-preparation-boundary", ["stage": stage])
     }
 
-    private var preparesT18Action: Bool {
+    fileprivate var t18ReleaseReady: Bool {
+        preparesT18Action && facts.contains("task145.seq6.ready")
+    }
+
+    fileprivate var preparesT18Action: Bool {
         observesT18TabTransitions && seq6Control?.state.scenario == .membershipRefusal
     }
 
@@ -7007,6 +7011,113 @@ private struct Task146DomainReleaseControl: UIViewRepresentable {
     }
 }
 
+/// Solo il produttore T18 action. Le notifiche di SwiftUI possono arrivare
+/// ravvicinate sotto carico. Conta il tempo dello stesso contatto UIKit,
+/// dalla pressione al rilascio, senza dedurlo dalla richiesta di XCTest.
+private struct T18ReleaseContact {
+    private let origin: CGPoint
+    private let start: TimeInterval
+    private var last: TimeInterval
+
+    init?(_ point: CGPoint, at timestamp: TimeInterval, in bounds: CGRect) {
+        guard timestamp.isFinite, bounds.contains(point) else { return nil }
+        origin = point
+        start = timestamp
+        last = timestamp
+    }
+
+    mutating func track(_ point: CGPoint, at timestamp: TimeInterval, in bounds: CGRect) -> Bool {
+        guard timestamp.isFinite, timestamp >= last, bounds.contains(point),
+              hypot(point.x - origin.x, point.y - origin.y) <= 10 else { return false }
+        last = timestamp
+        return true
+    }
+
+    var duration: TimeInterval { last - start }
+    var heldForOneSecond: Bool { duration >= 1 }
+}
+
+private struct T18ReleaseInput: UIViewRepresentable {
+    let fixture: Task144LocalAvailabilityRootFixture
+    let identifier: String
+
+    final class Control: UIControl {
+        weak var fixture: Task144LocalAvailabilityRootFixture? {
+            didSet { if fixture !== oldValue { resetContact() } }
+        }
+        private weak var finger: UITouch?
+        private var contact: T18ReleaseContact?
+
+        private func resetContact() {
+            finger = nil
+            contact = nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            resetContact()
+        }
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            resetContact()
+            guard touch.phase == .began, window != nil,
+                  fixture?.t18ReleaseReady == true,
+                  let start = T18ReleaseContact(touch.location(in: self), at: touch.timestamp, in: bounds)
+            else { return false }
+            finger = touch
+            contact = start
+            return true
+        }
+
+        private func track(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard touch === finger, let window, fixture?.t18ReleaseReady == true else { return false }
+            func accepts(_ sample: UITouch) -> Bool {
+                window.hitTest(sample.location(in: window), with: event) === self
+                    && contact?.track(sample.location(in: self), at: sample.timestamp, in: bounds) == true
+            }
+            for sample in event?.coalescedTouches(for: touch) ?? [] {
+                guard accepts(sample) else { return false }
+            }
+            return accepts(touch)
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard track(touch, with: event) else { resetContact(); return false }
+            return true
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            resetContact()
+            super.cancelTracking(with: event)
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            defer { resetContact() }
+            guard let touch, touch.phase == .ended, let fixture,
+                  track(touch, with: event), let contact else { return }
+            Task144ControlGestureObservation.record("contact.seconds.\(contact.duration)",
+                control: accessibilityIdentifier ?? "")
+            guard contact.heldForOneSecond else { return }
+            Task144ControlGestureObservation.record("perform-entry", control: accessibilityIdentifier ?? "")
+            fixture.release()
+        }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let control = Control(frame: .zero)
+        control.isAccessibilityElement = true
+        control.accessibilityLabel = "Release controlled transport"
+        control.accessibilityTraits = .button
+        control.accessibilityIdentifier = identifier
+        return control
+    }
+
+    func updateUIView(_ control: Control, context: Context) {
+        control.fixture = fixture
+        control.accessibilityValue = fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender()
+    }
+}
+
 private struct Task144ControlledRootControls: View {
     @ObservedObject var fixture: Task144LocalAvailabilityRootFixture
     let controlPrefix: String
@@ -7190,6 +7301,13 @@ private struct Task144ControlledRootControls: View {
                 if fixture.hasIndependentDomainHold {
                     Task146DomainReleaseControl(fixture: fixture, identifier: "\(controlPrefix).release")
                         .frame(height: 44)
+                } else if fixture.preparesT18Action {
+                    Text("Release controlled transport")
+                        .padding(8)
+                        .accessibilityHidden(true)
+                        .overlay {
+                            T18ReleaseInput(fixture: fixture, identifier: "\(controlPrefix).release")
+                        }
                 } else {
                     Text("Release controlled transport")
                         .padding(8).contentShape(Rectangle())
