@@ -12842,9 +12842,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertLessThanOrEqual(transport.counts().pages, ShopSyncRecoveryDomain.allCases.count * 2)
     }
 
-    private func makeActivatedUnfinalizedArchiveFixture() async throws -> (
-        AtomicRecoveryFixture, RemoteInventoryProductRow, SyncStoreGenerationManifest, AccountRecoveryJournalSnapshot
-    ) {
+    // La riapertura simula un altro processo. Al confine conserviamo solo
+    // identità e percorso, senza lasciare attivi i lettori del primo archivio.
+    private func prepareInterruptedArchive() async throws -> (Task145ReleasedFixtureSeed, RemoteInventoryProductRow) {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
         let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
@@ -12863,7 +12863,21 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTFail("The negative setup must stop after the actual durable cutover")
         } catch { XCTAssertEqual(error as? Task126OwnerStoreGateError, .cancelled) }
         XCTAssertTrue(interruptedAfterActivation)
-        let reopened = try reopenFixture(fixture)
+        await fixture.controller.retireLocalQualificationsForTesting()
+        return (Task145ReleasedFixtureSeed(fixture), product)
+    }
+
+    private func makeActivatedUnfinalizedArchiveFixture() async throws -> (
+        AtomicRecoveryFixture, RemoteInventoryProductRow, SyncStoreGenerationManifest, AccountRecoveryJournalSnapshot
+    ) {
+        let (seed, product) = try await prepareInterruptedArchive()
+        let reopened = try reopenFixture(seed)
+        // XCTest esegue i blocchi in ordine inverso. Termina le letture prima
+        // che il blocco registrato da makeFixture rimuova il database.
+        let cleanup = Task146HeldPreparationCleanup {
+            await reopened.controller.retireLocalQualificationsForTesting()
+        }
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
         let manifest = try XCTUnwrap(reopened.controller.activeManifest)
         let journal = try XCTUnwrap(AccountBindingStore(defaults: reopened.defaults).pendingRecoveryJournal)
         XCTAssertEqual(journal.phase, .activated)
