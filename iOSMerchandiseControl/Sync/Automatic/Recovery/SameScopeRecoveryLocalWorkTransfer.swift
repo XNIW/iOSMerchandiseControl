@@ -17,6 +17,9 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
         let destination = ModelContext(staging)
         source.autosaveEnabled = false
         destination.autosaveEnabled = false
+        // Discard any partial graph on a refused transfer. A successful
+        // overlay has already been saved and is read back independently.
+        defer { if destination.hasChanges { destination.rollback() } }
         let owner = scope.ownerUserID.uuidString.lowercased()
         var pendingDescriptor = FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
             $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"

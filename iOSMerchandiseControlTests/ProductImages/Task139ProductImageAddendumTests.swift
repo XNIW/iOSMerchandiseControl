@@ -116,7 +116,7 @@ final class Task139ProductImageAddendumTests: XCTestCase {
         let row = try sourceSlice(
             source,
             from: "private struct DatabaseProductRow",
-            through: "private var filteredSuppliers:"
+            through: "private struct SupplierNames<"
         )
 
         // La pagina che ospita la miniatura può essere ancora in memoria

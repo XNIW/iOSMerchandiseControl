@@ -139,7 +139,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 withUnsafeCurrentTask { $0?.cancel() }
             })
         let observedService = Task145CancellationObservedRecoveryProvider(base: service) { rawError = $0 }
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: observedService, activityRegistrationProvider: nil,
@@ -200,7 +200,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let markerBudgetProbe = Task145CoordinatorMarkerBudgetProbe(defaults: reopened.defaults, budgetKey: budgetKey)
         let healthy = AtomicRecoveryTestTransport(ownerUserID: reopened.ownerUserID,
             checkpoints: [checkpoint], productRows: [product], markerMutation: { markerBudgetProbe.capture() })
-        let freshRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let freshRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: reopened, transport: healthy),
@@ -924,7 +924,13 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: fixture.controller, storeGenerationLease: currentLease,
             defaults: fixture.defaults, decisionInputProvider: currentProvider,
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        defer { currentRoot.stop() }
+        addStoreFixtureCleanup {
+            currentRoot.stop()
+            runtime.releaseNext()
+            await currentRoot.awaitStoppedForegroundTaskForTesting()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await facade.cancellationTailForTesting?.value
+        }
         // This original witness still stops at runtime admission, before a
         // second facade call. It proves current-root liveness, not cloud ACK.
         currentRoot.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
@@ -1257,7 +1263,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
             defer { auth.close() }
             let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: nil,
                 recoverySnapshotPullProvider: recovery, activityRegistrationProvider: nil,
@@ -1332,7 +1338,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let checkpoint = makeCheckpoint(fixture: fixture, maxEventID: 0, seed: "task145-huge-retry-after")
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint])
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
@@ -1439,7 +1445,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } })
             closure.observe(facade, role: "legacy-facade")
             facade.cancellationLifecycleObservationForTesting = cancellationObservation
-            let runtime = RI08ObservedRealRuntime(facade: facade)
+            let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
             // The valid prepared journal now authorizes a qualified v4 phase, never
             // an error-text replay or a reset of the three historical attempts.
             let completed = expectation(description: "Qualified prepared legacy completes with its original history")
@@ -1760,7 +1766,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         var retryBytesBeforeScopeMutation: Data?
         var changedJournal: AccountRecoveryJournalSnapshot?
         var changedJournalBytes: Data?
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: reopened, transport: transport,
@@ -1847,7 +1853,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let nextLease = try XCTUnwrap(reopened.controller.captureLease(for: reopened.controller.modelContainer))
             let nextTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
                 checkpoints: [nextCheckpoint, nextCheckpoint, nextCheckpoint], productRows: [product], priceRows: prices)
-            let nextRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let nextRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: nil,
                 recoverySnapshotPullProvider: makeService(fixture: reopened, transport: nextTransport, maximumAttempts: 1, pageLimit: 1),
@@ -2294,7 +2300,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     })
                 let successorLease = try XCTUnwrap(successorFixture.controller.captureLease(for: successorFixture.controller.modelContainer))
                 var missingPrepublicationStages: Set<String> = []
-                let successorRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+                let successorRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                     authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                     historySessionProvider: nil, incrementalPullProvider: nil,
                     recoverySnapshotPullProvider: makeService(fixture: successorFixture, transport: successorTransport,
@@ -2443,7 +2449,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil, recoverySnapshotPullProvider: recovery,
             activityRegistrationProvider: nil,
@@ -2561,7 +2567,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 AccountBindingStore.accountHash(for: UUID()))
         }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: recovery, activityRegistrationProvider: nil,
@@ -4737,7 +4743,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
             checkpoints: [checkpoint], productRows: [ordinaryContinuationProduct(
                 fixture: fixture, id: productID, stock: 0)])
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: container,
                 remote: remote, defaults: fixture.defaults),
@@ -5028,7 +5034,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             }
             XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
             XCTAssertEqual(proof.remote.recordRequests.count, 0)
-            let runtime = RI08ObservedRealRuntime(facade: facade)
+            let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "Same-scope automatic resume finishes after actual Catalog ACK")
             runtime.expectedCompletions = [finished]
             let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth,
@@ -5187,7 +5193,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
                 defaults: fixture.defaults,
                 runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } })
-            let observed = RI08ObservedRealRuntime(facade: facade)
+            let observed = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "The real automatic plan finishes after prior journal completion")
             let journalFinalized = expectation(description: "beforeRun really completes the same-entity journal")
             let firstResult = expectation(description: "The first actual facade/engine result is observed")
@@ -5394,7 +5400,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     if completesDuringAdmission { try await completeJournal() }
                     try await MainActor.run { try controller.validateLease(lease) }
                 })
-            let observed = RI08ObservedRealRuntime(facade: facade)
+            let observed = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "\(phase): ordinary current generation plan finishes")
             let firstResult = expectation(description: "\(phase): first runtime result")
             let runtime = CompletingRuntime(underlying: observed, finished: finished, firstResult: firstResult,
@@ -5624,7 +5630,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
             checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)])
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: nil,
@@ -5743,7 +5749,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         })
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: fixture.controller.modelContainer,
                 remote: remote, defaults: fixture.defaults),
@@ -5845,7 +5851,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
             let pull = SyncEventIncrementalPullService(modelContainer: fixture.controller.modelContainer,
                 remote: proof.remote, defaults: fixture.defaults, storeGenerationController: fixture.controller)
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: pull,
                 recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
@@ -7037,6 +7043,66 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let reopened = try repository.loadActive()
         XCTAssertEqual(reopened.manifest?.generationID, fixture.controller.activeManifest?.generationID)
         XCTAssertEqual(mirror.watermark(for: mirrorScope), 43)
+    }
+
+    func testReopeningPreservesOpenSQLiteFamiliesAndRetiresOnlyClosedStores() async throws {
+        let (seed, activeID, retired) = try await holdStoresAcrossRecovery()
+        let legacy = seed.root.appendingPathComponent("legacy-default.store")
+        let repository = try SyncStoreGenerationRepository(
+            baseDirectory: seed.root.appendingPathComponent("generation-root"),
+            legacyDefaultStoreURL: legacy, defaults: try XCTUnwrap(UserDefaults(suiteName: seed.suiteName)))
+        XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        guard !FileManager.default.fileExists(atPath: retired.path) else {
+            return XCTFail("Closed generation should have been removed")
+        }
+        // With the SwiftData owner gone, a raw reader on any sidecar must
+        // still protect the whole family from the opportunistic sweep.
+        let probe = retired.deletingLastPathComponent().appendingPathComponent(
+            UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: probe, withIntermediateDirectories: false)
+        let database = probe.appendingPathComponent("store.store")
+        let sidecar = probe.appendingPathComponent("store.store-wal")
+        try Data([1]).write(to: database, options: .withoutOverwriting)
+        try Data([2]).write(to: sidecar, options: .withoutOverwriting)
+        try autoreleasepool {
+            let file = try FileHandle(forReadingFrom: sidecar)
+            defer { file.closeFile() }
+            XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+            XCTAssertEqual(try Data(contentsOf: database), Data([1]))
+            XCTAssertEqual(try Data(contentsOf: sidecar), Data([2]))
+        }
+        XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: probe.path))
+    }
+
+    private func holdStoresAcrossRecovery() async throws -> (Task145ReleasedFixtureSeed, UUID, URL) {
+        let fixture = try makeFixture()
+        let legacy = fixture.controller.modelContainer
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "open-file-cleanup", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let activeID = try XCTUnwrap(fixture.controller.activeManifest?.generationID)
+        let retired = fixture.temporaryRoot.appendingPathComponent("generation-root/generations")
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: retired, withIntermediateDirectories: true)
+        let url = retired.appendingPathComponent("store.store")
+        try autoreleasepool {
+            let old = try SyncStoreSchema.makeFileBackedContainer(at: url)
+            try withExtendedLifetime((legacy, old)) {
+                let repository = try physicalProofRepository(fixture)
+                XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath:
+                    fixture.temporaryRoot.appendingPathComponent("legacy-default.store").path))
+            }
+        }
+        await fixture.controller.retireLocalQualificationsForTesting()
+        return (Task145ReleasedFixtureSeed(fixture), activeID, retired)
     }
 
     func testLocalWriterMarksPhysicalProofDirtyBeforeCommitAndReopenRequalifies() async throws {
@@ -9707,7 +9773,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: controller, storeGenerationLease: admissionLease,
             defaults: fixture.defaults, decisionInputProvider: completedRecoveryDecisionProvider(fixture),
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        addTeardownBlock {
+        addStoreFixtureCleanup {
             let shouldWaitForReturn = await MainActor.run {
                 orchestrator.stop()
                 held.release() // Latched even if setup failed before the hold was installed.
@@ -9720,6 +9786,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 // never started it. Every expectation is waited at most once.
                 await self.fulfillment(of: [returnedB], timeout: 2)
             }
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await facade.cancellationTailForTesting?.value
         }
         orchestrator.handleScenePhaseChanged(.active)
         orchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
@@ -9943,7 +10011,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 }
                 await gate.wait()
             })
-        let runtime = RI08ObservedRealRuntime(facade: facade)
+        let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
         runtime.expectedCompletions = [finished]
         let orchestrator = SyncOrchestrator(automaticRuntime: runtime, authViewModel: auth.viewModel,
             activityCenter: ForegroundCloudWorkflowActivityCenter(), syncEventSignalWatcher: nil,
@@ -10588,7 +10656,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         defer { auth.close() }
         let pull = SyncEventIncrementalPullService(modelContainer: fixture.controller.modelContainer,
             remote: current.remote, defaults: fixture.defaults, storeGenerationController: fixture.controller)
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: fixture.controller.modelContainer,
                 remote: current.remote, defaults: fixture.defaults),
             productPriceProvider: nil, historySessionProvider: nil, incrementalPullProvider: pull,
@@ -10949,6 +11017,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let proof = setup.proof
             let fixture = proof.fixture
             var savedB: LocalPendingChangeCASToken?
+            defer { proof.remote.beforeCatalogResponse = nil }
             proof.remote.beforeCatalogResponse = {
                 guard savedB == nil else { throw SyncStoreGenerationError.activationReadBackFailed }
                 savedB = try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: fixture.controller.modelContainer,
@@ -11385,7 +11454,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 storeGenerationController: controller),
             activityRegistrationProvider: nil, deviceAuthorization: remote, defaults: fixture.defaults,
             runAdmissionValidator: { try await MainActor.run { try controller.validateLease(lease) } })
-        let runtime = RI08ObservedRealRuntime(facade: facade)
+        let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
         let orchestrator = makeOrdinaryOrchestrator(fixture: fixture, auth: auth,
             runtime: runtime, stateStore: stateStore)
         defer { orchestrator.stop() }
@@ -12147,7 +12216,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 try await MainActor.run { try controller.validateLease(lease) }
             }
         )
-        return RI08ObservedRealRuntime(facade: facade)
+        return RI08ObservedRealRuntime(test: self, facade: facade)
     }
 
     private func makeOrdinaryOrchestrator(
@@ -13887,6 +13956,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             baseDirectory: seed.root.appendingPathComponent("generation-root"),
             legacyDefaultStoreURL: seed.root.appendingPathComponent("legacy-default.store"), defaults: defaults)
         let controller = try SyncStoreGenerationController(repository: repository, defaults: defaults)
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(controller: controller, defaults: defaults, suiteName: seed.suiteName,
             temporaryRoot: seed.root, recoveryJournalURL: repository.recoveryJournalURL,
             recoveryFinalizationURL: repository.recoveryFinalizationURL, ownerUserID: seed.owner,
@@ -13920,6 +13990,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             repository: repository,
             defaults: fixture.defaults
         )
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(
             controller: controller,
             defaults: fixture.defaults,
@@ -14325,6 +14396,31 @@ extension XCTestCase {
         )
     }
 
+    /// XCTest can retain a registered block past execution. Release its captures
+    /// after the async work finishes, before the next LIFO block removes the store.
+    func addStoreFixtureCleanup(_ operation: @escaping @MainActor () async -> Void) {
+        let cleanup = Task146HeldPreparationCleanup(operation: operation)
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
+    }
+
+    // A weak observer does not extend the lifetime of a controller through
+    // tests that intentionally destroy and reopen the same store. XCTest
+    // executes this hook before the registered physical root cleanup.
+    func retireFixtureReadersBeforeRemoval(_ controller: SyncStoreGenerationController) {
+        let retired = Task146ReleasedReaders()
+        controller.onQualificationReleaseForTesting = { qualification, refresh in
+            retired.qualification = qualification
+            retired.refresh = refresh
+        }
+        addTeardownBlock { @MainActor [weak controller] in
+            await controller?.retireLocalQualificationsForTesting()
+            retired.refresh?.cancel()
+            retired.qualification?.cancel()
+            _ = await retired.qualification?.value
+            await retired.refresh?.value
+        }
+    }
+
     fileprivate func makeFixture(
         activationBoundaryProbe: @escaping @Sendable (SyncStoreActivationBoundary) -> Void = { _ in }
     ) throws -> AtomicRecoveryFixture {
@@ -14384,9 +14480,10 @@ extension XCTestCase {
             if let physicalLifetime {
                 try physicalLifetime.logicalTeardownCompleted()
             } else {
-                try? FileManager.default.removeItem(at: temporaryRoot)
+                try FileManager.default.removeItem(at: temporaryRoot)
             }
         }
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(
             controller: controller,
             defaults: defaults,
@@ -16014,6 +16111,12 @@ private final class Task145LivenessAdmissionRuntime: SyncAutomaticRuntimeProvidi
     func resumeAfterStoreReplacement() async { await initial.resumeAfterStoreReplacement() }
 }
 
+@MainActor
+private final class Task146ReleasedReaders {
+    var qualification: Task<Bool, Never>?
+    var refresh: Task<Void, Never>?
+}
+
 /// Release the joined test operation's captures before physical fixture cleanup.
 @MainActor
 private final class Task146HeldPreparationCleanup {
@@ -16143,7 +16246,19 @@ private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
     var expectedCompletions: [XCTestExpectation] = []
     var beforeRunForTesting: (() -> Void)?
     var afterRunForTesting: ((SyncAutomaticRunResult) -> Void)?
-    init(facade: AutomaticSyncRuntimeFacade) { self.facade = facade }
+    // stop() starts a cancellation task on the facade. Preserve only a
+    // pending cancellation until it is joined, never an unused fixture.
+    @MainActor private final class PendingCancellation {
+        var tail: Task<Void, Never>?
+    }
+    private let pending = PendingCancellation()
+    init(test: XCTestCase, facade: AutomaticSyncRuntimeFacade) {
+        self.facade = facade
+        test.addStoreFixtureCleanup { [pending] in
+            await pending.tail?.value
+            pending.tail = nil
+        }
+    }
     var isRunning: Bool { facade.isRunning }
     func run(action: SyncAction, source: SyncAutomaticTriggerSource) async -> SyncAutomaticRunResult {
         actions.append(action)
@@ -16161,7 +16276,10 @@ private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
         }
         return result
     }
-    func cancel() { facade.cancel() }
+    func cancel() {
+        facade.cancel()
+        pending.tail = facade.cancellationTailForTesting
+    }
     func cancelAndWait() async { await facade.cancelAndWait() }
     func resumeAfterStoreReplacement() async { await facade.resumeAfterStoreReplacement() }
 }
@@ -17205,7 +17323,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
             recoveryRemote: ShopSyncRecoveryRemoteAdapter(transport: transport, defaults: fixture.defaults),
             defaults: fixture.defaults, pageLimit: 25, maximumAttempts: 1)
         let forbidden = Task145PublishedForbiddenProviders()
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: forbidden, productPriceProvider: forbidden, historySessionProvider: forbidden,
             incrementalPullProvider: forbidden, recoverySnapshotPullProvider: service, activityRegistrationProvider: nil,
             deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
@@ -18355,7 +18473,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: nil, deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
@@ -18427,7 +18545,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: nil, deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
@@ -18936,6 +19054,17 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         XCTAssertTrue(try SameScopeRecoveryActiveWorkInspector.isContinuationDrained(container: reopened.controller.modelContainer))
     }
 
+
+    // Read each side independently. Materializing both ends of a
+    // bidirectional relationship in one SwiftData context can keep the
+    // entire store alive even when all readers have returned.
+    private func verifyTombstonePriceHistory(of product: Product, in container: ModelContainer) throws {
+        let context = ModelContext(container)
+        let parent = try CatalogConflictResolutionService.product(remoteID: try XCTUnwrap(product.remoteID), context: context)
+        XCTAssertEqual(parent.persistentModelID, product.persistentModelID)
+        XCTAssertEqual(parent.priceHistory.count, 1)
+    }
+
     func testR23ConflictServiceRejectsTombstoneWithPriceChildWithoutPartialDecisionAndQualifiesReopen() async throws {
         let prepared = try await makeR23ConflictServiceFixture()
         let fixture = prepared.setup.proof.fixture
@@ -18978,7 +19107,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let product = try CatalogConflictResolutionService.product(remoteID: productID, context: read)
         XCTAssertEqual(CatalogConflictProductValues(product: product), productBefore)
         XCTAssertNil(product.remoteDeletedAt)
-        XCTAssertEqual(product.priceHistory.count, 1)
+        try verifyTombstonePriceHistory(of: product, in: read.container)
         let price = try XCTUnwrap(read.fetch(FetchDescriptor<ProductPrice>()).first)
         XCTAssertEqual(try read.fetchCount(FetchDescriptor<ProductPrice>()), 1)
         XCTAssertEqual(price.product?.remoteID, productID)
@@ -19007,7 +19136,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let reopenedProduct = try CatalogConflictResolutionService.product(remoteID: productID, context: reopenedContext)
         XCTAssertEqual(CatalogConflictProductValues(product: reopenedProduct), productBefore)
         XCTAssertNil(reopenedProduct.remoteDeletedAt)
-        XCTAssertEqual(reopenedProduct.priceHistory.count, 1)
+        try verifyTombstonePriceHistory(of: reopenedProduct, in: reopenedContext.container)
         let reopenedPrice = try XCTUnwrap(reopenedContext.fetch(FetchDescriptor<ProductPrice>()).first)
         XCTAssertEqual(try reopenedContext.fetchCount(FetchDescriptor<ProductPrice>()), 1)
         XCTAssertEqual(LocalPendingChangeLogicalKey.productPriceFingerprintHash(reopenedPrice), child.fingerprint)

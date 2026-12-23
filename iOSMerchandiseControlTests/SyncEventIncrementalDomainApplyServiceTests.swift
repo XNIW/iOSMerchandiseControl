@@ -2823,7 +2823,7 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
             .appendingPathComponent("task139-file-rollback-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lifetime = try Task145AtomicOwnedRootLifetime.registerIfAdmitted(directory, family: "incremental-rollback", testName: self.name)
-        defer { Task145AtomicOwnedRootLifetime.finishOrRemove(directory, lifetime: lifetime) }
+        addStoreFixtureCleanup { Task145AtomicOwnedRootLifetime.finishOrRemove(directory, lifetime: lifetime) }
         let storeURL = directory.appendingPathComponent("active.store")
         let container = try SyncStoreSchema.makeFileBackedContainer(at: storeURL)
         do {
@@ -2895,6 +2895,7 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
         XCTAssertEqual(prices.count, 1)
         XCTAssertEqual(prices.first?.remoteID, existingPriceID)
         XCTAssertEqual(prices.first?.price, 1)
+        XCTAssertEqual(prices.first?.product?.remoteID, productID)
         XCTAssertEqual(history.count, 1)
         XCTAssertNil(history.first?.remoteDeletedAt)
         XCTAssertEqual(history.first?.title, "Before history")
@@ -2920,6 +2921,8 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
         let committedPrices = try durable.fetch(FetchDescriptor<ProductPrice>())
         XCTAssertEqual(committedPrices.count, 2)
         XCTAssertEqual(committedPrices.first(where: { $0.remoteID == incomingPriceID })?.price, 2)
+        XCTAssertEqual(committedPrices.first(where: { $0.remoteID == existingPriceID })?.price, 1)
+        XCTAssertTrue(committedPrices.allSatisfy { $0.product?.remoteID == productID })
         let committedHistory = try durable.fetch(FetchDescriptor<HistoryEntry>())
         XCTAssertEqual(committedHistory.count, 1)
         XCTAssertNotNil(committedHistory.first?.remoteDeletedAt)
@@ -3338,7 +3341,7 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
             .appendingPathComponent("task139-relation-rollback-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let lifetime = try Task145AtomicOwnedRootLifetime.registerIfAdmitted(directory, family: "incremental-relation", testName: self.name)
-        defer { Task145AtomicOwnedRootLifetime.finishOrRemove(directory, lifetime: lifetime) }
+        addStoreFixtureCleanup { Task145AtomicOwnedRootLifetime.finishOrRemove(directory, lifetime: lifetime) }
         let container = try SyncStoreSchema.makeFileBackedContainer(
             at: directory.appendingPathComponent("active.store")
         )

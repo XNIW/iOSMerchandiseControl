@@ -634,6 +634,7 @@ struct OptionsQualifiedSummaryFixture {
         binding.clearPendingReplacement()
         XCTAssertFalse(binding.hasPendingReplacementJournal)
         let controller = try SyncStoreGenerationController(repository: repository, defaults: defaults)
+        testCase.retireFixtureReadersBeforeRemoval(controller)
         let qualified = await controller.awaitLocalBodyQualification()
         XCTAssertTrue(qualified, "The actual persisted catalog readback must qualify before provider tests start.")
         guard qualified else { throw OptionsSummaryFixtureError.qualificationFailed }
@@ -649,7 +650,7 @@ struct OptionsQualifiedSummaryFixture {
 
     func registerProviderTeardown(_ provider: OptionsSyncSummaryProvider, testCase: XCTestCase) {
         cleanupState.pendingProviderDrains += 1
-        testCase.addTeardownBlock {
+        testCase.addStoreFixtureCleanup {
             await MainActor.run {
                 provider.refreshAll(context: self.context,
                     authSnapshot: OptionsSyncAuthSnapshot(isSignedIn: false, userID: nil),
@@ -662,7 +663,8 @@ struct OptionsQualifiedSummaryFixture {
                     self.cleanupState.pendingProviderDrains -= 1
                     return true
                 }) { return }
-                try await Task.sleep(nanoseconds: 10_000_000)
+                do { try await Task.sleep(nanoseconds: 10_000_000) }
+                catch { return XCTFail("Options provider teardown interrupted.") }
             }
             XCTFail("Options provider did not drain before fixture teardown.")
         }

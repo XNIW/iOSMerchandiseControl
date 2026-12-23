@@ -573,18 +573,25 @@ nonisolated enum Task126OwnerStoreGate {
             let freshContext = ModelContext(modelContainer)
             freshContext.autosaveEnabled = false
             try leaseStore.markDurableProofDirtyWithLeaseHeld(modelContainer)
-            #if DEBUG
             let result: Result
-            if PilotCommitTrace.b6ObservationEnabled {
-                // Value-only observation of the lease already held here; never
-                // call capture/revalidate or acquire the same lock from the hook.
-                result = try PilotCommitTrace.B6Context.$localLeaseGeneration.withValue(generation) {
-                    try mutation(freshContext)
-                }
-            } else { result = try mutation(freshContext) }
-            #else
-            let result = try mutation(freshContext)
-            #endif
+            do {
+                #if DEBUG
+                if PilotCommitTrace.b6ObservationEnabled {
+                    // Value-only observation of the lease already held here; never
+                    // call capture/revalidate or acquire the same lock from the hook.
+                    result = try PilotCommitTrace.B6Context.$localLeaseGeneration.withValue(generation) {
+                        try mutation(freshContext)
+                    }
+                } else { result = try mutation(freshContext) }
+                #else
+                result = try mutation(freshContext)
+                #endif
+            } catch {
+                // This context belongs exclusively to this mutation. Release
+                // unsaved models even if a relationship graph retains them.
+                freshContext.rollback()
+                throw error
+            }
             leaseStore.finishAcceptedLocalWriteWithLeaseHeld(modelContainer, ownerUserID: ownerUserID)
             return result
         }

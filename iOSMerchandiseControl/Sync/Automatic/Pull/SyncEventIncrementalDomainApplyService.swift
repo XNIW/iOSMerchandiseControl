@@ -1279,6 +1279,18 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
                         }
                         #endif
                         try context.transaction {
+                            // SwiftData can retain an unsaved child and parent after
+                            // rolling back their inverse relationship. Detach only
+                            // this attempt's insertions before the automatic rollback.
+                            var prepared = false
+                            defer {
+                                if !prepared {
+                                    for case let price as ProductPrice in context.insertedModelsArray {
+                                        price.product?.priceHistory.removeAll { $0 === price }
+                                    }
+                                    context.rollback()
+                                }
+                            }
                             let protected = try pendingRemoteIDs(
                                 context: context,
                                 ownerUserID: ownerUserID,
@@ -1490,6 +1502,7 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
                                 priceApplyMs: priceApplyMs,
                                 historyApplyMs: historyApplyMs
                             )
+                            prepared = true
                         }
                         #if DEBUG
                         let b6CommitReturnNS = PilotCommitTrace.b6Now()

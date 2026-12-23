@@ -1877,12 +1877,6 @@ struct DatabaseView: View {
         var hasOnlyActiveRows: Bool { CatalogWindow.allActive(rows) }
     }
 
-    @Query(sort: \Supplier.name, order: .forward)
-    private var suppliers: [Supplier]
-
-    @Query(sort: \ProductCategory.name, order: .forward)
-    private var categories: [ProductCategory]
-
     @State private var savedProductReceipt: LocalProductSaveReceipt?
     @State private var savedProductReadback: LocalProductSaveReadback?
     @State private var selectedDatabaseSection: DatabaseSection = .products
@@ -2420,7 +2414,16 @@ struct DatabaseView: View {
 
     private struct DatabaseNamedEntityRow: View {
         let name: String
-        let linkedProductsText: String
+        @Environment(\.modelContext) private var context
+        let relation: CatalogRelation
+        let revision: UInt64
+        @State private var count: Count?
+
+        private struct Count {
+            let relation: CatalogRelation
+            let revision: UInt64
+            let value: Int?
+        }
         let systemImage: String
         let onOpen: () -> Void
 
@@ -2439,7 +2442,18 @@ struct DatabaseView: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text(linkedProductsText)
+                        Group {
+                            if let count, count.relation == relation, count.revision == revision {
+                                Text(count.value.map { DatabaseView.linkedProductsText($0) } ?? L("inventory.home.error.loading_title"))
+                            } else {
+                                Text("…")
+                            }
+                        }
+                            .task(id: revision) {
+                                guard !Task.isCancelled else { return }
+                                count = Count(relation: relation, revision: revision,
+                                              value: try? relation.count(in: context))
+                            }
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -2642,7 +2656,8 @@ struct DatabaseView: View {
         let category: ProductCategory?
         let suppliers: [Supplier]
         let categories: [ProductCategory]
-        let products: [Product]
+        @State private var linkedCount: Int?
+        @State private var deletion: CatalogRelation.Confirmation?
         let pendingOwnerUserID: UUID?
         private let initialName: String
 
@@ -2658,7 +2673,6 @@ struct DatabaseView: View {
             category: ProductCategory?,
             suppliers: [Supplier],
             categories: [ProductCategory],
-            products: [Product],
             pendingOwnerUserID: UUID?
         ) {
             self.kind = kind
@@ -2666,7 +2680,6 @@ struct DatabaseView: View {
             self.category = category
             self.suppliers = suppliers
             self.categories = categories
-            self.products = products
             self.pendingOwnerUserID = pendingOwnerUserID
 
             let initialName: String
@@ -2690,21 +2703,6 @@ struct DatabaseView: View {
 
         private var trimmedName: String {
             CatalogTextPolicy.evaluate(name, for: kind.catalogTextField).value ?? ""
-        }
-
-        private var linkedProducts: [Product] {
-            switch kind {
-            case .supplier:
-                guard let supplier else { return [] }
-                return products.filter { product in
-                    product.supplier?.persistentModelID == supplier.persistentModelID
-                }
-            case .category:
-                guard let category else { return [] }
-                return products.filter { product in
-                    product.category?.persistentModelID == category.persistentModelID
-                }
-            }
         }
 
         private var replacementSuppliers: [Supplier] {
@@ -2745,6 +2743,28 @@ struct DatabaseView: View {
             }
         }
 
+        private var relation: CatalogRelation? {
+            if let supplier { return .supplier(supplier.persistentModelID) }
+            if let category { return .category(category.persistentModelID) }
+            return nil
+        }
+
+        private func refreshLinkedCount() {
+            linkedCount = try? relation?.count(in: context)
+        }
+
+        private func confirmDeletion() {
+            guard let relation else { return }
+            do {
+                deletion = try relation.confirmation(in: ModelContext(context.container), displayedCount: linkedCount)
+                showingDeleteConfirmation = true
+            } catch {
+                deletion = nil
+                refreshLinkedCount()
+                validationMessage = L("database.entity.save_failed")
+            }
+        }
+
         var body: some View {
             Form {
                 if let validationMessage {
@@ -2766,20 +2786,26 @@ struct DatabaseView: View {
                     Section {
                         LabeledContent(
                             L("database.entity.linked_products"),
-                            value: DatabaseView.linkedProductsText(linkedProducts.count)
+                            value: linkedCount.map { DatabaseView.linkedProductsText($0) } ?? L("inventory.home.error.loading_title")
                         )
                     }
 
                     Section {
                         Button(role: .destructive) {
-                            showingDeleteConfirmation = true
+                            confirmDeletion()
                         } label: {
                             Label(kind.deleteButtonTitle, systemImage: "trash")
                         }
+                        .disabled(linkedCount == nil)
                     } footer: {
                         Text(L("database.entity.delete_footer"))
                     }
                 }
+            }
+            .onAppear { refreshLinkedCount() }
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+                .compactMap(DatabaseView.savedCatalogContainer).receive(on: DispatchQueue.main)) { changed in
+                if changed == ObjectIdentifier(context.container) { refreshLinkedCount() }
             }
             .navigationTitle(navigationTitle)
             .toolbar {
@@ -2795,15 +2821,15 @@ struct DatabaseView: View {
                 validationMessage = nil
             }
             .confirmationDialog(
-                linkedProducts.isEmpty ? kind.deleteTitle : kind.deleteInUseTitle,
+                deletion?.count == 0 ? kind.deleteTitle : kind.deleteInUseTitle,
                 isPresented: $showingDeleteConfirmation,
                 titleVisibility: .visible
             ) {
-                if linkedProducts.isEmpty {
+                if deletion?.count == 0 {
                     Button(kind.deleteButtonTitle, role: .destructive) {
                         deleteEntity(replacement: nil)
                     }
-                } else {
+                } else if deletion != nil {
                     if hasExistingReplacement {
                         Button(kind.replaceExistingTitle) {
                             deleteSheet = .replaceExisting
@@ -2818,11 +2844,11 @@ struct DatabaseView: View {
                 }
                 Button(L("common.cancel"), role: .cancel) { }
             } message: {
-                Text(
-                    linkedProducts.isEmpty
-                        ? kind.deleteMessage(linkedProductCount: linkedProducts.count)
-                        : kind.deleteInUseMessage(linkedProductCount: linkedProducts.count)
-                )
+                if let linkedCount = deletion?.count {
+                    Text(linkedCount == 0
+                        ? kind.deleteMessage(linkedProductCount: linkedCount)
+                        : kind.deleteInUseMessage(linkedProductCount: linkedCount))
+                }
             }
             .confirmationDialog(
                 kind.removeAssignmentTitle,
@@ -2834,7 +2860,7 @@ struct DatabaseView: View {
                 }
                 Button(L("common.cancel"), role: .cancel) { }
             } message: {
-                Text(kind.deleteMessage(linkedProductCount: linkedProducts.count))
+                if let linkedCount = deletion?.count { Text(kind.deleteMessage(linkedProductCount: linkedCount)) }
             }
             .sheet(item: $deleteSheet) { sheet in
                 NavigationStack {
@@ -3123,6 +3149,9 @@ struct DatabaseView: View {
                 }
                 dismiss()
             } catch {
+                deleteSheet = nil
+                deletion = nil
+                refreshLinkedCount()
                 validationMessage = L("database.entity.save_failed")
             }
         }
@@ -3219,6 +3248,9 @@ struct DatabaseView: View {
                 }
                 dismiss()
             } catch {
+                deleteSheet = nil
+                deletion = nil
+                refreshLinkedCount()
                 validationMessage = L("database.entity.save_failed")
             }
         }
@@ -3229,9 +3261,8 @@ struct DatabaseView: View {
             accumulator: LocalPendingChangeAccumulator,
             context: ModelContext
         ) throws {
-            for product in try context.fetch(FetchDescriptor<Product>())
-                where product.remoteDeletedAt == nil
-                    && product.supplier?.persistentModelID == supplier.persistentModelID {
+            let relation = CatalogRelation.supplier(supplier.persistentModelID)
+            for product in try relation.productsForReassignment(in: context, confirmation: deletion) {
                 let baselineHash = LocalPendingChangeLogicalKey.productFingerprintHash(product)
                 product.supplier = replacement
                 try accumulator.recordProductChange(
@@ -3250,9 +3281,8 @@ struct DatabaseView: View {
             accumulator: LocalPendingChangeAccumulator,
             context: ModelContext
         ) throws {
-            for product in try context.fetch(FetchDescriptor<Product>())
-                where product.remoteDeletedAt == nil
-                    && product.category?.persistentModelID == category.persistentModelID {
+            let relation = CatalogRelation.category(category.persistentModelID)
+            for product in try relation.productsForReassignment(in: context, confirmation: deletion) {
                 let baselineHash = LocalPendingChangeLogicalKey.productFingerprintHash(product)
                 product.category = replacement
                 try accumulator.recordProductChange(
@@ -3606,27 +3636,20 @@ struct DatabaseView: View {
         }
     }
 
-    private var filteredSuppliers: [Supplier] {
-        let trimmed = namedEntityFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return suppliers }
-
-        return suppliers.filter { entityNameMatches($0.name, filter: trimmed) }
+    // La scheda Prodotti non apre le anagrafiche. L'editor e il selettore
+    // conservano tutti i nomi del solo tipo richiesto per sostituzioni e duplicati.
+    private struct SupplierNames<Content: View>: View {
+        @Query(sort: \Supplier.name, order: .forward) private var names: [Supplier]
+        let content: ([Supplier]) -> Content
+        init(@ViewBuilder content: @escaping ([Supplier]) -> Content) { self.content = content }
+        var body: some View { content(names) }
     }
 
-    private var filteredCategories: [ProductCategory] {
-        let trimmed = namedEntityFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return categories }
-
-        return categories.filter { entityNameMatches($0.name, filter: trimmed) }
-    }
-
-    /// I conteggi e la riassegnazione riguardano il negozio intero. La query
-    /// esiste solo nelle schede delle anagrafiche e nel loro editor.
-    private struct LinkedProducts<Content: View>: View {
-        @Query(sort: \Product.barcode) private var all: [Product]
-        let content: ([Product]) -> Content
-        init(@ViewBuilder content: @escaping ([Product]) -> Content) { self.content = content }
-        var body: some View { content(all) }
+    private struct CategoryNames<Content: View>: View {
+        @Query(sort: \ProductCategory.name, order: .forward) private var names: [ProductCategory]
+        let content: ([ProductCategory]) -> Content
+        init(@ViewBuilder content: @escaping ([ProductCategory]) -> Content) { self.content = content }
+        var body: some View { content(names) }
     }
 
     private var resolvedLanguageCode: String {
@@ -3823,9 +3846,9 @@ struct DatabaseView: View {
         case .products:
             productsContent
         case .suppliers:
-            LinkedProducts { suppliersContent(products: $0) }
+            SupplierNames { suppliersContent($0) }
         case .categories:
-            LinkedProducts { categoriesContent(products: $0) }
+            CategoryNames { categoriesContent($0) }
         } }
     }
 
@@ -4080,20 +4103,19 @@ struct DatabaseView: View {
     }
 
     @ViewBuilder
-    private func suppliersContent(products: [Product]) -> some View {
+    private func suppliersContent(_ suppliers: [Supplier]) -> some View {
+        let trimmed = namedEntityFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredSuppliers = trimmed.isEmpty ? suppliers : suppliers.filter { entityNameMatches($0.name, filter: trimmed) }
         if suppliers.isEmpty {
             namedEntityEmptyState(kind: .supplier, isFiltered: false)
         } else if filteredSuppliers.isEmpty {
             namedEntityEmptyState(kind: .supplier, isFiltered: true)
         } else {
-            let counts = products.reduce(into: [PersistentIdentifier: Int]()) { counts, product in
-                if let id = product.supplier?.persistentModelID { counts[id, default: 0] += 1 }
-            }
             List {
                 ForEach(filteredSuppliers) { supplier in
                     DatabaseNamedEntityRow(
                         name: supplier.name,
-                        linkedProductsText: Self.linkedProductsText(counts[supplier.persistentModelID, default: 0]),
+                        relation: .supplier(supplier.persistentModelID), revision: catalogRevision,
                         systemImage: "building.2"
                     ) {
                         namedEntityEditor = .editSupplier(supplier)
@@ -4109,20 +4131,19 @@ struct DatabaseView: View {
     }
 
     @ViewBuilder
-    private func categoriesContent(products: [Product]) -> some View {
+    private func categoriesContent(_ categories: [ProductCategory]) -> some View {
+        let trimmed = namedEntityFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredCategories = trimmed.isEmpty ? categories : categories.filter { entityNameMatches($0.name, filter: trimmed) }
         if categories.isEmpty {
             namedEntityEmptyState(kind: .category, isFiltered: false)
         } else if filteredCategories.isEmpty {
             namedEntityEmptyState(kind: .category, isFiltered: true)
         } else {
-            let counts = products.reduce(into: [PersistentIdentifier: Int]()) { counts, product in
-                if let id = product.category?.persistentModelID { counts[id, default: 0] += 1 }
-            }
             List {
                 ForEach(filteredCategories) { category in
                     DatabaseNamedEntityRow(
                         name: category.name,
-                        linkedProductsText: Self.linkedProductsText(counts[category.persistentModelID, default: 0]),
+                        relation: .category(category.persistentModelID), revision: catalogRevision,
                         systemImage: "folder"
                     ) {
                         namedEntityEditor = .editCategory(category)
@@ -4493,16 +4514,17 @@ struct DatabaseView: View {
         }
         .sheet(item: $namedEntityEditor) { presentation in
             AnyView(NavigationStack {
-                LinkedProducts { products in
-                    DatabaseNamedEntityEditorView(
-                        kind: presentation.kind,
-                        supplier: presentation.supplier,
-                        category: presentation.category,
-                        suppliers: suppliers,
-                        categories: categories,
-                        products: products,
-                        pendingOwnerUserID: currentPendingOwnerUserID
-                    )
+                switch presentation.kind {
+                case .supplier:
+                    SupplierNames { names in
+                        DatabaseNamedEntityEditorView(kind: .supplier, supplier: presentation.supplier, category: nil,
+                            suppliers: names, categories: [], pendingOwnerUserID: currentPendingOwnerUserID)
+                    }
+                case .category:
+                    CategoryNames { names in
+                        DatabaseNamedEntityEditorView(kind: .category, supplier: nil, category: presentation.category,
+                            suppliers: [], categories: names, pendingOwnerUserID: currentPendingOwnerUserID)
+                    }
                 }
             })
         }

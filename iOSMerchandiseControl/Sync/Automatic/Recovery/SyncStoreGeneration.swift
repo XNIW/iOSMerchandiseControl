@@ -6,6 +6,75 @@ import SwiftData
 import Darwin
 #endif
 
+/// Different repositories can reopen a root while the previous SwiftData
+/// stack is still alive. Serialize only admission to open and cleanup. SQLite
+/// initialization and all ordinary reads and writes stay outside this lock.
+private nonisolated final class GenerationStoreFiles: @unchecked Sendable {
+    static let shared = GenerationStoreFiles()
+    private struct Owner {
+        let path: String
+        weak var container: ModelContainer?
+    }
+    private let lock = NSLock()
+    private var opening = [String: Int]()
+    private var owners: [Owner] = []
+
+    func open(at url: URL, make: () throws -> ModelContainer) rethrows -> ModelContainer {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        lock.withLock { opening[path, default: 0] += 1 }
+        var result: ModelContainer?
+        defer {
+            lock.withLock {
+                if let count = opening[path], count > 1 { opening[path] = count - 1 }
+                else { opening.removeValue(forKey: path) }
+                owners.removeAll { $0.container == nil }
+                if let result { owners.append(Owner(path: path, container: result)) }
+            }
+        }
+        let container = try make()
+        result = container
+        return container
+    }
+
+    /// Keep a family intact if a container still owns it or SQLite has not
+    /// closed all descriptors yet. An inconclusive check defers cleanup too.
+    func removeIfClosed(at url: URL, remove: () -> Void) {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        lock.withLock {
+            guard opening[path] == nil,
+                  !owners.contains(where: { $0.path == path && $0.container != nil }),
+                  Self.descriptorsClosed(path) else { return }
+            remove()
+        }
+    }
+
+    private static func descriptorsClosed(_ path: String) -> Bool {
+        var family: [stat] = []
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            var info = stat()
+            if Darwin.lstat(path + suffix, &info) == 0 {
+                guard info.st_mode & S_IFMT == S_IFREG else { return false }
+                family.append(info)
+            } else if errno != ENOENT { return false }
+        }
+        if family.isEmpty { return true }
+        var limit = rlimit()
+        guard Darwin.getrlimit(RLIMIT_NOFILE, &limit) == 0,
+              limit.rlim_cur > 0, limit.rlim_cur <= 65_536 else { return false }
+        for fd in 0..<Int32(limit.rlim_cur) {
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0 else {
+                if errno == EBADF { continue }
+                return false
+            }
+            if family.contains(where: { $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 nonisolated enum SyncStoreSchema {
     static var schema: Schema {
         Schema([
@@ -43,7 +112,9 @@ nonisolated enum SyncStoreSchema {
             allowsSave: true,
             cloudKitDatabase: .none
         )
-        return try ModelContainer(for: schema, configurations: [configuration])
+        return try GenerationStoreFiles.shared.open(at: storeURL) {
+            try ModelContainer(for: schema, configurations: [configuration])
+        }
     }
 
     static func makeInMemoryContainer() throws -> ModelContainer {
@@ -1478,7 +1549,9 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
             let generation = UUID(uuidString: directory.lastPathComponent)
             guard generation != activeGenerationID, generation != resumableGeneration else { continue }
             deletionAttempts += 1
-            try? fileManager.removeItem(at: directory)
+            GenerationStoreFiles.shared.removeIfClosed(at: directory.appendingPathComponent("store.store")) {
+                try? fileManager.removeItem(at: directory)
+            }
         }
     }
 
@@ -1493,8 +1566,10 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
             URL(fileURLWithPath: legacyDefaultStoreURL.path + "-shm"),
             URL(fileURLWithPath: legacyDefaultStoreURL.path + "-wal")
         ]
-        for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
-            try? fileManager.removeItem(at: candidate)
+        GenerationStoreFiles.shared.removeIfClosed(at: legacyDefaultStoreURL) {
+            for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
+                try? fileManager.removeItem(at: candidate)
+            }
         }
     }
 
@@ -2027,7 +2102,18 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         return withdrewProof
     }
 
-    isolated deinit { cachedReadPublication?.revoke() }
+    #if DEBUG
+    /// Test fixtures can outlive a controller after a real reopen. Preserve
+    /// only the worker handles still outstanding at its deinitialization.
+    var onQualificationReleaseForTesting: (@MainActor (Task<Bool, Never>?, Task<Void, Never>?) -> Void)?
+    #endif
+
+    isolated deinit {
+        cachedReadPublication?.revoke()
+        #if DEBUG
+        onQualificationReleaseForTesting?(localBodyQualificationTask, durableQualificationRefreshTask)
+        #endif
+    }
 
     private func finishManifestQualification(_ identity: UUID, published: Bool, cancelled: Bool) {
         guard manifestQualificationID == identity else { return }

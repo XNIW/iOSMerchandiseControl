@@ -575,6 +575,53 @@ final class CatalogTextIntegrationTests: XCTestCase {
         try checkCatalogInMemoryAndOnDisk(assertNumericSearch)
     }
 
+    func testCatalogRelationCountsAndReassignmentAreScopedBeyondTheFirstPage() throws {
+        try checkCatalogInMemoryAndOnDisk { context in
+            let a = Supplier(name: "Origine")
+            let b = Supplier(name: "Destinazione")
+            let c = ProductCategory(name: "Categoria")
+            let d = ProductCategory(name: "Altro")
+            for n in 1...127 {
+                let row = Product(barcode: "LINK-\(n)", productName: "Articolo",
+                                  supplier: n > 100 ? a : b, category: n > 110 ? c : d)
+                if n == 122 { row.remoteDeletedAt = Date(timeIntervalSince1970: 1) }
+                context.insert(row)
+            }
+            try context.save()
+            let source = CatalogRelation.supplier(a.persistentModelID)
+            let category = CatalogRelation.category(c.persistentModelID)
+            XCTAssertEqual(try source.count(in: context), 27)
+            XCTAssertEqual(try category.count(in: context), 17)
+            XCTAssertThrowsError(try category.confirmation(in: context, displayedCount: nil))
+            XCTAssertThrowsError(try source.confirmation(in: context, displayedCount: 26))
+            let intent = try source.confirmation(in: context, displayedCount: 27)
+            let otherIntent = try category.confirmation(in: context, displayedCount: 17)
+            XCTAssertThrowsError(try category.productsForReassignment(in: context, confirmation: intent))
+            XCTAssertThrowsError(try source.productsForReassignment(in: context, confirmation: nil))
+            let substitute = Product(barcode: "LINK-128", supplier: a)
+            context.insert(substitute)
+            try context.save()
+            XCTAssertThrowsError(try source.productsForReassignment(in: ModelContext(context.container), confirmation: intent))
+            let first = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.barcode == "LINK-101" })).first)
+            first.supplier = b
+            try context.save()
+            XCTAssertEqual(try source.count(in: context), 27)
+            XCTAssertThrowsError(try source.productsForReassignment(in: ModelContext(context.container), confirmation: intent))
+            first.supplier = a
+            context.delete(substitute)
+            try context.save()
+            let rows = try source.productsForReassignment(in: context, confirmation: intent)
+            XCTAssertEqual(Set(rows.map(\.barcode)), Set((101...127).filter { $0 != 122 }.map { "LINK-\($0)" }))
+            for row in rows { row.supplier = b }
+            try context.save()
+            let other = ModelContext(context.container)
+            XCTAssertEqual(try source.count(in: other), 1)
+            XCTAssertEqual(try CatalogRelation.supplier(b.persistentModelID).count(in: other), 126)
+            XCTAssertEqual(try category.productsForReassignment(in: other, confirmation: otherIntent).count, 16)
+            XCTAssertThrowsError(try source.productsForReassignment(in: other, confirmation: intent))
+        }
+    }
+
     func testCatalogBarcodeOrderMatchesMobileCursorAcrossPages() throws {
         try checkCatalogInMemoryAndOnDisk(assertByteOrder)
     }

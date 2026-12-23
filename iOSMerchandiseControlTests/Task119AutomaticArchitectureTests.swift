@@ -1051,11 +1051,9 @@ final class Task119AutomaticArchitectureTests: XCTestCase {
             backgroundScheduler: SyncNoopBackgroundTaskScheduler()
         )
 
-        addTeardownBlock {
-            await MainActor.run {
-                orchestrator.stop()
-                runtime.finishCancellation()
-            }
+        addStoreFixtureCleanup {
+            orchestrator.stop()
+            runtime.finishCancellation()
             await runtime.cancelAndWait()
         }
         let freshCompleted = expectation(description: "The second real atomic recovery has completed")
