@@ -1634,7 +1634,12 @@ private struct SupabaseAutomaticSyncStatusCard: View {
                 .accessibilityElement(children: .combine)
             }
 
-            actionRow(canRetry: canRetry)
+            if dynamicTypeSize.isAccessibilitySize {
+                actionRow(canRetry: canRetry)
+                    .labelStyle(AccessibleActionLabelStyle())
+            } else {
+                actionRow(canRetry: canRetry)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent(
@@ -2047,6 +2052,20 @@ private struct SupabaseAutomaticSyncStatusCard: View {
             return "calendar.badge.clock"
         case .stale, .accountMismatch, .incomplete:
             return "exclamationmark.triangle"
+        }
+    }
+
+    // A bordered button can compress the title to two lines even when
+    // the actions are stacked. Let the title use the full available height.
+    private struct AccessibleActionLabelStyle: LabelStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                configuration.icon.accessibilityHidden(true)
+                configuration.title
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
