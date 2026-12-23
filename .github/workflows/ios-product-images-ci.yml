@@ -157,7 +157,12 @@ jobs:
         shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target"]') }}
     runs-on: ${{ inputs.task146_b2_arm_memory == true && 'macos-26-xlarge' || 'macos-26' }}
     timeout-minutes: ${{ inputs.task146_b2_arm_memory == true && 20 || 75 }}
+    # Publish the untouched stock build before booting the unit Simulator.
+    # A later unit failure must not discard an independently usable package.
+    outputs:
+      standard_arm: ${{ steps.native_upload.outcome }}
     env:
+      TASK146_NATIVE_ISOLATED_BUILDER: ${{ matrix.shard == 'unit-target' && 'true' || 'false' }}
       TASK146_FOCUSED_TESTS: ${{ inputs.task146_focused_tests || '' }}
       TASK144_A_CAMPAIGN: ${{ inputs.task144_a_campaign || false }}
       TASK146_B2_CPU_SAMPLING: ${{ inputs.task146_b2_cpu_sampling || false }}
@@ -353,7 +358,7 @@ jobs:
       - &build_native_debug
         name: Build Debug
         if: ${{ inputs.task146_reuse_native_run == '' && env.TASK146_NATIVE_ISOLATED_SHARD == '' }}
-        timeout-minutes: ${{ env.TASK146_NATIVE_ISOLATED_BUILDER == 'true' && 22 || 15 }}
+        timeout-minutes: ${{ env.TASK146_NATIVE_ISOLATED_BUILDER == 'true' && matrix.shard == 'ui-long-observation' && 22 || 15 }}
         env:
           TASK146_BUILD_SHARD: ${{ matrix.shard }}
         run: |
@@ -517,6 +522,7 @@ jobs:
 
       - &preserve_native_xctest
         name: Preserve exact ARM products
+        id: native_upload
         if: ${{ env.TASK146_NATIVE_ISOLATED_BUILDER == 'true' || (github.event_name == 'workflow_dispatch' && inputs.task146_export_ordinary_app == true && matrix.shard == 'focused' && inputs.task146_reuse_native_run == '') }}
         uses: actions/upload-artifact@v4
         with:
@@ -1063,23 +1069,23 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Each UI profile builds once. Extra dependency edges sequence admission;
-  # each runtime chain still requires success only from its own producer.
-  isolated-xctest-build:
-    if: &run_complete_native >-
-      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
-          inputs.task146_t17_candidate_release != true &&
-          (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
+  # Two macOS slots at most. Only the timed UI tests require the optimized
+  # Debug build. Its producer does not depend on the stock build or unit run.
+  isolated-timing-build:
+    if: >-
+      ${{ !cancelled() && (inputs.task146_b2_isolated == true ||
+          (inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true &&
+           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')))) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [ui-core]
+        shard: [ui-long-observation]
     env:
       TASK146_NATIVE_ISOLATED_BUILDER: 'true'
-    steps: &isolated_native_build_steps
+    steps:
       - name: Reject combined diagnostic modes
         if: >-
           ${{ inputs.task146_b2_isolated == true &&
@@ -1100,32 +1106,17 @@ jobs:
       - *record_native_disk_postflight
       - *preserve_native_disk_postflight
 
-  isolated-timing-build:
-    # Start with the unit shard and the first product build. Schedule the
-    # second product build before the two independent runtime chains.
-    needs: isolated-xctest-build
-    if: >-
-      ${{ !cancelled() && (inputs.task146_b2_isolated == true ||
-          (inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true &&
-           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')))) }}
-    name: Build isolated XCTest products (${{ matrix.shard }})
-    runs-on: macos-26
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [ui-long-observation]
-    env:
-      TASK146_NATIVE_ISOLATED_BUILDER: 'true'
-    steps: *isolated_native_build_steps
-
   isolated-xctest:
     name: XCTest (${{ matrix.shard }})
-    # Give the timing consumers a runner after their producer completes,
-    # while the unit shard is finishing. Then free the unit lane for UI.
-    # The extra admission edge does not make unit success a UI prerequisite.
-    needs: [isolated-xctest-build, isolated-timing-build, product-images]
-    if: ${{ !cancelled() && needs.isolated-xctest-build.result == 'success' }}
+    # Success also admits products from an unchanged successful producer
+    # when GitHub copies its job into a later attempt. Consumers always
+    # check the artifact, source trees, run, toolchain and profile themselves.
+    needs: product-images
+    if: &consume_standard_arm >-
+      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
+          inputs.task146_t17_candidate_release != true &&
+          (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) &&
+          (needs.product-images.result == 'success' || needs.product-images.outputs.standard_arm == 'success') }}
     runs-on: macos-26
     timeout-minutes: 75
     strategy:
@@ -1133,9 +1124,9 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {shard: ui-t18-es, product_shard: ui-core}
-          - {shard: ui-core, product_shard: ui-core}
-          - {shard: ui-core-continuation, product_shard: ui-core}
+          - {shard: ui-t18-es, product_shard: unit-target}
+          - {shard: ui-core, product_shard: unit-target}
+          - {shard: ui-core-continuation, product_shard: unit-target}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
@@ -1163,8 +1154,8 @@ jobs:
     # languages while the primary UI lane finishes the core scenarios.
     # A timing test failure leaves independently executable languages eligible.
     name: XCTest (${{ matrix.shard }})
-    needs: [isolated-xctest-build, isolated-timing-xctest, product-images]
-    if: ${{ !cancelled() && needs.isolated-xctest-build.result == 'success' }}
+    needs: [product-images, isolated-timing-xctest]
+    if: *consume_standard_arm
     runs-on: macos-26
     timeout-minutes: 75
     strategy:
@@ -1172,9 +1163,9 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - {shard: ui-t18-it, product_shard: ui-core}
-          - {shard: ui-t18-en, product_shard: ui-core}
-          - {shard: ui-t18-zh, product_shard: ui-core}
+          - {shard: ui-t18-it, product_shard: unit-target}
+          - {shard: ui-t18-en, product_shard: unit-target}
+          - {shard: ui-t18-zh, product_shard: unit-target}
     env:
       TASK146_NATIVE_ISOLATED_SHARD: ${{ matrix.shard }}
     steps: *native_xctest_steps
@@ -1183,7 +1174,10 @@ jobs:
     # Release follows the language lane, which follows the timing consumers.
     # At most the independent primary UI lane can still be active.
     needs: [product-images, isolated-timing-build, isolated-timing-xctest, isolated-language-xctest]
-    if: *run_complete_native
+    if: >-
+      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
+          inputs.task146_t17_candidate_release != true &&
+          (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     runs-on: macos-26
     timeout-minutes: 75
     steps:
@@ -1207,7 +1201,7 @@ jobs:
       ${{ always() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
           inputs.task146_t17_candidate_release != true &&
           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
-    needs: [product-images, isolated-xctest, isolated-xctest-build, isolated-timing-xctest, isolated-timing-build, isolated-language-xctest, product-images-release]
+    needs: [product-images, isolated-xctest, isolated-timing-xctest, isolated-timing-build, isolated-language-xctest, product-images-release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
