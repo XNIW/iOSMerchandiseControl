@@ -1813,7 +1813,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         orchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
         await fulfillment(of: [diagnostic, completed], timeout: 2)
         for _ in 0..<100 where state.state.phase.isAutomaticWorkActive { await Task.yield() }
-        orchestrator.stop()
+        await runtime.stopLegacyScenario(orchestrator)
         XCTAssertEqual(auth.networkBlocker.requestCount, 0)
         XCTAssertEqual(fixture.defaults.data(forKey: "\(prefix).automaticRecoveryAttempt.v1"), legacyBytes)
         XCTAssertEqual(runtime.actions, (mode == "duplicate-v1" || mode == "claim-flush") ? [] : [.fullRecovery], "Legacy admission never sends business push or event drain")
@@ -1870,7 +1870,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             nextOrchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
             await fulfillment(of: [nextCompleted], timeout: 2)
             for _ in 0..<100 where nextState.state.phase.isAutomaticWorkActive { await Task.yield() }
-            nextOrchestrator.stop()
+            await nextRuntime.stopLegacyScenario(nextOrchestrator)
             XCTAssertTrue(nextRuntime.results.last?.verifiedConvergence == true)
             XCTAssertNil(binding.pendingRecoveryJournal)
             XCTAssertEqual(fixture.defaults.data(forKey: "\(prefix).automaticRecoveryAttempt.v1"), legacyBytes)
@@ -2125,7 +2125,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 relaunched.submitForegroundTrigger(source: source, forceIncremental: true)
             }
             await fulfillment(of: [duplicate], timeout: 0.1)
-            relaunched.stop()
+            await runtime.stopLegacyScenario(relaunched)
             if ["stable", "unknown", "checkpoint-changed", "cancel"].contains(mode) {
                 task145PublishedAttachJSON(["fixture_mode": mode, "boundary": "after-relaunch",
                     "fixture_clock_epoch": clock.value.timeIntervalSince1970, "persisted_due_epoch": nextAllowedAt,
@@ -2158,7 +2158,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 }
                 await fulfillment(of: [dueCompleted], timeout: 2)
                 for _ in 0..<100 where dueState.state.phase.isAutomaticWorkActive { await Task.yield() }
-                dueOrchestrator.stop()
+                await runtime.stopLegacyScenario(dueOrchestrator)
                 await runtime.cancelAndWait()
                 await runtime.resumeAfterStoreReplacement()
                 XCTAssertEqual(runtime.actions, [.fullRecovery, .fullRecovery])
@@ -2328,7 +2328,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 successorOrchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
                 await fulfillment(of: [successorCompleted], timeout: 2)
                 for _ in 0..<100 where successorState.state.phase.isAutomaticWorkActive { await Task.yield() }
-                successorOrchestrator.stop()
+                await successorRuntime.stopLegacyScenario(successorOrchestrator)
                 XCTAssertEqual(successorRuntime.actions, [.fullRecovery])
                 if mode == "successor" {
                     XCTAssertTrue(successorRuntime.results.last?.verifiedConvergence == true)
@@ -16276,6 +16276,16 @@ private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
         }
         return result
     }
+    // The RPC and result still have the original XCTest deadline. After that
+    // check, join both owners before another launch can reuse the runtime or
+    // its expectations. cancelAndWait() would suspend the shared single flight.
+    func stopLegacyScenario(_ orchestrator: SyncOrchestrator) async {
+        orchestrator.stop()
+        await orchestrator.awaitStoppedForegroundTaskForTesting()
+        await pending.tail?.value
+        XCTAssertFalse(isRunning)
+    }
+
     func cancel() {
         facade.cancel()
         pending.tail = facade.cancellationTailForTesting
