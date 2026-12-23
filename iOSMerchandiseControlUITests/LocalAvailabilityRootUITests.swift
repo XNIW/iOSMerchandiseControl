@@ -3721,7 +3721,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let pressStarted = ProcessInfo.processInfo.systemUptime
                 // The genuine field press avoids repeated root-coordinate
                 // resolutions during native event synthesis and retains one hold.
-                field.press(forDuration: 1.1)
+                do {
+                    // In the feedback editor, XCTest waited another 19.46s for
+                    // animations after the main loop had already reported idle.
+                    // Scope the runner setting to the one press. Keep the actual
+                    // menu observation, native input and original deadline.
+                    let ownsDriver = feedbackUI && task146OriginalAnimationIdleWait == nil
+                    defer { if ownsDriver { task146RestoreAnimationIdleDriver() } }
+                    if feedbackUI { try task146ConfigureAnimationIdleDriver() }
+                    guard ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                        throw NSError(domain: "Task145DomainUI", code: 2)
+                    }
+                    field.press(forDuration: 1.1)
+                }
                 let pressReturned = ProcessInfo.processInfo.systemUptime
                 let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: historyInputDeadline)
                 defer {
@@ -7212,7 +7224,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectNativeTab(route: route, label: titles[index],
-                                           identifier: try XCTUnwrap(nativeIdentifier), timing: &timing)
+                                           identifier: try XCTUnwrap(nativeIdentifier),
+                                           verifyStableTarget: observesInventoryTransition && state == "recovery",
+                                           timing: &timing)
                 } else {
                     var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7694,7 +7708,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
 
     private func t18SelectNativeTab(route: String, label: String, identifier: String,
-                                     timing: inout [String: Any]) throws {
+                                     verifyStableTarget: Bool, timing: inout [String: Any]) throws {
         let admissionStarted = ProcessInfo.processInfo.systemUptime
         let admissionDeadline = admissionStarted + 5
         timing["admissionStartedUptime"] = admissionStarted
@@ -7707,7 +7721,28 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // post-tap deadline. No fixed coordinate or alternate tap is allowed.
         var target = nativeAppTabTarget(label: label, identifier: identifier)
         var admissionAttempts = 1
-        if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
+        // The first recovery tap can race a replacement of the native bar.
+        // Require two consecutive, valid observations of the same geometry
+        // in the original admission window. Never replay a missed event.
+        if verifyStableTarget {
+            var stable = false
+            try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+            while ProcessInfo.processInfo.systemUptime < admissionDeadline {
+                let previous = target
+                admissionAttempts += 1
+                target = nativeAppTabTarget(label: label, identifier: identifier)
+                try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+                if let previous, let target {
+                    if previous.window == target.window && previous.bar == target.bar
+                        && previous.button.frame == target.button.frame && previous.offset == target.offset {
+                        stable = true
+                        break
+                    }
+                }
+            }
+            timing["stableTarget"] = stable
+            if !stable { target = nil }
+        } else if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
             let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
                 admissionAttempts += 1
@@ -8296,7 +8331,7 @@ extension LocalAvailabilityRootUITests {
     }
 
     private func nativeAppTabTarget(label: String, identifier: String)
-        -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        -> (button: XCUIElementSnapshot, offset: CGVector, window: CGRect, bar: CGRect)? {
         guard let root = try? app.snapshot(), root.elementType == .application else { return nil }
         var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
         var bars: [(XCUIElementSnapshot, CGRect)] = []
@@ -8322,7 +8357,8 @@ extension LocalAvailabilityRootUITests {
         // Synthesize the native hit using the same snapshot's application frame.
         // XCTest no longer needs to re-resolve the TabBar during each coordinate step.
         return (target.button, CGVector(dx: (bounds.midX - rootFrame.minX) / rootFrame.width,
-                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height))
+                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height),
+                windowFrame, bar.frame)
     }
 
     private struct NativeTabButtonObservation {
