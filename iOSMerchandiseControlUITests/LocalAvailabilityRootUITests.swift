@@ -1672,11 +1672,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let nativeWriter = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
         let adoptedIdentifier = "task145.r4.adopted-durable"
         let ownerBusyLabel = "Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."
-        // Both the root and editor can expose the same durable fixture fact.
-        // This is a status observation, not the action control's unique admission.
-        let adoptedFact = app.staticTexts.matching(identifier: adoptedIdentifier).firstMatch
-        let outcomeFact = app.staticTexts.matching(NSPredicate(format: "identifier == %@ OR label == %@",
-            adoptedIdentifier, ownerBusyLabel)).firstMatch
         var adoptedObserved = false
         for attempt in 0..<2 {
             let requestedAt = ProcessInfo.processInfo.systemUptime
@@ -1728,29 +1723,38 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             adoptionTiming.append("attempt=\(attempt + 1); geometry-start=\(geometryStarted); tap-start=\(tapStarted); tap-return=\(ProcessInfo.processInfo.systemUptime); deadline=\(adoptionDeadline); target=\(target.frame)")
             var ownerBusyObserved = false
             var observations = 0
+            // Observe both outcomes in one native hierarchy. Resolving three
+            // separate AX queries can span different writer states and consume
+            // the remaining time before a legitimate busy retry is admitted.
+            var observationError: Error?
+            var snapshotSeconds: TimeInterval = 0
             let outcome = NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else { return false }
                 observations += 1
-                let present = outcomeFact.exists
-                guard present, ProcessInfo.processInfo.systemUptime <= adoptionDeadline,
-                      let native = try? outcomeFact.snapshot(), native.elementType == .staticText,
-                      ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                if native.identifier == adoptedIdentifier {
-                    adoptedObserved = true
-                } else if native.label == ownerBusyLabel {
-                    // Preserve the original success-first precedence before an
-                    // actual ownerBusy result can admit the sole fresh retry.
-                    adoptedObserved = adoptedFact.exists
+                do {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let snapshot = try self.app.snapshot()
+                    snapshotSeconds += ProcessInfo.processInfo.systemUptime - start
+                    let nodes = try self.c3OptionsSnapshotNodes(snapshot, stage: "R4-adoption-outcome", downstream: [])
                     guard ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                    ownerBusyObserved = !adoptedObserved
+                    // Both root and editor can expose the same durable fact.
+                    // A concurrent success always takes precedence over busy.
+                    adoptedObserved = nodes.contains { $0.elementType == .staticText && $0.identifier == adoptedIdentifier }
+                    ownerBusyObserved = !adoptedObserved && nodes.contains {
+                        $0.elementType == .staticText && $0.label == ownerBusyLabel
+                    }
+                    return adoptedObserved || ownerBusyObserved
+                } catch {
+                    observationError = error
+                    return true // End the predicate wait and propagate the failure below.
                 }
-                return (adoptedObserved || ownerBusyObserved) && ProcessInfo.processInfo.systemUptime <= adoptionDeadline
             }
             let immediatelyObserved = outcome.evaluate(with: nil)
             let outcomeRemaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
             let completed = immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
                 XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)
-            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); snapshot-seconds=\(snapshotSeconds); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            if let observationError { throw observationError }
             guard completed, ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption outcome not observed within the same15second budget"); return
@@ -1854,8 +1858,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // the live enable/hit checks before a coordinate can be dispatched.
         let currentButtons = sheet.buttons.matching(identifier: "task145.product.resolution.adopt-remote")
         let adopt = currentButtons.element
-        guard currentButtons.count == 1, adopt.label == "Adopt current remote version",
-              adopt.isEnabled, adopt.isHittable, adopt.frame == button,
+        guard currentButtons.count == 1, adopt.isHittable,
+              let current = try? adopt.snapshot(), current.elementType == .button,
+              current.identifier == "task145.product.resolution.adopt-remote",
+              current.label == "Adopt current remote version", current.isEnabled, current.frame == button,
               window.frame == windowFrame, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let offset = CGVector(dx: (center.x - windowFrame.minX) / windowFrame.width,
                               dy: (center.y - windowFrame.minY) / windowFrame.height)
