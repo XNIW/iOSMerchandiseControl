@@ -8139,7 +8139,11 @@ extension LocalAvailabilityRootUITests {
                 let pid = try XCTUnwrap(row["pid"] as? Int)
                 let frame = try XCTUnwrap(row["frame"] as? Int)
                 XCTAssertGreaterThan(frame, 0)
-                let coordinateDrivenTabs = ["Database": "shippingbox", "Options": "gearshape"]
+                // History can be re-resolved by XCTest during a root replacement.
+                // Use the same current geometry and fresh selection proof as
+                // Database and Options for the thirty-cycle sequence only.
+                let coordinateDrivenTabs = ["Database": "shippingbox", "History": "clock.arrow.circlepath",
+                                            "Options": "gearshape"]
                 for tab in ["Database", "History", "Inventory", "Options"] {
                     XCTAssertEqual(app.state, .runningForeground)
                     let tabStart = ProcessInfo.processInfo.systemUptime
@@ -8378,6 +8382,7 @@ extension LocalAvailabilityRootUITests {
         switch identifier {
         case "doc.on.doc": return image == "document.on.document.fill"
         case "shippingbox": return image == "shippingbox.fill"
+        case "clock.arrow.circlepath": return image == "clock.arrow.trianglehead.counterclockwise.rotate.90"
         case "gearshape": return image == "gearshape.fill"
         default: return false
         }
@@ -8463,6 +8468,22 @@ extension LocalAvailabilityRootUITests {
         ]
         XCTAssertEqual(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                              buttons: english), 0)
+        XCTAssertEqual(nativeTabTargetIndex(label: "历史", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: captured), 2)
+        XCTAssertEqual(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: english), 2)
+        let historyImage = "clock.arrow.trianglehead.counterclockwise.rotate.90"
+        for invalid in [
+            [button("History", "other", [historyImage], historyFrame)],
+            [button("History", "", [historyImage, "other"], historyFrame)],
+            [button("History", "", ["other"], historyFrame)],
+            [button("History", "clock.arrow.circlepath", [], historyFrame, enabled: false)],
+            english + [button("Other", "", [historyImage], inventoryFrame)],
+            english + [button("Other", "other", [], english[2].frame)]
+        ] {
+            XCTAssertNil(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath",
+                                              frame: bar, buttons: invalid))
+        }
         let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
         XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                            buttons: overlapping))
