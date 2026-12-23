@@ -69,12 +69,23 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         }
     }
 
+    /// Solo per il passo successivo della stessa ricerca. Il primo candidato
+    /// non mostrato è anche il riscontro del confine nel nuovo contesto.
+    struct Continuation: Sendable {
+        fileprivate let filter: Filter
+        fileprivate let window: CatalogWindow
+        fileprivate let overlapping: [String]
+        fileprivate let offset: Int
+        fileprivate let first: Data
+    }
+
     struct Page: Sendable {
         let codes: [String]
         let hasNext: Bool
         let total: Int?
         let read: Int
         let window: CatalogWindow
+        var continuation: Continuation?
 
         func resolve(in context: ModelContext) throws -> [Product] {
             guard !codes.isEmpty else { return [] }
@@ -172,7 +183,8 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
     }
 
     /// Solo i codici passano dal contesto di lettura alla vista.
-    func search(in context: ModelContext, filter: Filter, anchor: Data? = nil) throws -> Page {
+    func search(in context: ModelContext, filter: Filter, anchor: Data? = nil,
+                resuming cursor: Continuation? = nil) throws -> Page {
         try Task.checkCancellation()
         if filter.allowed?.isEmpty == true {
             return Page(codes: [], hasNext: false, total: 0, read: 0, window: CatalogWindow())
@@ -203,10 +215,11 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
 
         let narrowed = DatabaseView.searchCandidates(for: filter.term)
         var request = narrowed ?? Self.textCandidates(filter.term) ?? Self.active
-        request.fetchLimit = Self.block
-        var hits = 0
+        let resume = anchor == nil && cursor?.window == self && cursor?.filter == filter ? cursor : nil
+        var codes = resume?.overlapping ?? []
+        var hits = resume == nil ? 0 : offset + codes.count
         var read = 0
-        var codes: [String] = []
+        var next: Continuation?
         // Per i filtri numerici selettivi si può mostrare anche il totale esatto.
         // Il conteggio non mantiene in vita i modelli delle pagine precedenti.
         let countAll = narrowed != nil && self == CatalogWindow()
@@ -217,10 +230,21 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
         var preceding: [String] = []
         while true {
             try Task.checkCancellation()
-            request.fetchOffset = read
+            let start = (resume?.offset ?? 0) + read
+            let batch = resume != nil && read == 0 ? Self.step + 1 : Self.block
+            request.fetchOffset = start
+            request.fetchLimit = batch
             let rows = try context.fetch(request)
+            if let resume, read == 0,
+               rows.first?.databaseRowID != resume.first || rows.first.map(filter.includes) != true {
+                // Il prefiltro non ha più la stessa frontiera. Rileggere la
+                // finestra originale senza riusare i codici precedenti.
+                let fresh = try search(in: context, filter: filter)
+                return Page(codes: fresh.codes, hasNext: fresh.hasNext, total: fresh.total,
+                            read: rows.count + fresh.read, window: fresh.window, continuation: fresh.continuation)
+            }
             read += rows.count
-            for row in rows where filter.includes(row) {
+            for (index, row) in rows.enumerated() where filter.includes(row) {
                 if waitingForAnchor {
                     if row.databaseRowID == anchor {
                         waitingForAnchor = false
@@ -233,22 +257,30 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
                         preceding.append(row.barcode)
                     }
                 }
+                if anchor == nil && hits == window.offset + window.limit {
+                    var following = window
+                    following.forward()
+                    next = Continuation(filter: filter, window: following,
+                        overlapping: Array(codes.dropFirst(following.offset - window.offset)),
+                        offset: start + index, first: row.databaseRowID)
+                }
                 if hits >= window.offset && codes.count < window.limit { codes.append(row.barcode) }
                 hits += 1
                 if !countAll && !waitingForAnchor && hits > window.offset + window.limit {
-                    return Page(codes: codes, hasNext: true, total: nil, read: read, window: window)
+                    return Page(codes: codes, hasNext: true, total: nil, read: read, window: window, continuation: next)
                 }
             }
-            if rows.count < Self.block { break }
+            if rows.count < batch { break }
         }
-        return Page(codes: codes, hasNext: hits > window.offset + window.limit, total: hits, read: read, window: window)
+        return Page(codes: codes, hasNext: hits > window.offset + window.limit, total: hits, read: read, window: window, continuation: next)
     }
 
-    func read(container: ModelContainer, filter: Filter, anchor: Data?) async throws -> Page {
+    func read(container: ModelContainer, filter: Filter, anchor: Data?,
+              resuming cursor: Continuation? = nil) async throws -> Page {
         let task = Task.detached(priority: .userInitiated) {
             let context = ModelContext(container)
             context.autosaveEnabled = false
-            return try search(in: context, filter: filter, anchor: anchor)
+            return try search(in: context, filter: filter, anchor: anchor, resuming: cursor)
         }
         return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
     }

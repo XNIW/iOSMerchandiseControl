@@ -612,6 +612,22 @@ final class CatalogTextIntegrationTests: XCTestCase {
                 result += actual
             }
             XCTAssertEqual(result, expected, text)
+            if !text.isEmpty {
+                var current = CatalogWindow()
+                let first = try current.search(in: context, filter: .init(text))
+                let cursor = try XCTUnwrap(first.continuation)
+                current.forward()
+                let more = try current.search(in: context, filter: .init(text), resuming: cursor)
+                XCTAssertEqual(try more.resolve(in: context).map(\.databaseRowID), Array(expected.prefix(40)))
+                XCTAssertEqual(more.read, 21)
+                let other = try current.search(in: context, filter: .init("assente"), resuming: cursor)
+                XCTAssertTrue(other.codes.isEmpty)
+                current.forward()
+                let last = try current.search(in: context, filter: .init(text), resuming: more.continuation)
+                XCTAssertEqual(try last.resolve(in: context).map(\.databaseRowID), expected)
+                XCTAssertEqual(last.read, 7)
+                XCTAssertNil(last.continuation)
+            }
             let restored = try CatalogWindow().search(in: context, filter: .init(text), anchor: expected[38])
             XCTAssertEqual(restored.window.offset, 28)
             XCTAssertEqual(restored.codes.dropFirst(10).first.map { Data($0.utf8) }, expected[38])
@@ -754,6 +770,32 @@ final class CatalogTextIntegrationTests: XCTestCase {
         let broad = try CatalogWindow().search(in: context, filter: .init("456"))
         XCTAssertEqual(broad.codes, candidates.prefix(20).map(\.barcode))
         XCTAssertEqual(broad.total, 1_004)
+        var nextWindow = CatalogWindow()
+        var resumedPage = broad
+        for _ in 1...6 {
+            nextWindow.forward()
+            resumedPage = try nextWindow.search(in: context, filter: .init("456"), resuming: try XCTUnwrap(resumedPage.continuation))
+            let wanted = candidates.dropFirst(nextWindow.offset).prefix(nextWindow.limit)
+            XCTAssertEqual(try resumedPage.resolve(in: context).map(\.databaseRowID), wanted.map(\.databaseRowID))
+            XCTAssertEqual(resumedPage.read, CatalogWindow.step + 1)
+        }
+        XCTAssertEqual(nextWindow.offset, 40)
+        XCTAssertEqual(nextWindow.limit, 100)
+
+        // La riga non ancora mostrata è stata ritirata. Non si può
+        // riutilizzare la posizione, anche se il prefiltro SQL la include.
+        let boundary = candidates[20]
+        boundary.remoteDeletedAt = Date()
+        try context.save()
+        var expanded = CatalogWindow()
+        expanded.forward()
+        let direct = try expanded.search(in: context, filter: .init("456"))
+        let fallback = try expanded.search(in: context, filter: .init("456"), resuming: broad.continuation)
+        XCTAssertEqual(fallback.codes, direct.codes)
+        XCTAssertFalse(fallback.codes.contains(boundary.barcode))
+        XCTAssertEqual(fallback.read, direct.read + CatalogWindow.step + 1)
+        boundary.remoteDeletedAt = nil
+        try context.save()
         XCTAssertEqual(try CatalogWindow().search(in: context, filter: .init("Z10999")).codes, ["Z10999"])
         XCTAssertEqual(candidates.map(\.databaseRowID), expected.map(\.databaseRowID))
         let anchor = candidates[999].databaseRowID

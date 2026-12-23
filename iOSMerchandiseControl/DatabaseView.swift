@@ -1872,6 +1872,7 @@ struct DatabaseView: View {
         let rows: [Product]
         let next: Bool
         let total: Int?
+        var continuation: CatalogWindow.Continuation?
 
         var hasOnlyActiveRows: Bool { CatalogWindow.allActive(rows) }
     }
@@ -3907,8 +3908,16 @@ struct DatabaseView: View {
                 try await Task.sleep(for: .milliseconds(75))
             }
             guard current() else { return }
+            let cursor: CatalogWindow.Continuation?
+            if let prior, prior.request.scope == request.scope,
+               prior.request.presentation == request.presentation, prior.request.revision == request.revision,
+               prior.request.filter == request.filter, prior.hasOnlyActiveRows {
+                cursor = prior.continuation
+            } else {
+                cursor = nil
+            }
             let page = try await request.window.read(container: context.container, filter: request.filter,
-                                                      anchor: anchor)
+                                                     anchor: anchor, resuming: cursor)
             guard current() else { return }
             if page.codes.isEmpty && request.window.offset > 0 {
                 restoredAnchor = nil
@@ -3922,7 +3931,8 @@ struct DatabaseView: View {
             restoredAnchor = nil
             if let anchor, resolved.contains(where: { $0.databaseRowID == anchor }) { productScrollAnchor = anchor }
             catalogWindow = page.window
-            catalogPage = DisplayedPage(request: pageRequest, rows: resolved, next: page.hasNext, total: page.total)
+            catalogPage = DisplayedPage(request: pageRequest, rows: resolved, next: page.hasNext,
+                                        total: page.total, continuation: page.continuation)
         } catch {
             if current() { catalogReadError = request }
         }
