@@ -525,7 +525,9 @@ nonisolated enum Task126OwnerStoreGate {
                 throw Task126OwnerStoreGateError.retiredStoreGeneration
             case .active:
                 if leaseStore.activeManifestWithLeaseHeld(modelContainer) != nil,
-                   !leaseStore.hasCurrentLocalBodyProofWithLeaseHeld(modelContainer) {
+                   !permitsSameScopeLocalAccessWithLeaseHeld(
+                       modelContainer: modelContainer, ownerUserID: ownerUserID, defaults: defaults
+                   ) {
                     throw Task126OwnerStoreGateError.bindingMismatch
                 }
                 let bindingStore = AccountBindingStore(defaults: defaults)

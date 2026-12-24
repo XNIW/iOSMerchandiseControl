@@ -357,6 +357,7 @@
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testUnexplainedCleanBodyCorruptionIsNotLocalAvailabilityAfterReopenOrFreshBinding",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testUnknownRecoveryFailureDoesNotRenewBudgetJustBecauseTimePasses",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testUppercaseRPCPriceUsesCanonicalDecimalForVerifiedMaterialization",
+        "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testValidatedOfflineWriterRequiresLiveOwnerAndUnchangedSelectionDuringDiscovery",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testValidatedOrdinaryApplyAndAcknowledgedSaveRemainLocallyUsableAfterReopen",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testVerifiedDiskRecoveryAllowsNoEventsPollBeforeThirdOrdinaryAutomaticCatalogUpdate",
         "iOSMerchandiseControlTests/AtomicGenerationRecoverySnapshotPullServiceTests/testVerifiedDiskRecoveryAllowsOrdinaryAutomaticUpdateAfterFreshOpen",
@@ -862,6 +863,7 @@
         "iOSMerchandiseControlTests/ShopContextTests/testSlowCheckingKeepsPreviouslyAuthorizedLocalShopBeforeResponse",
         "iOSMerchandiseControlTests/ShopContextTests/testTransientDiscoveryFailureKeepsSameScopeRecoveryLocalShopWithoutOnlinePermission",
         "iOSMerchandiseControlTests/ShopContextTests/testTransientDiscoveryRetryCoalescesAndRevalidatesSameScope",
+        "iOSMerchandiseControlTests/ShopContextTests/testUnresolvedSelectionCannotOverridePermissionRefusalOrCrossAccounts",
         "iOSMerchandiseControlTests/ShopContextTests/testZeroLinkedShopsKeepsLegacyCleanPresentation",
         "iOSMerchandiseControlTests/ShopSyncRecoveryContractTests/testCheckpointChainMatchesBackendGoldenVectorWithUTF8ByteCounts",
         "iOSMerchandiseControlTests/ShopSyncRecoveryContractTests/testControllerRejectsMismatchedDefaultsOwnership",
@@ -1880,6 +1882,8 @@
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testDiagnosticsUsesAuthenticatedResolvedShopInsteadOfHistoricalWatermark",
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testDurableRecoveryJournalDominatesEveryNonTerminalResultAndRelaunch",
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testExplicitRecoveryResetAndJournalProgressUseFreshBoundedBudget",
+        "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testFreshEditBindsOnlyAcknowledgedParentIDsInEitherOrder",
+        "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testFreshEditUsesRawVersionAndKeepsBothValuesOnFirstConditionalMiss",
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testInvalidPendingSupplierPreservesDependentProductAndAllowsIndependentProduct",
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testInvalidSupplierIsolationDoesNotBypassCorruptSealedAttempt",
         "iOSMerchandiseControlTests/Task118AutomaticDomainTests/testInvalidSupplierPartialProgressKeepsAttentionAndIndependentSteps",
@@ -2420,7 +2424,7 @@
     "iOSMerchandiseControlTests/OptionsSyncSummaryProviderTests/testMetadataOnlyMissingBindingAndUnqualifiedSameScopeStayUnavailable",
     "iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testT18_en_normal_dark_idle"
   ],
-  "source": "Runtime discovery must match all 2136 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard and the native tab identity regression to ui-core and the relation editor visibility regression to ui-core-continuation. Includes six same-scope transient shop-discovery, cancellation, bounded retry and scope-retention regressions in unit-target.",
+  "source": "Runtime discovery must match all 2140 enabled selectors before each shard dispatch. Discovery errors and disabledTests must be empty. Retains the unit and UI coverage, shared probes, B21 auth storage tests, physical parent integrity and A2 regressions. Adds fourteen native session lifecycle regressions to the unit shard and the native tab identity regression to ui-core and the relation editor visibility regression to ui-core-continuation. Includes six same-scope transient shop-discovery, cancellation, bounded retry and scope-retention regressions in unit-target.",
   "limitations": [
     "40 observed opt-in skips remain Skipped, never Passed; unknown skips fail qualification.",
     "Counts/selectors must be updated explicitly for any future added/removed methods; static manifest alone is not execution.",
@@ -2438,7 +2442,7 @@
       "sha256": "87416a34fe916f7bb8ce3a9baac851ac48eb6868a66dc28973b0f2f3a09c0161",
       "bytes": 344871
     },
-    "cause": "UI target compiles shared iOSMerchandiseControlTests/MobileSyncPerformanceTests.swift (PBX refs145\u20261/2); folder-only scan missed its3XCTestCase methods, already present in published25e/Source21/private774."
+    "cause": "UI target compiles shared iOSMerchandiseControlTests/MobileSyncPerformanceTests.swift (PBX refs145…1/2); folder-only scan missed its3XCTestCase methods, already present in published25e/Source21/private774."
   },
   "B21Auth40Addendum": {
     "selectors": [

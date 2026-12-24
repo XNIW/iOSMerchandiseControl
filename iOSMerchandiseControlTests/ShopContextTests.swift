@@ -683,6 +683,49 @@ final class ShopContextTests: XCTestCase {
     }
 
     @MainActor
+    func testUnresolvedSelectionCannotOverridePermissionRefusalOrCrossAccounts() async throws {
+        let ownerUserID = UUID()
+        let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
+        let shopA = linkedShop(id: UUID(), name: "Shop A")
+        let shopB = linkedShop(id: UUID(), name: "Shop B")
+        let defaults = makeDefaults()
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        XCTAssertTrue(selectedStore.save(
+            SelectedShop(linkedShop: shopA, selectedAt: Date(timeIntervalSince1970: 1)),
+            accountHash: accountHash
+        ))
+        let fetcher = DeferredLinkedShopFetcher()
+        let contextStore = ShopContextStore(
+            fetcher: fetcher,
+            selectedStore: selectedStore,
+            accountBindingStore: AccountBindingStore(defaults: defaults)
+        )
+
+        let initialRefresh = Task { await contextStore.refresh(ownerUserID: ownerUserID) }
+        try await fetcher.waitForCallCount(1)
+        fetcher.resume(call: 0, shops: [shopA, shopB])
+        await initialRefresh.value
+
+        contextStore.selectShop(shopB.shopID, ownerUserID: UUID())
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash)?.shopID, shopA.shopID)
+        let request = Task { await contextStore.refresh(ownerUserID: ownerUserID) }
+        try await fetcher.waitForCallCount(2)
+        contextStore.selectShop(shopB.shopID, ownerUserID: ownerUserID)
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertFalse(contextStore.context.syncAllowed)
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash)?.shopID, shopA.shopID)
+        fetcher.fail(call: 1, error: SupabaseTransportClientError.permissionDeniedOrRLS(
+            statusCode: 403, code: "42501", message: nil))
+        await request.value
+        contextStore.selectShop(shopA.shopID)
+        contextStore.selectShop(shopB.shopID, ownerUserID: ownerUserID)
+        XCTAssertTrue(contextStore.context.linkedShops.isEmpty)
+        XCTAssertNil(selectedStore.selectedShop(accountHash: accountHash))
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertFalse(contextStore.context.syncAllowed)
+    }
+
+    @MainActor
     func testLateSameAccountRefreshCannotOverwriteNewerManualSelection() async throws {
         let ownerUserID = UUID()
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)

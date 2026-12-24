@@ -48,7 +48,7 @@ mc_redact_file_inplace() {
   mv "$tmp" "$file"
 }
 
-mc_scan_sensitive_patterns() {
+mc_scan_credential_patterns() {
   cat <<'PATTERNS'
 eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+
 Bearer[[:space:]]+[A-Za-z0-9._~+\/=-]{20,}
@@ -59,6 +59,12 @@ cli_login_postgres\.[a-z0-9]{20}
 https://[a-z0-9]{20}\.supabase\.co
 sb_secret_[A-Za-z0-9_-]+
 sbp_[A-Za-z0-9]+
+PATTERNS
+}
+
+mc_scan_sensitive_patterns() {
+  mc_scan_credential_patterns
+  cat <<'PATTERNS'
 (UDID|udid|identifier|deviceIdentifier|id)[[:space:]:=]+[0-9A-Fa-f-]{16,}
 (serial|device_serial|android_serial)[[:space:]:=]+[A-Za-z0-9._:-]{6,}
 adb[[:space:]]+-s[[:space:]]+[A-Za-z0-9._:-]{6,}

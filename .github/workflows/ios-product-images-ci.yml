@@ -3,46 +3,39 @@ name: iOS Product Images CI
 on:
   pull_request:
     paths:
-      - "tools/agent/lib/ios.sh"
-      - "tools/agent/lib/android.sh"
-      - "tools/agent/lib/common.sh"
-      - "tools/agent/test_device_reuse.py"
-      - "tools/agent/lib/artifact_lifecycle.py"
-      - "tools/agent/test_artifact_lifecycle.py"
-      - "tools/agent/config.example.env"
-      - ".github/workflows/ios-product-images-ci.yml"
+      - "tools/**"
+      - "Vendor/**"
+      - "Vendor 2/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/**"
       - "contracts/**"
       - "iOSMerchandiseControl/**"
       - "iOSMerchandiseControl.xcodeproj/**"
       - "iOSMerchandiseControlTests/**"
       - "iOSMerchandiseControlUITests/**"
-      - ".github/ci/**"
   push:
     branches: [main]
     paths:
-      - "tools/agent/lib/ios.sh"
-      - "tools/agent/lib/android.sh"
-      - "tools/agent/lib/common.sh"
-      - "tools/agent/test_device_reuse.py"
-      - "tools/agent/lib/artifact_lifecycle.py"
-      - "tools/agent/test_artifact_lifecycle.py"
-      - "tools/agent/config.example.env"
-      - ".github/workflows/ios-product-images-ci.yml"
+      - "tools/**"
+      - "Vendor/**"
+      - "Vendor 2/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/**"
       - "contracts/**"
       - "iOSMerchandiseControl/**"
       - "iOSMerchandiseControl.xcodeproj/**"
       - "iOSMerchandiseControlTests/**"
       - "iOSMerchandiseControlUITests/**"
-      - ".github/ci/**"
+  # PR e main eseguono il profilo rapido. Una release pubblicata o un
+  # avvio manuale senza opzioni diagnostiche esegue la suite estesa.
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       task146_t17_candidate_release:
         description: "Package frozen normal TEST Release c414 (App f33f); runtime gates remain separate"
-        type: boolean
-        required: false
-        default: false
-      task146_b2_arm_memory:
-        description: "One exact reused B2 on ARM with more memory; original test and clocks"
         type: boolean
         required: false
         default: false
@@ -87,7 +80,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ios-product-images-${{ github.ref }}
+  group: ios-product-images-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -101,7 +94,6 @@ jobs:
         env:
           PRIOR_DEBUG: ${{ inputs.task146_t17_predecessor_debug }}
           CANDIDATE_RELEASE: ${{ inputs.task146_t17_candidate_release }}
-          B2_COMPARE: ${{ inputs.task146_b2_arm_memory }}
           CPU_SAMPLING: ${{ inputs.task146_b2_cpu_sampling }}
           NATIVE_REUSE: ${{ inputs.task146_reuse_native_run }}
           FOCUSED_TESTS: ${{ inputs.task146_focused_tests }}
@@ -109,7 +101,7 @@ jobs:
           python3 - <<'PY'
           import os
           assert sum(os.environ[key]=='true' for key in ['PRIOR_DEBUG','CANDIDATE_RELEASE'])==1
-          assert all(os.environ[key]!='true' for key in ['B2_COMPARE','CPU_SAMPLING'])
+          assert all(os.environ[key]!='true' for key in ['CPU_SAMPLING'])
           assert not os.environ['NATIVE_REUSE'] and not os.environ['FOCUSED_TESTS']
           PY
       - uses: actions/checkout@v4
@@ -154,9 +146,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || '["unit-target"]') }}
-    runs-on: ${{ inputs.task146_b2_arm_memory == true && 'macos-26-xlarge' || 'macos-26' }}
-    timeout-minutes: ${{ inputs.task146_b2_arm_memory == true && 20 || 75 }}
+        shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.task146_focused_tests != '') && '["focused"]' || (github.event_name == 'workflow_dispatch' && inputs.task144_a_campaign == true) && '["campaign-a"]' || (github.event_name == 'pull_request' || github.event_name == 'push') && '["fast"]' || '["unit-target"]') }}
+    runs-on: macos-26
+    timeout-minutes: 75
     # Publish the untouched stock build before booting the unit Simulator.
     # A later unit failure must not discard an independently usable package.
     outputs:
@@ -168,27 +160,6 @@ jobs:
       TASK146_B2_CPU_SAMPLING: ${{ inputs.task146_b2_cpu_sampling || false }}
       TASK146_REUSE_NATIVE_RUN: ${{ inputs.task146_reuse_native_run || '' }}
     steps: &native_xctest_steps
-      - name: Admit one bounded exact-product ARM comparison
-        if: ${{ inputs.task146_b2_arm_memory == true }}
-        env:
-          COMPARE_EVENT: ${{ github.event_name }}
-          COMPARE_SHARD: ${{ matrix.shard }}
-          COMPARE_SAMPLING: ${{ inputs.task146_b2_cpu_sampling }}
-          COMPARE_EXPORT: ${{ inputs.task146_export_ordinary_app }}
-          COMPARE_CAMPAIGN: ${{ inputs.task144_a_campaign }}
-          COMPARE_PACKAGE: ${{ inputs.task146_t17_predecessor_debug }}
-        run: |
-          python3 - <<'PY'
-          import json,os,subprocess
-          assert os.environ['COMPARE_EVENT']=='workflow_dispatch'
-          assert os.environ['COMPARE_SHARD']=='focused'
-          assert os.environ['TASK146_REUSE_NATIVE_RUN']=='43024699201'
-          assert json.loads(os.environ['TASK146_FOCUSED_TESTS'])==['iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/testIndependentHistoryWorkbookAndCatalogReadWhileAnotherDomainIsHeld']
-          assert all(os.environ[key]!='true' for key in ['COMPARE_SAMPLING','COMPARE_EXPORT','COMPARE_CAMPAIGN','COMPARE_PACKAGE'])
-          assert subprocess.check_output(['uname','-m'],text=True).strip()=='arm64'
-          print(json.dumps({'host':{key:int(subprocess.check_output(['sysctl','-n',key],text=True)) for key in ['hw.memsize','hw.logicalcpu']},'scope':'ONE_EXACT_PRODUCT_B2_NO_COLLECTION_NO_COMPILATION_ORIGINAL_T0_5S'}))
-          PY
-
       - &checkout_test_head
         uses: actions/checkout@v4
         with:
@@ -199,11 +170,13 @@ jobs:
         run: python3 .github/ci/ios-xctest-shards.py validate-focused focused
 
       - name: Check canonical local device helpers
-        if: matrix.shard == 'unit-target'
+        if: matrix.shard == 'unit-target' || matrix.shard == 'fast'
         run: |
           python3 -B tools/agent/test_device_reuse.py
           MC_ARTIFACT_TEST_ROOT="$RUNNER_TEMP/device-reuse-lifecycle-fixtures" python3 -B tools/agent/test_artifact_lifecycle.py
-          bash -n tools/agent/lib/ios.sh tools/agent/lib/android.sh tools/agent/lib/common.sh tools/agent/config.example.env
+          for helper in tools/agent/lib/ios.sh tools/agent/lib/android.sh tools/agent/lib/common.sh tools/agent/lib/redact.sh tools/agent/mc-agent.sh tools/agent/config.example.env; do
+            bash -n "$helper"
+          done
 
       - name: Record diagnostic export reservation
         run: python3 -c 'from pathlib import Path; import os,time; (Path(os.environ["RUNNER_TEMP"])/"ios-ci-start.monotonic").write_text(str(time.monotonic()))'
@@ -1000,7 +973,7 @@ jobs:
           include-hidden-files: false
 
       - name: Analyze
-        if: ${{ matrix.shard == 'unit-target' || matrix.shard == 'campaign-a' }}
+        if: ${{ matrix.shard == 'unit-target' || matrix.shard == 'campaign-a' || matrix.shard == 'fast' }}
         run: >-
           xcodebuild -project iOSMerchandiseControl.xcodeproj
           -scheme iOSMerchandiseControl
@@ -1009,15 +982,18 @@ jobs:
           CODE_SIGNING_ALLOWED=NO analyze
 
       - name: Secret scan
-        if: ${{ matrix.shard == 'unit-target' || matrix.shard == 'campaign-a' }}
+        if: ${{ matrix.shard == 'unit-target' || matrix.shard == 'campaign-a' || matrix.shard == 'fast' }}
         run: |
+          set -eo pipefail
+          source tools/agent/lib/redact.sh
+          mc_scan_credential_patterns | python3 -B .github/ci/scan-tracked-sources.py
           scan_config="$RUNNER_TEMP/task146-sensitive.env"
           scan_evidence="$RUNNER_TEMP/task146-sensitive-evidence"
           cp tools/agent/config.example.env "$scan_config"
           printf '\nMC_IOS_REPO=%q\n' "$GITHUB_WORKSPACE" >> "$scan_config"
           MC_AGENT_CONFIG="$scan_config" MC_TASK_ID=TASK-146 MC_EVIDENCE_DIR="$scan_evidence" \
             ./tools/agent/mc-agent.sh scan sensitive \
-            iOSMerchandiseControl iOSMerchandiseControlTests contracts .github/workflows/ios-product-images-ci.yml
+            iOSMerchandiseControl iOSMerchandiseControlTests contracts .github/workflows/ios-product-images-ci.yml >/dev/null 2>&1
           python3 - "$scan_evidence/agent-runs" <<'PY'
           import json
           from pathlib import Path
@@ -1031,6 +1007,16 @@ jobs:
               assert report.with_suffix(suffix).stat().st_size > 0
           print("Sensitive-scan report and log verified")
           PY
+
+      - name: Build Release
+        if: matrix.shard == 'fast'
+        run: &build_release >-
+          xcodebuild -project iOSMerchandiseControl.xcodeproj
+          -scheme iOSMerchandiseControl
+          -configuration Release
+          -destination "generic/platform=iOS Simulator"
+          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
+          CODE_SIGNING_ALLOWED=NO build
 
       - &record_native_disk_postflight
         name: Record final native disk postflight
@@ -1073,7 +1059,7 @@ jobs:
   # Debug build. Its producer does not depend on the stock build or unit run.
   isolated-timing-build:
     if: >-
-      ${{ !cancelled() && (inputs.task146_b2_isolated == true ||
+      ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'release') && !cancelled() && (inputs.task146_b2_isolated == true ||
           (inputs.task146_t17_predecessor_debug != true && inputs.task146_t17_candidate_release != true &&
            (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')))) }}
     name: Build isolated XCTest products (${{ matrix.shard }})
@@ -1091,7 +1077,7 @@ jobs:
           ${{ inputs.task146_b2_isolated == true &&
               (inputs.task144_a_campaign || inputs.task146_t17_predecessor_debug ||
                inputs.task146_t17_candidate_release || inputs.task146_export_ordinary_app ||
-               inputs.task146_b2_arm_memory || inputs.task146_b2_cpu_sampling ||
+               inputs.task146_b2_cpu_sampling ||
                inputs.task146_reuse_native_run != '' || inputs.task146_focused_tests != '') }}
         run: |
           echo "::error::Select isolated B2 by itself."
@@ -1113,7 +1099,7 @@ jobs:
     # check the artifact, source trees, run, toolchain and profile themselves.
     needs: product-images
     if: &consume_standard_arm >-
-      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
+      ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'release') && !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
           inputs.task146_t17_candidate_release != true &&
           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) &&
           (needs.product-images.result == 'success' || needs.product-images.outputs.standard_arm == 'success') }}
@@ -1175,7 +1161,7 @@ jobs:
     # At most the independent primary UI lane can still be active.
     needs: [product-images, isolated-timing-build, isolated-timing-xctest, isolated-language-xctest]
     if: >-
-      ${{ !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
+      ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'release') && !cancelled() && inputs.task146_b2_isolated != true && inputs.task146_t17_predecessor_debug != true &&
           inputs.task146_t17_candidate_release != true &&
           (github.event_name != 'workflow_dispatch' || (inputs.task144_a_campaign != true && inputs.task146_focused_tests == '')) }}
     runs-on: macos-26
@@ -1185,13 +1171,7 @@ jobs:
       - *admit_native_disk
 
       - name: Build Release
-        run: >-
-          xcodebuild -project iOSMerchandiseControl.xcodeproj
-          -scheme iOSMerchandiseControl
-          -configuration Release
-          -destination "generic/platform=iOS Simulator"
-          ARCHS=arm64 ONLY_ACTIVE_ARCH=YES
-          CODE_SIGNING_ALLOWED=NO build
+        run: *build_release
 
       - *record_native_disk_postflight
       - *preserve_native_disk_postflight
@@ -1223,12 +1203,17 @@ jobs:
             > "$RUNNER_TEMP/ios-shard-jobs.json"
       - name: Verify the coverage receipt parser
         run: python3 -B .github/ci/test_ios_xctest_shards.py
-      - name: Require complete original coverage
+      - name: Verify coverage for the requested profile
         if: ${{ always() }}
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           SHARD_DOWNLOAD_OUTCOME: ${{ steps.collect_shards.outcome }}
-          MATRIX_RESULT: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') && 'success' || 'failure' }}
+          IOS_CI_PROFILE: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'fast' || 'extended' }}
+          MATRIX_RESULT: >-
+            ${{ needs.product-images.result == 'success' &&
+                !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+                ((github.event_name == 'pull_request' || github.event_name == 'push') ||
+                 !contains(needs.*.result, 'skipped')) && 'success' || 'failure' }}
         run: python3 .github/ci/ios-xctest-shards.py aggregate "$RUNNER_TEMP/ios-all-shards"
       - name: Preserve aggregate accounting
         if: ${{ always() }}

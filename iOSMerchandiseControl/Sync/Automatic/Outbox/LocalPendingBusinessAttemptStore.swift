@@ -86,7 +86,7 @@ nonisolated enum LocalPendingBusinessAttemptStore {
         guard try encoder.encode(proof) == data, proof.schemaVersion == 1,
               proof.dispatchJournalVersion == 2, proof.dispatchOrdinal == 1, !proof.hadPriorUnknown,
               sealed.attemptCount == proof.dispatchOrdinal,
-              ["23503", "23505"].contains(proof.sqlstate), sealed.lastErrorCode == proof.sqlstate,
+              CatalogPushService.validRejection(proof.sqlstate, sealedBody: sealed.metadataPayloadJSON), sealed.lastErrorCode == proof.sqlstate,
               proof.changeID == change.changeID, proof.idempotencyKey == change.idempotencyKey,
               proof.sealSHA256 == sealed.entityIDsShape, proof.pending.matches(change) else {
             throw SyncStoreGenerationError.activationReadBackFailed
@@ -98,8 +98,8 @@ nonisolated enum LocalPendingBusinessAttemptStore {
     static func recordRejectedWithoutCommit(_ rejection: SyncCatalogWriteRejectedWithoutCommit,
         pending: LocalPendingChangeCASToken, dispatch: CatalogDispatchWitness, context: ModelContext,
         scope: Task126VerifiedOwnerStoreScope) throws -> Bool {
-        guard ["23503", "23505"].contains(rejection.sqlstate),
-              let sealed = try entry(changeID: pending.changeID, context: context),
+        guard let sealed = try entry(changeID: pending.changeID, context: context),
+              CatalogPushService.validRejection(rejection.sqlstate, sealedBody: sealed.metadataPayloadJSON),
               let change = try context.fetch(FetchDescriptor<LocalPendingChange>()).first(where: {
                   $0.changeID == pending.changeID
               }), pending.matches(change) else { throw SyncStoreGenerationError.activationReadBackFailed }

@@ -114,6 +114,12 @@ struct iOSMerchandiseControlApp: App {
         #endif
         bootstrap.observeOpened { [weak productImageStore, weak localPresentation, weak excelSession,
                                    weak auth = dependencies.authViewModel] controller in
+            if ordinaryRoot {
+                controller.authenticatedLocalOwner = { [weak auth] in
+                    guard let auth, auth.isSignedIn else { return nil }
+                    return auth.localMutationOwnerUserID
+                }
+            }
             localPresentation?.advanceStoreGeneration(presentationID: controller.presentationID)
             productImageStore?.advanceStoreGeneration(presentationID: controller.presentationID)
             controller.setPresentationBoundaryObserver { [weak productImageStore, weak localPresentation, weak excelSession] presentationID in

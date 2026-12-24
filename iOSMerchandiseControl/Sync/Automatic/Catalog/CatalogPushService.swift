@@ -85,20 +85,37 @@ final class CatalogPushService: SyncCatalogPushProviding {
             for changeID in preparation.changeIDs {
                 let prepared: PreparedCatalogMutation?
                 do {
-                    prepared = try Self.withFreshScopedContext(
-                        modelContainer: modelContainer,
-                        scope: scope,
-                        defaults: defaults,
-                        { context in
-                            try Self.prepareMutation(
-                                changeID: changeID,
-                                context: context,
-                                ownerUserID: ownerUserID,
-                                scope: scope,
-                                isolatedRelations: isolatedRelations
-                            )
+                    let reader = remote as? any SyncAutomaticCatalogIncrementalReading
+                    func prepare(_ observed: ObservedProduct? = nil) throws -> PreparedCatalogMutation? {
+                        try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope,
+                            defaults: defaults) { context in
+                            try Self.prepareMutation(changeID: changeID, context: context,
+                                ownerUserID: ownerUserID, scope: scope, isolatedRelations: isolatedRelations,
+                                checksVersion: reader != nil, observed: observed)
                         }
-                    )
+                    }
+                    do {
+                        prepared = try prepare()
+                    } catch let lookup as ProductVersionLookup {
+                        // Never suspend inside the store lease. Re-enter preparation
+                        // with the exact pending token, including any intervening edit.
+                        guard let reader else { throw CatalogPushError.responseMismatch }
+                        let rows = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                            try await reader.fetchCatalogByIDs(supplierIDs: [], categoryIDs: [], productIDs: [lookup.id])
+                        }
+                        if rows.products.isEmpty {
+                            // A missing or unreadable row is not proof of deletion.
+                            // Preserve this edit and let unrelated records progress.
+                            result.plan?.blockers.append("catalogProductUnavailable:\(changeID)")
+                            continue
+                        }
+                        guard rows.products.count == 1, let row = rows.products.first,
+                              row.id == lookup.id, row.shopID == scope.shopID, row.ownerUserID == scope.ownerUserID,
+                              SyncCatalogConditionalVersion.isValidTimestamp(row.updatedAt) else {
+                            throw CatalogPushError.responseMismatch
+                        }
+                        prepared = try prepare(ObservedProduct(pending: lookup.pending, row: row))
+                    }
                 } catch let error as CatalogTextValidationError {
                     // Fresh local edits can invalidate one target after preflight.
                     result.plan?.blockers.append(Self.invalidTextDiagnostic(changeID: changeID, error: error))
@@ -122,6 +139,9 @@ final class CatalogPushService: SyncCatalogPushProviding {
                 guard let mutation = prepared else { continue }
 
                 switch mutation.action {
+                case .requiresReview:
+                    result.plan?.blockers.append("catalogConflictRequiresReview:\(changeID)")
+                    continue
                 case .acknowledgeLocalOnly:
                     try Self.withFreshScopedContext(
                         modelContainer: modelContainer,
@@ -271,6 +291,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
         case createProduct(SyncAutomaticProductCreatePayload)
         case updateProduct(UUID, SyncAutomaticProductUpdatePayload)
         case conditionalProductV2(ConditionalProductCall)
+        case versionedProductEdit(ConditionalProductCall)
     }
 
     nonisolated private struct ConditionalProductCall: Codable, Sendable {
@@ -281,9 +302,36 @@ final class CatalogPushService: SyncCatalogPushProviding {
         let expectedVersion: SyncCatalogConditionalVersion
         let changedFields: [String]
         let values: CatalogConflictProductValues
+        var assignedParentIDs: [String]?
+
+        // The persisted Save receipt names the intent BEFORE related creates
+        // receive IDs. Never rewrite that receipt or the pending fingerprint.
+        func matchesSavedIntent(_ hash: String?) -> Bool {
+            var saved = values
+            for field in assignedParentIDs ?? [] {
+                guard changedFields.contains(field) else { return false }
+                switch field {
+                case "supplierID" where saved.supplierID != nil: saved.supplierID = nil
+                case "categoryID" where saved.categoryID != nil: saved.categoryID = nil
+                default: return false
+                }
+            }
+            return saved.fingerprint == hash
+        }
+    }
+
+    nonisolated private struct ProductVersionLookup: Error {
+        let pending: LocalPendingChangeCASToken
+        let id: UUID
+    }
+
+    nonisolated private struct ObservedProduct: Sendable {
+        let pending: LocalPendingChangeCASToken
+        let row: RemoteInventoryProductRow
     }
 
     nonisolated private enum CatalogMutationAction: Sendable {
+        case requiresReview
         case acknowledgeLocalOnly
         case remote(CatalogRemoteCall)
     }
@@ -308,6 +356,26 @@ final class CatalogPushService: SyncCatalogPushProviding {
         let businessFingerprint: String?
         let isCreate: Bool
         let isTombstone: Bool
+    }
+
+    // This local outcome is never inferred from an HTTP error or SQLSTATE.
+    // Accept it only for the corresponding immutable, scoped conditional call.
+    nonisolated private static let versionMiss = "catalog_version_miss_v1"
+    nonisolated static func validRejection(_ code: String, sealedBody: String?) -> Bool {
+        if SyncCatalogWriteRejectedWithoutCommit.classify(code) != nil { return true }
+        guard code == versionMiss, let sealedBody,
+              let envelope = try? JSONDecoder().decode(
+                LocalPendingBusinessAttemptStore.Envelope<StoredCatalogMutation>.self, from: Data(sealedBody.utf8)),
+              case .versionedProductEdit(let request) = envelope.payload.call,
+              request.schemaVersion == 2, request.expectedVersion.expectedDeletedAt == nil,
+              SyncCatalogConditionalVersion.isValidTimestamp(request.expectedVersion.expectedUpdatedAt),
+              request.ownerUserID.uuidString.lowercased() == envelope.pending.ownerUserID,
+              request.shopID.uuidString.lowercased() == envelope.pending.storeId,
+              request.id.uuidString.lowercased() == envelope.pending.entityRemoteIDRaw,
+              request.values.fingerprint == envelope.payload.businessFingerprint,
+              request.matchesSavedIntent(envelope.pending.intendedFingerprintHash),
+              envelope.pending.baselineFingerprintHash != nil else { return false }
+        return true
     }
 
     nonisolated private static func invalidTextDiagnostic(changeID: String, error: CatalogTextValidationError) -> String {
@@ -354,6 +422,9 @@ final class CatalogPushService: SyncCatalogPushProviding {
         case .createProduct(let payload):
             supplierOmitted = payload.supplierID == nil
             categoryOmitted = payload.categoryID == nil
+        case .versionedProductEdit(let request):
+            supplierOmitted = request.changedFields.contains("supplierID") && request.values.supplierID == nil
+            categoryOmitted = request.changedFields.contains("categoryID") && request.values.categoryID == nil
         case .updateProduct(_, let payload):
             supplierOmitted = fields.contains("supplier") && payload.supplierID == nil
             categoryOmitted = fields.contains("category") && payload.categoryID == nil
@@ -402,12 +473,14 @@ final class CatalogPushService: SyncCatalogPushProviding {
 
     nonisolated private static func prepareMutation(
         changeID: String, context: ModelContext, ownerUserID: UUID,
-        scope: Task126VerifiedOwnerStoreScope, isolatedRelations: IsolatedCatalogRelations
+        scope: Task126VerifiedOwnerStoreScope, isolatedRelations: IsolatedCatalogRelations,
+        checksVersion: Bool, observed: ObservedProduct?
     ) throws -> PreparedCatalogMutation? {
         guard let change = try fetchPendingChange(changeID: changeID, context: context),
               change.status == .pending,
               LocalPendingChangeScopeMatcher.matches(change, ownerUserID: ownerUserID,
                 accountHash: scope.accountHash, storeIdentity: scope.storeIdentity) else { return nil }
+        if let observed, !observed.pending.matches(change) { return nil }
         let resolved = try LocalCatalogConflictResolutionStore.resolvedChangeIDs(context: context)
         guard !resolved.contains(changeID) else { return nil }
         guard try !ManualPendingAtomicRequestStore.blockingChangeIDs(context: context, scope: scope).contains(changeID) else {
@@ -424,6 +497,11 @@ final class CatalogPushService: SyncCatalogPushProviding {
         }
         if let stored = try LocalPendingBusinessAttemptStore.load(StoredCatalogMutation.self,
             change: change, kind: "catalog", context: context, scope: scope) {
+            // Do not turn an older, possibly committed unconditional request
+            // into a new PATCH against a later version, or rebuild its seal.
+            if checksVersion, case .updateProduct = stored.call, !stored.isTombstone {
+                throw CatalogPushError.priorUnsealedOutcomeUnconfirmed
+            }
             if let field = try isolatedReference(in: stored, change: change,
                 isolatedRelations: isolatedRelations, context: context) {
                 throw CatalogPushError.unresolvedReference(field)
@@ -446,7 +524,47 @@ final class CatalogPushService: SyncCatalogPushProviding {
         guard priorCatalogAttemptIsKnownAbsent else { throw CatalogPushError.priorUnsealedOutcomeUnconfirmed }
         guard let fresh = try prepareFreshMutation(changeID: changeID, context: context,
             ownerUserID: ownerUserID, scope: scope) else { return nil }
-        guard case .remote(let call) = fresh.action else { return fresh }
+        guard case .remote(var call) = fresh.action else { return fresh }
+        if checksVersion, case .updateProduct(let id, _) = call, !fresh.isTombstone {
+            guard let observed else { throw ProductVersionLookup(pending: fresh.pending, id: id) }
+            guard observed.row.id == id, let product = try findProduct(for: change, context: context),
+                  product.remoteID == id else { throw CatalogPushError.responseMismatch }
+            let values = CatalogConflictProductValues(product: product)
+            let fields = change.changedFields.compactMap(CatalogConflictProductValues.canonicalField)
+            let baseline = CatalogConflictProductValues(row: observed.row)
+            var request = ConditionalProductCall(schemaVersion: 2, id: id,
+                ownerUserID: ownerUserID, shopID: scope.shopID,
+                expectedVersion: SyncCatalogConditionalVersion(expectedUpdatedAt: observed.row.updatedAt,
+                    expectedDeletedAt: nil), changedFields: fields, values: values)
+            if !request.matchesSavedIntent(change.intendedFingerprintHash) {
+                let confirmed = try assignedParentIDs(for: change, product: product,
+                    fields: fields, context: context, scope: scope)
+                // A coalesced save can already contain the first parent's ID.
+                // Seal only the projection reproducing the last saved intent.
+                let candidates = confirmed.count == 2 ? confirmed.map { [$0] } + [confirmed] : [confirmed]
+                for projection in candidates where !projection.isEmpty {
+                    request.assignedParentIDs = projection
+                    if request.matchesSavedIntent(change.intendedFingerprintHash) { break }
+                }
+            }
+            guard !fields.isEmpty, fields.count == change.changedFields.count,
+                  Set(fields).count == fields.count, observed.row.deletedAt == nil,
+                  baseline.fingerprint == change.baselineFingerprintHash,
+                  request.matchesSavedIntent(change.intendedFingerprintHash),
+                  try baseline.overlay(values, fields: fields).fingerprint == values.fingerprint else {
+                // No dispatch and no seal. Retain the intent and original base
+                // for explicit review alongside the freshly observed cloud row.
+                change.status = .staleBaseline
+                change.updatedAt = Date()
+                try Task126OwnerStoreGate.saveTrackedLocalChangesWithLeaseHeld(context)
+                return PreparedCatalogMutation(pending: LocalPendingChangeCASToken(change), entity: fresh.entity,
+                    businessFingerprint: fresh.businessFingerprint, action: .requiresReview,
+                    isCreate: false, isTombstone: false)
+            }
+            // The server string retains microseconds lost by the local Date
+            // projection. Seal it with the mask before the first PATCH.
+            call = .versionedProductEdit(request)
+        }
         #if DEBUG
         let b6Original = PilotCommitTrace.b6ObservationEnabled ? LocalPendingChangeCASToken(change) : nil
         #endif
@@ -460,7 +578,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
         if let b6Original { PilotCommitTrace.b6SourcePrepared(original: b6Original, sealed: token, scope: scope) }
         #endif
         return PreparedCatalogMutation(pending: token, entity: fresh.entity,
-            businessFingerprint: fresh.businessFingerprint, action: fresh.action,
+            businessFingerprint: fresh.businessFingerprint, action: .remote(call),
             isCreate: fresh.isCreate, isTombstone: fresh.isTombstone)
     }
 
@@ -752,12 +870,18 @@ final class CatalogPushService: SyncCatalogPushProviding {
             }
             guard row.id == id else { throw CatalogPushError.responseMismatch }
             readBack = .product(row)
-        case .conditionalProductV2(let request):
+        case .conditionalProductV2(let request), .versionedProductEdit(let request):
             guard request.schemaVersion == 2, request.ownerUserID == scope.ownerUserID,
                   request.shopID == scope.shopID else { throw CatalogPushError.responseMismatch }
             let rows = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
                 try await remote.updateProductConditionally(id: request.id, payload: request.values.updatePayload,
                     expectedVersion: request.expectedVersion, changedFields: request.changedFields)
+            }
+            // Only a definitive empty result for a new edit can reach the
+            // first-dispatch rejection journal. Replays with prior uncertainty
+            // stay unconfirmed, even when this particular request matched zero.
+            if rows.isEmpty, case .versionedProductEdit = call {
+                throw SyncCatalogWriteRejectedWithoutCommit(sqlstate: Self.versionMiss)
             }
             // Zero at replay does not establish that a previous execution did
             // not commit. It stays sealed and unconfirmed, with the same CAS.
@@ -847,7 +971,8 @@ final class CatalogPushService: SyncCatalogPushProviding {
                     || equal(row.stockQuantity, payload.stockQuantity))
                 && (payload.deletedAt == nil
                     || SupabaseRemoteDateParser.parse(row.deletedAt) != nil)
-        case (.product(let row), .conditionalProductV2(let request)):
+        case (.product(let row), .conditionalProductV2(let request)),
+             (.product(let row), .versionedProductEdit(let request)):
             guard row.id == request.id, row.ownerUserID == request.ownerUserID, row.shopID == request.shopID,
                   row.deletedAt == nil, SupabaseRemoteDateParser.parse(row.updatedAt) != nil else { return false }
             let actual = CatalogConflictProductValues(row: row)
@@ -867,6 +992,36 @@ final class CatalogPushService: SyncCatalogPushProviding {
         default:
             return false
         }
+    }
+
+    /// Reconstruct only IDs assigned by acknowledged creates in this scope
+    /// after the edit. Matching a display name alone cannot authorize an ID.
+    nonisolated private static func assignedParentIDs(for edit: LocalPendingChange, product: Product,
+        fields: [String], context: ModelContext, scope: Task126VerifiedOwnerStoreScope) throws -> [String] {
+        func confirmed(_ id: UUID, _ kind: LocalPendingChangeEntityKind, _ hash: String) throws -> Bool {
+            let raw = id.uuidString.lowercased()
+            let descriptor = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { $0.entityRemoteIDRaw == raw })
+            let matches = try context.fetch(descriptor).filter {
+                $0.entityKind == kind && $0.operation == .create && $0.status == .acknowledged
+                    && $0.intendedFingerprintHash == hash && $0.supersededByChangeID == nil
+                    && $0.createdAt <= edit.updatedAt && $0.updatedAt >= edit.createdAt
+                    && LocalPendingChangeScopeMatcher.matches($0, ownerUserID: scope.ownerUserID,
+                        accountHash: scope.accountHash, storeIdentity: scope.storeIdentity)
+            }
+            guard matches.count == 1, let parent = matches.first else { return false }
+            return try deterministicCreateID(token: LocalPendingChangeCASToken(parent),
+                ownerUserID: scope.ownerUserID, shopID: scope.shopID, entityKind: kind) == id
+        }
+        var assigned: [String] = []
+        if fields.contains("supplierID"), let supplier = product.supplier, let id = supplier.remoteID,
+           try confirmed(id, .supplier, LocalPendingChangeLogicalKey.supplierFingerprintHash(supplier)) {
+            assigned.append("supplierID")
+        }
+        if fields.contains("categoryID"), let category = product.category, let id = category.remoteID,
+           try confirmed(id, .productCategory, LocalPendingChangeLogicalKey.categoryFingerprintHash(category)) {
+            assigned.append("categoryID")
+        }
+        return assigned
     }
 
     nonisolated private static func applyReadBack(

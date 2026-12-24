@@ -72,7 +72,23 @@ def qualified_status(counts):
     return 'COMPLETE_WITH_OPT_IN_SKIPS' if counts.get('Skipped') else 'PASS'
 
 
+FAST_SMOKE = ('iOSMerchandiseControlUITests/LocalAvailabilityRootUITests/'
+              'testStableInvalidSupplierPreservesDependentIntentWhileIndependentProductSyncs')
+
+
+def coverage_scope(shard_id):
+    return {'fast': 'FAST_PR_MAIN', 'focused': 'FOCUSED_NOT_FINAL'}.get(shard_id, 'FULL_SHARD')
+
+
 def selected_shard(manifest, shard_id):
+    if shard_id == 'fast':
+        unit = selected_shard(manifest, 'unit-target')
+        assert unit['onlyTesting'] == ['iOSMerchandiseControlTests']
+        assert unit['expected'] and all(case.startswith('iOSMerchandiseControlTests/') for case in unit['expected'])
+        assert FAST_SMOKE in {case for row in manifest['shards'] for case in row['expected']}
+        assert FAST_SMOKE not in manifest['allowedOptInSkips'] and FAST_SMOKE not in T18_OS_OFFLINE
+        return {'id': 'fast', 'expected': unit['expected'] + [FAST_SMOKE],
+                'onlyTesting': unit['onlyTesting'] + [FAST_SMOKE]}
     if shard_id != 'focused':
         return next(row for row in manifest['shards'] if row['id'] == shard_id)
     # Explicit hosted diagnostics reuse the same build, discovery and exports.
@@ -145,7 +161,7 @@ def run(shard_id):
     output = Path(os.environ['RUNNER_TEMP']) / 'ios-xctest-shard'
     output.mkdir(exist_ok=False)
     record = dict(current_provenance(), shard=shard_id, status='NOT_RUN',
-                  coverageScope='FOCUSED_NOT_FINAL' if shard_id == 'focused' else 'FULL_SHARD',
+                  coverageScope=coverage_scope(shard_id),
                   expected=shard['expected'], **selection,
                   cases={case: 'DEFERRED_USER' if case in selection['deferredIds'] else 'NOT_RUN'
                          for case in shard['expected']})
@@ -256,13 +272,14 @@ def qualify(shard_id):
     active = selection['activeExpected']
     output = Path(os.environ['RUNNER_TEMP']) / 'ios-xctest-shard'
     report = dict(current_provenance(), shard=shard_id, status='FAIL', **selection,
-                  coverageScope='FOCUSED_NOT_FINAL' if shard_id == 'focused' else 'FULL_SHARD',
+                  coverageScope=coverage_scope(shard_id),
                   expectedTotal=len(expected), observedTotal=0, deferredTotal=len(selection['deferredIds']),
                   cases={case: 'DEFERRED_USER' if case in selection['deferredIds'] else 'NOT_RUN'
                          for case in expected}, errors=[], skipReasons={})
     try:
         run_record = json.loads((output / 'run.json').read_text())
         assert {key: run_record[key] for key in current_provenance()} == current_provenance()
+        assert run_record['coverageScope'] == coverage_scope(shard_id)
         assert run_record['shard'] == shard_id and run_record['expected'] == expected
         assert all(run_record[key] == value for key, value in selection.items()), 'wrong user deferral record'
         assert 'testArgv' in run_record, 'tests not started; run failure: ' + str(run_record.get('error', 'unknown'))[:2000]
@@ -370,8 +387,11 @@ def latest_shard_job(records, run_id, max_attempt, head):
 
 def aggregate(directory):
     manifest = load_manifest()
-    expected_shards = {row['id']: set(row['expected']) for row in manifest['shards']}
-    selections = {row['id']: shard_selection(manifest, row) for row in manifest['shards']}
+    profile = os.environ.get('IOS_CI_PROFILE', 'extended')
+    assert profile in ('fast', 'extended'), 'unknown CI profile'
+    shards = [selected_shard(manifest, 'fast')] if profile == 'fast' else manifest['shards']
+    expected_shards = {row['id']: set(row['expected']) for row in shards}
+    selections = {row['id']: shard_selection(manifest, row) for row in shards}
     reports = {}
     attempts = {}
     errors = []
@@ -396,6 +416,11 @@ def aggregate(directory):
             errors.append(f'{shard}: latest GitHub job concluded {conclusion!r}')
     for shard, attempt in required_attempts.items():
         job = latest_jobs[shard]
+        if shard == 'fast':
+            for name in ('Build Debug', 'Verify shared contract hashes', 'Check canonical local device helpers',
+                         'Account for every selected test', 'Analyze', 'Secret scan', 'Build Release'):
+                if [step.get('conclusion') for step in job['steps'] if step.get('name') == name] != ['success']:
+                    errors.append('fast: missing successful ' + name)
         executions = [step for step in job['steps'] if step.get('name') == XCTEST_STEP]
         if (not job['runner_id'] or len(executions) != 1 or executions[0].get('status') != 'completed'
                 or executions[0].get('conclusion') not in {'success', 'failure', 'cancelled'}):
@@ -408,7 +433,7 @@ def aggregate(directory):
             assert (report.get('shard') == shard and report.get('runAttempt') == str(attempt)
                     and report.get('runId') == run_id and report.get('head') == head
                     and report.get('manifestSHA256') == manifest_sha), 'wrong receipt provenance'
-            assert report.get('coverageScope') == 'FULL_SHARD', 'receipt is not full shard coverage'
+            assert report.get('coverageScope') == coverage_scope(shard), 'wrong receipt profile'
             cases = report.get('cases')
             assert isinstance(cases, dict) and all(isinstance(value, str) for value in cases.values()), 'invalid case map'
             if job['conclusion'] == 'success':
@@ -467,7 +492,9 @@ def aggregate(directory):
     if set(counts) - {'Passed', 'Skipped', 'DEFERRED_USER'}:
         errors.append('FAIL/NOT_RUN/unknown case result')
     status = 'FAIL' if errors else qualified_status(counts)
-    result = {'status': status, 'head': head, 'counts': counts,
+    result = {'status': status, 'head': head, 'counts': counts, 'profile': profile,
+              'manifestTotal': sum(len(row['expected']) for row in manifest['shards']),
+              'outsideProfile': sum(len(row['expected']) for row in manifest['shards']) - len(all_cases),
               'errors': errors, 'cases': all_cases, 'skipReasons': skip_reasons,
               'shardAttempts': attempts, 'requiredShardAttempts': required_attempts,
               'latestShardJobConclusions': job_conclusions,
@@ -475,7 +502,7 @@ def aggregate(directory):
               'observedTotal': sum(value != 'DEFERRED_USER' and value != 'NOT_RUN' for value in all_cases.values()),
               'deferredTotal': counts.get('DEFERRED_USER', 0),
               'deferredIds': sorted(case for case, value in all_cases.items() if value == 'DEFERRED_USER'),
-              'userDeferral': manifest.get('userDeferredTests'),
+              'userDeferral': manifest.get('userDeferredTests') if profile == 'extended' else None,
               'acceptanceLimit': 'Opt-in skips remain Skipped; DEFERRED_USER cases are not run or Passed. '
                                  'CI does not qualify deferred real iOS OS-offline or authenticated/native B6 acceptance.'}
     write(Path(directory) / 'aggregate.json', result)

@@ -7274,6 +7274,63 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             "Saved after complete qualification")
     }
 
+    func testValidatedOfflineWriterRequiresLiveOwnerAndUnchangedSelectionDuringDiscovery() async throws {
+        let fixture = try makeFixture()
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "offline-owner-pending-shop", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults)
+        let selected = SelectedShopStore(defaults: fixture.defaults)
+        selected.markResolutionUnresolved(accountHash: scope.accountHash)
+        let reopened = try reopenFixture(fixture)
+        let controller = reopened.controller
+        let owner = reopened.ownerUserID
+        let container = controller.modelContainer
+        controller.authenticatedLocalOwner = { owner }
+        controller.localBodyQualificationBeforePublicationForTesting = { [weak controller] in
+            controller?.authenticatedLocalOwner = { nil }
+        }
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let signedOut = await controller.awaitLocalBodyQualification()
+        XCTAssertFalse(signedOut)
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        let shop = try XCTUnwrap(selected.selectedShop(accountHash: scope.accountHash))
+        controller.authenticatedLocalOwner = { owner }
+        controller.localBodyQualificationBeforePublicationForTesting = {
+            XCTAssertTrue(selected.clear(accountHash: scope.accountHash))
+            XCTAssertTrue(selected.save(shop, accountHash: scope.accountHash, resolutionReady: false))
+        }
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let stale = await controller.awaitLocalBodyQualification()
+        XCTAssertFalse(stale)
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        controller.localBodyQualificationBeforePublicationForTesting = nil
+        // Previously selected shops may predate the optional selection stamp.
+        fixture.defaults.removeObject(forKey: "mobile.shopContext.selected.v1.account." + scope.accountHash + ".selectionStamp")
+        XCTAssertNil(selected.readSelectionStamp(accountHash: scope.accountHash))
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let ready = await controller.awaitLocalBodyQualification()
+        XCTAssertTrue(ready)
+        XCTAssertFalse(selected.isResolutionReady(accountHash: scope.accountHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner,
+            defaults: fixture.defaults))
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { context in
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            XCTAssertEqual(row.remoteID, product.id)
+        }
+        XCTAssertTrue(selected.recordDeviceAuthorization(.init(status: "revoked", code: "TEST_DEVICE_REVOKED",
+            canWrite: false, serverTime: nil, lastSeenAt: nil, reasonCode: "revoked", recommendedAction: "none",
+            checkedAt: Date()), ownerUserID: owner, shopID: reopened.shopID, deviceIdentityHash: scope.deviceIdentityHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { _ in XCTFail("Revoked local writer") })
+    }
+
     func testAuthenticatedPhysicalProofAdmitsOnlyReadsWhileShopDiscoveryIsPending() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)

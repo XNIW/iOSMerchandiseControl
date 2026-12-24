@@ -1861,6 +1861,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     @Published private(set) var active: SyncStoreActiveGeneration
     @Published private(set) var loadFailureCode: String?
     @Published private(set) var localBodyQualificationRevision = 0
+
+    // Only the foreground session can attest a live local identity. Neither a
+    // stored owner ID nor a provisional read publication is a writer grant.
+    var authenticatedLocalOwner: (@MainActor () -> UUID?)?
     private(set) var sameScopeRecoveryHostPublication: SyncSameScopeRecoveryHostPublication?
     private let repository: SyncStoreGenerationRepository?
     private let defaults: UserDefaults
@@ -2245,7 +2249,11 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         let expectedBinding = bindingStore.currentBinding
         let expectedJournal = bindingStore.pendingRecoveryJournal
         let expectedPendingJournal = bindingStore.hasPendingReplacementJournal
-        let expectedShop = SelectedShopStore(defaults: defaults).selectedShop(accountHash: manifest.accountHash)
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        let expectedShop = selectedStore.selectedShop(accountHash: manifest.accountHash)
+        let selectionStamp = selectedStore.readSelectionStamp(accountHash: manifest.accountHash)
+        let authorizationRevision = selectedStore.localAuthorizationRevision
+        let liveOwner = authenticatedLocalOwner?()
         let device = try? DeviceInstallIDStore(defaults: defaults).requireDeviceInstallID()
         let identity = UUID()
         manifestQualificationID = identity
@@ -2592,6 +2600,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-entry")
                     var mainProbe = B2QualificationTimingProbe("main-publication", active: readback.reuseToken != nil)
                     #endif
+                    // Read the SDK outside the store lock. This MainActor turn
+                    // does not suspend before checking the durable authority.
+                    let sameLocalSession = liveOwner != nil && liveOwner == ownerUserID
+                        && self.authenticatedLocalOwner?() == liveOwner
                     published = LocalCatalogPhysicalProofStore.withLatestBinding(readback.reuseToken) {
                         #if DEBUG
                         mainProbe.mark("protected-binding-ready")
@@ -2662,7 +2674,17 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                   observeAuthority(journal.replacement.storeIdentity == manifest.storeIdentity, "journal-store-mismatch"),
                                   observeAuthority(journal.deviceIdentityHash == manifest.deviceIdentityHash, "journal-device-manifest-mismatch") else { return false }
                         }
-                        guard observeAuthority(selectedStore.isResolutionReady(accountHash: manifest.accountHash), "resolution-unready") else {
+                        // Discovery fences cloud work, including replay. A fully
+                        // validated local body can still serve the same signed-in
+                        // writer while discovery is unavailable. Revalidate the
+                        // selection even across a switch away and back. Never
+                        // set resolutionReady or renew a captured automatic scope.
+                        let localOnly = sameLocalSession && !expectedPendingJournal
+                            && currentShop.canWrite
+                            && selectedStore.readSelectionStamp(accountHash: manifest.accountHash) == selectionStamp
+                            && selectedStore.localAuthorizationRevision == authorizationRevision
+                        guard observeAuthority(selectedStore.isResolutionReady(accountHash: manifest.accountHash)
+                            || localOnly, "resolution-unready") else {
                             canPublishCachedReads = readback.reuseToken != nil && ownerUserID != nil
                             return false
                         }
@@ -2676,8 +2698,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         mainProbe.mark("body-proof-return")
                         #endif
                         // The exact local archive can serve reads during shop
-                        // discovery. The full proof and writers still require
-                        // a resolved shop. Recheck the current lease and fence.
+                        // discovery even without full local write authority.
+                        // Recheck the current lease and fence.
                         if canPublishCachedReads {
                             for domain in [Task126LocalReadDomain.catalog, .sessions, .priceHistory] {
                                 if Task126OwnerStoreGate.acceptCurrentLocalReadProof(container: container, domain: domain,

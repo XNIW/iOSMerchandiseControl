@@ -2716,6 +2716,107 @@ final class Task118AutomaticDomainTests: XCTestCase {
     // R23: real writer services with controlled remote outcomes. These are
     // integration tests of durable client behavior, not backend acceptance.
     @MainActor
+    func testFreshEditUsesRawVersionAndKeepsBothValuesOnFirstConditionalMiss() async throws {
+        let owner = UUID()
+        let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+        defer { fixture.cleanup() }
+        let container = try makeContainer()
+        let remote = VersionedCatalogRemote(ownerUserID: owner, shopID: fixture.shopID)
+        let seed = try insertR23CatalogChange(container: container, fixture: fixture, owner: owner, remote: remote)
+        remote.changeBeforeDispatch = true
+        let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+        let first = try await service.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(first.productUpdates, 0)
+        XCTAssertEqual(remote.conditionalRequests.first?.version.expectedUpdatedAt, seed.row.updatedAt)
+        XCTAssertEqual(remote.conditionalReturnCounts, [0])
+        let peer = try XCTUnwrap(remote.persistedProductRow(id: seed.row.id))
+        XCTAssertEqual(peer.productName, "Peer")
+        let review = try makeR23Review(container: container, fixture: fixture, owner: owner,
+            changeID: seed.changeID, row: peer)
+        XCTAssertTrue(review.canResolve)
+        XCTAssertEqual(try fetchProduct(barcode: seed.row.barcode, context: ModelContext(container))?.productName, "Saved A")
+        _ = try await service.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(remote.conditionalReturnCounts, [0])
+        XCTAssertTrue(remote.productUpdatePayloads().isEmpty)
+    }
+
+    @MainActor
+    func testFreshEditBindsOnlyAcknowledgedParentIDsInEitherOrder() async throws {
+        for (supplierFirst, saveBetween) in [(true, false), (false, false), (true, true), (false, true)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let lifetime = try Task145AtomicOwnedRootLifetime.registerIfAdmitted(directory, family: "task118", testName: self.name)
+            defer { Task145AtomicOwnedRootLifetime.finishOrRemove(directory, lifetime: lifetime) }
+            let url = directory.appendingPathComponent("relations.sqlite")
+            let owner = UUID()
+            let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+            defer { fixture.cleanup() }
+            let remote = VersionedCatalogRemote(ownerUserID: owner, shopID: fixture.shopID)
+            let row = RemoteInventoryProductRow(id: UUID(), ownerUserID: owner, shopID: fixture.shopID,
+                barcode: "R23-PARENTS", itemNumber: nil, productName: "Unchanged", secondProductName: nil,
+                purchasePrice: nil, retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil,
+                updatedAt: "2026-10-23T20:10:00.123456Z", deletedAt: nil)
+            remote.seedProduct(row)
+            var savedFingerprint: String?
+            do {
+                let container = try makeContainer(storeURL: url)
+                let context = ModelContext(container)
+                let supplier = Supplier(name: "New supplier")
+                let category = ProductCategory(name: "New category")
+                let product = Product(barcode: row.barcode, remoteID: row.id, productName: row.productName)
+                context.insert(product)
+                let base = LocalPendingChangeLogicalKey.productFingerprintHash(product)
+                remote.hidden = [row.id]
+                let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+                var creates = 0
+                var changeID: String?
+                for (index, isSupplier) in [supplierFirst, !supplierFirst].enumerated() {
+                    let ctx = index == 0 || !saveBetween ? context : ModelContext(container)
+                    let item = try XCTUnwrap(ctx === context ? product : ctx.fetch(FetchDescriptor<Product>()).first)
+                    let accumulator = LocalPendingChangeAccumulator(context: ctx, ownerUserID: owner,
+                        storeIdentity: fixture.storeIdentity)
+                    if isSupplier {
+                        ctx.insert(supplier)
+                        item.supplier = supplier
+                        _ = try accumulator.recordSupplierChange(supplier: supplier, operation: .create, origin: .manualCatalogSave)
+                    } else {
+                        ctx.insert(category)
+                        item.category = category
+                        _ = try accumulator.recordCategoryChange(category: category, operation: .create, origin: .manualCatalogSave)
+                    }
+                    if !saveBetween && index == 0 { continue }
+                    if saveBetween && index == 1 {
+                        XCTAssertNotNil(supplierFirst ? item.supplier?.remoteID : item.category?.remoteID)
+                    }
+                    let fields = saveBetween ? [isSupplier ? "supplier" : "category"] : ["supplier", "category"]
+                    let pending = try XCTUnwrap(accumulator.recordProductChange(product: item, operation: .update,
+                        origin: .manualCatalogSave, changedFields: fields, baselineFingerprintHash: base))
+                    if let changeID { XCTAssertEqual(changeID, pending.changeID) }
+                    changeID = pending.changeID
+                    savedFingerprint = try XCTUnwrap(pending.intendedFingerprintHash)
+                    try ctx.save()
+                    let parents = try await service.pushPendingCatalog(ownerUserID: owner)
+                    creates += parents.supplierCreates + parents.categoryCreates
+                    XCTAssertEqual(parents.productUpdates, 0)
+                }
+                XCTAssertEqual(creates, 2)
+            }
+            remote.hidden = []
+            let reopened = try makeContainer(storeURL: url)
+            let saved = try await CatalogPushService(modelContainer: reopened, remote: remote,
+                defaults: fixture.defaults).pushPendingCatalog(ownerUserID: owner)
+            XCTAssertEqual(saved.productUpdates, 1)
+            XCTAssertEqual(remote.conditionalReturnCounts, [1])
+            let cloud = try XCTUnwrap(remote.persistedProductRow(id: row.id))
+            XCTAssertNotNil(cloud.supplierID)
+            XCTAssertNotNil(cloud.categoryID)
+            let intents = try ModelContext(reopened).fetch(FetchDescriptor<LocalPendingChange>())
+            XCTAssertEqual(intents.first { $0.entityKind == .product }?.intendedFingerprintHash, savedFingerprint)
+            XCTAssertEqual(try activeChangeCount(context: ModelContext(reopened), ownerUserID: owner), 0)
+        }
+    }
+
+    @MainActor
     func testR23ResolvedSuccessorUsesExactConditionalVersionAndAcknowledgesOnce() async throws {
         let owner = UUID()
         let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
@@ -3319,7 +3420,24 @@ private enum Task118CatalogRemoteError: Error {
 }
 
 @MainActor
-private final class Task118CatalogRemote: SyncAutomaticCatalogRemoteWriting {
+private final class VersionedCatalogRemote: Task118CatalogRemote, SyncAutomaticCatalogIncrementalReading {
+    var hidden = Set<UUID>()
+    var changeBeforeDispatch = false
+    func fetchCatalogByIDs(supplierIDs: Set<UUID>, categoryIDs: Set<UUID>, productIDs: Set<UUID>) async throws
+        -> (suppliers: [RemoteInventorySupplierRow], categories: [RemoteInventoryCategoryRow], products: [RemoteInventoryProductRow]) {
+        let rows = productIDs.subtracting(hidden).compactMap { persistedProductRow(id: $0) }
+        if changeBeforeDispatch, let row = rows.first {
+            seedProduct(RemoteInventoryProductRow(id: row.id, ownerUserID: row.ownerUserID, shopID: row.shopID,
+                barcode: row.barcode, itemNumber: row.itemNumber, productName: "Peer", secondProductName: nil,
+                purchasePrice: row.purchasePrice, retailPrice: row.retailPrice, supplierID: nil, categoryID: nil,
+                stockQuantity: nil, updatedAt: "2026-10-23T20:10:00.123457Z", deletedAt: nil))
+        }
+        return ([], [], rows)
+    }
+}
+
+@MainActor
+private class Task118CatalogRemote: SyncAutomaticCatalogRemoteWriting {
     private let ownerUserID: UUID
     private let shopID: UUID
     private let failFirstProductCreateAfterCommit: Bool
