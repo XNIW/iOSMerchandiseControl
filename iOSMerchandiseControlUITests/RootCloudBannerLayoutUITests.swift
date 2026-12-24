@@ -126,24 +126,29 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
             // The cloud card is the first section. A missing title seeks back
             // toward it; after actually seeing it, seek down for Diagnostics.
             var fingerDown = !attentionWasReachable
+            let center = (top + bottom) / 2
+            var travel = bottom - top - 2
             if target.exists {
                 let targetFrame = target.frame
                 if targetFrame.width > 0 && targetFrame.height > 0
                     && [targetFrame.minX, targetFrame.minY, targetFrame.width, targetFrame.height].allSatisfy({ $0.isFinite }) {
                     if targetFrame.minY < top { fingerDown = true }
                     else if targetFrame.maxY > bottom { fingerDown = false }
+                    travel = min(travel, max(160, abs(targetFrame.midY - center)))
                 }
             }
             guard ProcessInfo.processInfo.systemUptime < deadline else { break }
-            let halfTravel = min(CGFloat(160), bottom - top - 2) / 2
-            let center = (top + bottom) / 2
+            // End the drag at rest. A fling can still be decelerating
+            // when Diagnostics first reports a hittable center, consuming
+            // the next tap even at the correct point.
+            let halfTravel = travel / 2
             let offset = fingerDown ? -halfTravel : halfTravel
             let origin = app.coordinate(withNormalizedOffset: .zero)
             let start = origin.withOffset(CGVector(dx: viewport.midX - snapshot.frame.minX,
                 dy: center + offset - snapshot.frame.minY))
             let end = origin.withOffset(CGVector(dx: viewport.midX - snapshot.frame.minX,
                 dy: center - offset - snapshot.frame.minY))
-            start.press(forDuration: 0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+            start.press(forDuration: 0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.2)
         }
         try requirePresentation(attentionWasReachable && diagnostics.isHittable,
             "scoped-error-and-diagnostics-reachable-in-Options")

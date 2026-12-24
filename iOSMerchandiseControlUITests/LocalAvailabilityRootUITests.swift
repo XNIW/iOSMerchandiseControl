@@ -8242,15 +8242,26 @@ extension LocalAvailabilityRootUITests {
                     if !preTapSelected {
                         if coordinateIdentifier != nil {
                             let offset = try XCTUnwrap(preTap.offset)
-                            diagnostic["nativeAppTapOffset"] = ["x": offset.dx, "y": offset.dy]
-                            let point = app.coordinate(withNormalizedOffset: offset)
+                            // Database exposes a stable button ID on the tab bar.
+                            // After checking the current geometry, use that unique
+                            // button directly to avoid resolving the application
+                            // repeatedly while XCTest synthesizes a coordinate tap.
+                            let databaseButton: XCUIElement?
+                            if tab == "Database", preTap.button?.identifier == "shippingbox" {
+                                databaseButton = buttons.matching(identifier: "shippingbox").element
+                                diagnostic["tapDriver"] = "native-database-button-from-verified-bar"
+                            } else {
+                                databaseButton = nil
+                                diagnostic["nativeAppTapOffset"] = ["x": offset.dx, "y": offset.dy]
+                            }
                             let tapStarted = ProcessInfo.processInfo.systemUptime
                             diagnostic["tapStarted"] = tapStarted
                             if tapStarted > tabDeadline {
                                 tabDiagnostics.append(diagnostic); exportTabDiagnostics("native-coordinate-dispatch-deadline")
                             }
                             XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 \(tab) tap must start within the original deadline")
-                            point.tap()
+                            if let databaseButton { databaseButton.tap() }
+                            else { app.coordinate(withNormalizedOffset: offset).tap() }
                         } else {
                             // XCTest sent a 50 ms tap to the center of History.
                             // No selection request followed in the failing run.
