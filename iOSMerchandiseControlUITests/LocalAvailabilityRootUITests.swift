@@ -634,7 +634,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
                 try t14Require(restoredDraft, "segment-\(segment)-native-delete-restores-draft")
                 if segment == 6 || segment == 16 || segment == 26 {
-                    scrollMoved = try t14ScrollRoundTrip(name, expected: draft, stage: "segment-\(segment)") || scrollMoved
+                    scrollMoved = try t14ScrollRoundTrip(expected: draft, stage: "segment-\(segment)") || scrollMoved
                 }
             }
             let observed = try t14Observe("normal-use-segment-\(segment)")
@@ -781,7 +781,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         return number.doubleValue
     }
 
-    private func t14Observe(_ stage: String, postCancelDeadline: TimeInterval? = nil) throws -> [String: Any] {
+    private func t14Observe(_ stage: String, postCancelDeadline: TimeInterval? = nil,
+                            inspect: (([C3OptionsSnapshotNode]) -> Void)? = nil) throws -> [String: Any] {
         let context = t14EditorOpen ? "editor" : "root"
         let observerIdentifier = "task145.t14.native-observation." + context
         func capture() throws -> (started: TimeInterval, finished: TimeInterval,
@@ -853,6 +854,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         } else {
             keyboardFrame = []
         }
+        inspect?(nodes)
         return try t14ValidateObservation(text, stage: stage, context: context,
             captureStarted: captureStarted, captureFinished: captureFinished, valueSource: valueSource,
             keyboardFrame: keyboardFrame, hasAlert: nodes.contains(where: { $0.elementType == .alert }))
@@ -1163,22 +1165,44 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                              dy: (center.y - rootFrame.minY) / rootFrame.height))
     }
 
-    private func t14ScrollRoundTrip(_ field: XCUIElement, expected: String, stage: String) throws -> Bool {
-        let before = try t14Observe(stage + "-before-native-scroll")
+    private func t14ScrollRoundTrip(expected: String, stage: String) throws -> Bool {
+        // Use the full public hierarchy already captured for this observation.
+        // Re-resolving the same Form for every endpoint can exhaust the next
+        // segment's input window. Keep both physical drags and all readbacks.
+        var nodes: [C3OptionsSnapshotNode] = []
+        let before = try t14Observe(stage + "-before-native-scroll") { nodes = $0 }
         try t14Editor(before, expected: expected, stage: stage)
-        let form = app.collectionViews.containing(.textField, identifier: "task144.product.name").firstMatch
-        let cell = form.cells.containing(.textField, identifier: "task144.product.name").firstMatch
-        try t14Require(form.exists && cell.exists, stage + "-actual-native-Form-row")
-        let visible = form.frame.intersection(app.frame)
+        func unique(_ role: XCUIElement.ElementType, _ identifier: String? = nil,
+                    enclosing path: [Int]? = nil) throws -> C3OptionsSnapshotNode {
+            let hits = nodes.filter { node in
+                node.elementType == role && (identifier == nil || node.identifier == identifier)
+                    && (path.map { $0.count > node.path.count && $0.starts(with: node.path) } ?? true)
+            }
+            try t14Require(hits.count == 1, stage + "-unique-native-scroll-\(role)")
+            let hit = try XCTUnwrap(hits.first)
+            let frame = hit.frame
+            try t14Require(frame.width > 0 && frame.height > 0
+                && [frame.minX, frame.maxX, frame.minY, frame.maxY].allSatisfy { $0.isFinite },
+                stage + "-valid-native-scroll-\(role)")
+            return hit
+        }
+        let root = try unique(.application)
+        let field = try unique(.textField, "task144.product.name")
+        let cell = try unique(.cell, enclosing: field.path)
+        let form = try unique(.collectionView, enclosing: cell.path)
+        try t14Require(root.path.isEmpty && field.value == expected, stage + "-actual-native-Form-row")
+        let viewport = root.frame
+        let visible = form.frame.intersection(viewport)
         let row = cell.frame.intersection(visible), text = field.frame
         let left = max(row.minX, visible.minX), right = min(row.maxX, text.minX)
-        let keyboard = app.keyboards.firstMatch
-        try t14Require(keyboard.exists && right > left && text.height > 0, stage + "-native-scroll-padding")
+        let keyboard = try unique(.keyboard).frame
+        try t14Require(!row.isNull && right > left && row.contains(CGPoint(x: text.midX, y: text.midY)),
+            stage + "-native-scroll-padding")
         let x = (left + right) / 2, y = text.midY
-        let controls = app.buttons["task144.controlled.editor.release"].frame
-        let toolbar = app.navigationBars["Edit product"].frame
+        let controls = try unique(.button, "task144.controlled.editor.release").frame
+        let toolbar = try unique(.navigationBar, "Edit product").frame
         let upper = max(visible.minY, max(controls.maxY, toolbar.maxY))
-        let lower = min(visible.maxY, keyboard.frame.minY)
+        let lower = min(visible.maxY, keyboard.minY)
         let scroll = try XCTUnwrap(before["scroll"] as? [String: Any])
         let offset = try t14Number(scroll["offsetY"], stage + "-scroll-offset")
         let minimum = -(try t14Number(scroll["insetTop"], stage + "-scroll-inset-top"))
@@ -1193,11 +1217,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(maximum > minimum && (direction < 0 || offset > minimum)
             && travel != 0 && y > upper && y + travel > upper && y + travel < lower,
             stage + "-measured-native-scroll-room")
-        let point = form.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x - form.frame.minX, dy: y - form.frame.minY))
-        let movedPoint = point.withOffset(CGVector(dx: 0, dy: travel))
+        func endpoint(_ ordinate: CGFloat) -> XCUICoordinate {
+            app.coordinate(withNormalizedOffset: CGVector(dx: (x - viewport.minX) / viewport.width,
+                                                         dy: (ordinate - viewport.minY) / viewport.height))
+        }
+        let point = endpoint(y)
+        let movedPoint = endpoint(y + travel)
         point.press(forDuration: 0, thenDragTo: movedPoint, withVelocity: .slow, thenHoldForDuration: 0.2)
-        let moved = try t14Observe(stage + "-after-real-scroll-gesture")
+        let moved = try t14Observe(stage + "-after-real-scroll-gesture") { nodes = $0 }
         try t14Editor(moved, expected: expected, stage: stage)
+        let movedField = try unique(.textField, "task144.product.name")
+        let movedCell = try unique(.cell, enclosing: movedField.path)
+        let movedForm = try unique(.collectionView, enclosing: movedCell.path)
+        let movedRoot = try unique(.application)
+        let movedKeyboard = try unique(.keyboard)
+        try t14Require(movedRoot.path.isEmpty && movedRoot.frame == viewport && movedForm.frame == form.frame
+            && movedKeyboard.frame == keyboard && movedField.value == expected,
+            stage + "-same-native-scroll-viewport")
         movedPoint.press(forDuration: 0, thenDragTo: point, withVelocity: .slow, thenHoldForDuration: 0.2)
         let restored = try t14Observe(stage + "-after-real-reverse-scroll")
         try t14Editor(restored, expected: expected, stage: stage)
