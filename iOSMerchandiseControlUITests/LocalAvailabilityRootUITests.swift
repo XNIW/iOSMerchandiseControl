@@ -366,6 +366,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         require(app.staticTexts["task144.controlled.local-save-durable"].waitForExistence(timeout: 5), "fresh-durable-Save-readback")
         pressAndObserve("observe")
         let saved = try readLedger()
+        require(saved["discovery"] as? [String: Int] ==
+            ["transition": 1, "entries": 1, "returned": 0, "released": 0],
+            "one-held-discovery-on-simultaneous-session-loss")
         require(saved["freshSavedProduct"] as? Bool == true && saved["freshPendingIntent"] as? Bool == true
             && saved["readFailure"] as? Bool == false, "fresh-product-plus-intent-after-real-Save")
         require(saved["SDKSessionNil"] as? Bool == true && saved["storedBytesUnchanged"] as? Bool == true
@@ -378,6 +381,11 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let restored = try readLedger()
         require(restored["isSignedIn"] as? Bool == true && restored["storedBytesUnchanged"] as? Bool == true,
             "same-SDK-session-readable-again")
+        pressAndObserve("observe")
+        let restoredDiscovery = try readLedger()
+        require(restoredDiscovery["discovery"] as? [String: Int] ==
+            ["transition": 2, "entries": 2, "returned": 1, "released": 1],
+            "one-held-discovery-on-simultaneous-session-restoration")
         let signOut = app.buttons["Sign out"]
         r4Reveal(signOut)
         require(signOut.isHittable && signOut.isEnabled, "real-Options-Sign-out-action")
@@ -388,6 +396,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         require(XCTWaiter.wait(for: [signedOut], timeout: 5) == .completed, "real-local-logout-published")
         pressAndObserve("observe")
         let retired = try readLedger()
+        require(retired["discovery"] as? [String: Int] ==
+            ["transition": 2, "entries": 2, "returned": 2, "released": 2],
+            "logout-must-not-reuse-retired-authority")
         require(retired["generationAccepted"] as? Bool == false && retired["hasLocalOwner"] as? Bool == false
             && retired["localCapability"] as? Bool == false, "logout-revoked-cached-local-identity")
         require(retired["writerEnteredAfterLogout"] as? Bool == false
@@ -623,7 +634,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 }
                 try t14Require(restoredDraft, "segment-\(segment)-native-delete-restores-draft")
                 if segment == 6 || segment == 16 || segment == 26 {
-                    scrollMoved = try t14ScrollRoundTrip(name, expected: draft, stage: "segment-\(segment)") || scrollMoved
+                    scrollMoved = try t14ScrollRoundTrip(expected: draft, stage: "segment-\(segment)") || scrollMoved
                 }
             }
             let observed = try t14Observe("normal-use-segment-\(segment)")
@@ -770,7 +781,8 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         return number.doubleValue
     }
 
-    private func t14Observe(_ stage: String, postCancelDeadline: TimeInterval? = nil) throws -> [String: Any] {
+    private func t14Observe(_ stage: String, postCancelDeadline: TimeInterval? = nil,
+                            inspect: (([C3OptionsSnapshotNode]) -> Void)? = nil) throws -> [String: Any] {
         let context = t14EditorOpen ? "editor" : "root"
         let observerIdentifier = "task145.t14.native-observation." + context
         func capture() throws -> (started: TimeInterval, finished: TimeInterval,
@@ -842,6 +854,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         } else {
             keyboardFrame = []
         }
+        inspect?(nodes)
         return try t14ValidateObservation(text, stage: stage, context: context,
             captureStarted: captureStarted, captureFinished: captureFinished, valueSource: valueSource,
             keyboardFrame: keyboardFrame, hasAlert: nodes.contains(where: { $0.elementType == .alert }))
@@ -1152,22 +1165,44 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                              dy: (center.y - rootFrame.minY) / rootFrame.height))
     }
 
-    private func t14ScrollRoundTrip(_ field: XCUIElement, expected: String, stage: String) throws -> Bool {
-        let before = try t14Observe(stage + "-before-native-scroll")
+    private func t14ScrollRoundTrip(expected: String, stage: String) throws -> Bool {
+        // Use the full public hierarchy already captured for this observation.
+        // Re-resolving the same Form for every endpoint can exhaust the next
+        // segment's input window. Keep both physical drags and all readbacks.
+        var nodes: [C3OptionsSnapshotNode] = []
+        let before = try t14Observe(stage + "-before-native-scroll") { nodes = $0 }
         try t14Editor(before, expected: expected, stage: stage)
-        let form = app.collectionViews.containing(.textField, identifier: "task144.product.name").firstMatch
-        let cell = form.cells.containing(.textField, identifier: "task144.product.name").firstMatch
-        try t14Require(form.exists && cell.exists, stage + "-actual-native-Form-row")
-        let visible = form.frame.intersection(app.frame)
+        func unique(_ role: XCUIElement.ElementType, _ identifier: String? = nil,
+                    enclosing path: [Int]? = nil) throws -> C3OptionsSnapshotNode {
+            let hits = nodes.filter { node in
+                node.elementType == role && (identifier == nil || node.identifier == identifier)
+                    && (path.map { $0.count > node.path.count && $0.starts(with: node.path) } ?? true)
+            }
+            try t14Require(hits.count == 1, stage + "-unique-native-scroll-\(role)")
+            let hit = try XCTUnwrap(hits.first)
+            let frame = hit.frame
+            try t14Require(frame.width > 0 && frame.height > 0
+                && [frame.minX, frame.maxX, frame.minY, frame.maxY].allSatisfy { $0.isFinite },
+                stage + "-valid-native-scroll-\(role)")
+            return hit
+        }
+        let root = try unique(.application)
+        let field = try unique(.textField, "task144.product.name")
+        let cell = try unique(.cell, enclosing: field.path)
+        let form = try unique(.collectionView, enclosing: cell.path)
+        try t14Require(root.path.isEmpty && field.value == expected, stage + "-actual-native-Form-row")
+        let viewport = root.frame
+        let visible = form.frame.intersection(viewport)
         let row = cell.frame.intersection(visible), text = field.frame
         let left = max(row.minX, visible.minX), right = min(row.maxX, text.minX)
-        let keyboard = app.keyboards.firstMatch
-        try t14Require(keyboard.exists && right > left && text.height > 0, stage + "-native-scroll-padding")
+        let keyboard = try unique(.keyboard).frame
+        try t14Require(!row.isNull && right > left && row.contains(CGPoint(x: text.midX, y: text.midY)),
+            stage + "-native-scroll-padding")
         let x = (left + right) / 2, y = text.midY
-        let controls = app.buttons["task144.controlled.editor.release"].frame
-        let toolbar = app.navigationBars["Edit product"].frame
+        let controls = try unique(.button, "task144.controlled.editor.release").frame
+        let toolbar = try unique(.navigationBar, "Edit product").frame
         let upper = max(visible.minY, max(controls.maxY, toolbar.maxY))
-        let lower = min(visible.maxY, keyboard.frame.minY)
+        let lower = min(visible.maxY, keyboard.minY)
         let scroll = try XCTUnwrap(before["scroll"] as? [String: Any])
         let offset = try t14Number(scroll["offsetY"], stage + "-scroll-offset")
         let minimum = -(try t14Number(scroll["insetTop"], stage + "-scroll-inset-top"))
@@ -1182,11 +1217,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         try t14Require(maximum > minimum && (direction < 0 || offset > minimum)
             && travel != 0 && y > upper && y + travel > upper && y + travel < lower,
             stage + "-measured-native-scroll-room")
-        let point = form.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x - form.frame.minX, dy: y - form.frame.minY))
-        let movedPoint = point.withOffset(CGVector(dx: 0, dy: travel))
+        func endpoint(_ ordinate: CGFloat) -> XCUICoordinate {
+            app.coordinate(withNormalizedOffset: CGVector(dx: (x - viewport.minX) / viewport.width,
+                                                         dy: (ordinate - viewport.minY) / viewport.height))
+        }
+        let point = endpoint(y)
+        let movedPoint = endpoint(y + travel)
         point.press(forDuration: 0, thenDragTo: movedPoint, withVelocity: .slow, thenHoldForDuration: 0.2)
-        let moved = try t14Observe(stage + "-after-real-scroll-gesture")
+        let moved = try t14Observe(stage + "-after-real-scroll-gesture") { nodes = $0 }
         try t14Editor(moved, expected: expected, stage: stage)
+        let movedField = try unique(.textField, "task144.product.name")
+        let movedCell = try unique(.cell, enclosing: movedField.path)
+        let movedForm = try unique(.collectionView, enclosing: movedCell.path)
+        let movedRoot = try unique(.application)
+        let movedKeyboard = try unique(.keyboard)
+        try t14Require(movedRoot.path.isEmpty && movedRoot.frame == viewport && movedForm.frame == form.frame
+            && movedKeyboard.frame == keyboard && movedField.value == expected,
+            stage + "-same-native-scroll-viewport")
         movedPoint.press(forDuration: 0, thenDragTo: point, withVelocity: .slow, thenHoldForDuration: 0.2)
         let restored = try t14Observe(stage + "-after-real-reverse-scroll")
         try t14Editor(restored, expected: expected, stage: stage)
@@ -1661,11 +1708,6 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let nativeWriter = app.otherElements.matching(identifier: "task144.controlled.native-name-observation").element
         let adoptedIdentifier = "task145.r4.adopted-durable"
         let ownerBusyLabel = "Synchronization is using this record. Your choice is preserved; review it again after the current operation finishes."
-        // Both the root and editor can expose the same durable fixture fact.
-        // This is a status observation, not the action control's unique admission.
-        let adoptedFact = app.staticTexts.matching(identifier: adoptedIdentifier).firstMatch
-        let outcomeFact = app.staticTexts.matching(NSPredicate(format: "identifier == %@ OR label == %@",
-            adoptedIdentifier, ownerBusyLabel)).firstMatch
         var adoptedObserved = false
         for attempt in 0..<2 {
             let requestedAt = ProcessInfo.processInfo.systemUptime
@@ -1717,29 +1759,38 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             adoptionTiming.append("attempt=\(attempt + 1); geometry-start=\(geometryStarted); tap-start=\(tapStarted); tap-return=\(ProcessInfo.processInfo.systemUptime); deadline=\(adoptionDeadline); target=\(target.frame)")
             var ownerBusyObserved = false
             var observations = 0
+            // Observe both outcomes in one native hierarchy. Resolving three
+            // separate AX queries can span different writer states and consume
+            // the remaining time before a legitimate busy retry is admitted.
+            var observationError: Error?
+            var snapshotSeconds: TimeInterval = 0
             let outcome = NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < adoptionDeadline else { return false }
                 observations += 1
-                let present = outcomeFact.exists
-                guard present, ProcessInfo.processInfo.systemUptime <= adoptionDeadline,
-                      let native = try? outcomeFact.snapshot(), native.elementType == .staticText,
-                      ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                if native.identifier == adoptedIdentifier {
-                    adoptedObserved = true
-                } else if native.label == ownerBusyLabel {
-                    // Preserve the original success-first precedence before an
-                    // actual ownerBusy result can admit the sole fresh retry.
-                    adoptedObserved = adoptedFact.exists
+                do {
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let snapshot = try self.app.snapshot()
+                    snapshotSeconds += ProcessInfo.processInfo.systemUptime - start
+                    let nodes = try self.c3OptionsSnapshotNodes(snapshot, stage: "R4-adoption-outcome", downstream: [])
                     guard ProcessInfo.processInfo.systemUptime <= adoptionDeadline else { return false }
-                    ownerBusyObserved = !adoptedObserved
+                    // Both root and editor can expose the same durable fact.
+                    // A concurrent success always takes precedence over busy.
+                    adoptedObserved = nodes.contains { $0.elementType == .staticText && $0.identifier == adoptedIdentifier }
+                    ownerBusyObserved = !adoptedObserved && nodes.contains {
+                        $0.elementType == .staticText && $0.label == ownerBusyLabel
+                    }
+                    return adoptedObserved || ownerBusyObserved
+                } catch {
+                    observationError = error
+                    return true // End the predicate wait and propagate the failure below.
                 }
-                return (adoptedObserved || ownerBusyObserved) && ProcessInfo.processInfo.systemUptime <= adoptionDeadline
             }
             let immediatelyObserved = outcome.evaluate(with: nil)
             let outcomeRemaining = adoptionDeadline - ProcessInfo.processInfo.systemUptime
             let completed = immediatelyObserved || (outcomeRemaining > 0 && XCTWaiter.wait(for: [
                 XCTNSPredicateExpectation(predicate: outcome, object: nil)], timeout: outcomeRemaining) == .completed)
-            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            adoptionTiming.append("attempt=\(attempt + 1); outcome-at=\(ProcessInfo.processInfo.systemUptime); observations=\(observations); snapshot-seconds=\(snapshotSeconds); adopted=\(adoptedObserved); owner-busy=\(ownerBusyObserved)")
+            if let observationError { throw observationError }
             guard completed, ProcessInfo.processInfo.systemUptime <= adoptionDeadline else {
                 captureControlledAutomaticReadback()
                 XCTFail("R4 adoption outcome not observed within the same15second budget"); return
@@ -1843,8 +1894,10 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // the live enable/hit checks before a coordinate can be dispatched.
         let currentButtons = sheet.buttons.matching(identifier: "task145.product.resolution.adopt-remote")
         let adopt = currentButtons.element
-        guard currentButtons.count == 1, adopt.label == "Adopt current remote version",
-              adopt.isEnabled, adopt.isHittable, adopt.frame == button,
+        guard currentButtons.count == 1, adopt.isHittable,
+              let current = try? adopt.snapshot(), current.elementType == .button,
+              current.identifier == "task145.product.resolution.adopt-remote",
+              current.label == "Adopt current remote version", current.isEnabled, current.frame == button,
               window.frame == windowFrame, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let offset = CGVector(dx: (center.x - windowFrame.minX) / windowFrame.width,
                               dy: (center.y - windowFrame.minY) / windowFrame.height)
@@ -2800,6 +2853,14 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             attachment.lifetime = .keepAlways; add(attachment)
         }
         try r3Require(qualified, "native-focus-selection-restored")
+        if app.launchEnvironment["TASK145_PERF_MODE"] == "measure" {
+            // Conservare la stessa osservazione che ha verificato l’intervallo.
+            let evidence = XCTAttachment(string: try XCTUnwrap(lastRaw))
+            evidence.name = "T20 selezione completa del nome"
+            evidence.lifetime = .keepAlways
+            add(evidence)
+            return
+        }
         _ = try r3Native("restored focus and exact selection")
     }
     private func r3SelectAllName(_ field: XCUIElement) throws {
@@ -3382,10 +3443,32 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         if collectRepeatedMaterialAtTerminalReopen {
             app.launchEnvironment["TASK145_T19_STAGE"] = "collect"
         }
-        app.launch()
-        try awaitRestartFact("terminal-reopened-no-resend", timeout: 40)
+        if app.launchEnvironment["TASK145_T19_UI"] == "cycles" {
+            // Register before launch so even a fast terminal callback is observed.
+            // An AX request during cold root construction has its own 30 s
+            // main-loop timeout. Charge both the signal and the original UI
+            // assertion to the same 40 s budget. Neither proves the ledger.
+            let published = XCTDarwinNotificationExpectation(notificationName: "com.niwcyber.t19.restart.\(runID)")
+            app.launch()
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = XCTWaiter.wait(for: [published], timeout: 40)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            guard result == .completed, elapsed < 40 else {
+                captureControlledAutomaticReadback()
+                throw NSError(domain: "Task145Restart", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Terminal callback missing or late after \(elapsed)s (\(result))"])
+            }
+            try awaitRestartFact("terminal-reopened-no-resend", timeout: 40 - elapsed)
+            let total = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertLessThanOrEqual(total, 40)
+            print("T19 restart signalSeconds=\(elapsed) nativeFactSeconds=\(total - elapsed) totalSeconds=\(total)")
+        } else {
+            app.launch()
+            try awaitRestartFact("terminal-reopened-no-resend", timeout: 40)
+        }
         let final = try restartLedgerAttachment("terminal reopen and successful normal wake without resend")
         XCTAssertNotEqual(terminal.pid, final.pid)
+        XCTAssertEqual(terminal.bytes, final.qualification, "Terminal ledger must match before the normal wake")
         XCTAssertEqual(terminal.bytes, final.bytes,
                        "Normal terminal wake must not create a business request, duplicate row or event RPC replay")
     }
@@ -3674,7 +3757,19 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                 let pressStarted = ProcessInfo.processInfo.systemUptime
                 // The genuine field press avoids repeated root-coordinate
                 // resolutions during native event synthesis and retains one hold.
-                field.press(forDuration: 1.1)
+                do {
+                    // In the feedback editor, XCTest waited another 19.46s for
+                    // animations after the main loop had already reported idle.
+                    // Scope the runner setting to the one press. Keep the actual
+                    // menu observation, native input and original deadline.
+                    let ownsDriver = feedbackUI && task146OriginalAnimationIdleWait == nil
+                    defer { if ownsDriver { task146RestoreAnimationIdleDriver() } }
+                    if feedbackUI { try task146ConfigureAnimationIdleDriver() }
+                    guard ProcessInfo.processInfo.systemUptime < historyInputDeadline else {
+                        throw NSError(domain: "Task145DomainUI", code: 2)
+                    }
+                    field.press(forDuration: 1.1)
+                }
                 let pressReturned = ProcessInfo.processInfo.systemUptime
                 let (target, observations, captureStart, captureEnd) = observeNativeSelectAll(until: historyInputDeadline)
                 defer {
@@ -3858,13 +3953,17 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         let card = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@",
             "Local History changes pending:", "History synchronized:")).firstMatch
         for _ in 0..<4 {
-            if historyFeedbackExists(card, timeout: 1), card.isHittable { break }
+            // Una lettura AX scaduta non dimostra che la scheda sia fuori schermo.
+            // Trascinare dall'inizio della lista chiuderebbe il foglio di cronologia.
+            guard historyFeedbackExists(card, timeout: 1), !card.isHittable else { break }
             app.swipeDown()
         }
-        let cardText = card.exists ? card.label : "MISSING_REAL_CLOUD_CARD"
-        let cardVisible = card.exists && card.isHittable
+        let cardExists = card.exists
+        let cardText = cardExists ? card.label : "MISSING_REAL_CLOUD_CARD"
+        let cardVisible = cardExists && card.isHittable
         let cloudScreen = XCTAttachment(screenshot: app.screenshot()); cloudScreen.name = "History feedback cloud card: " + stage
         cloudScreen.lifetime = .keepAlways; add(cloudScreen)
+        XCTAssertTrue(app.buttons["task145.history-feedback.close"].exists, "La cronologia deve essere ancora aperta")
         XCTAssertTrue(cardVisible, "Actual cloud card must be available and visible before a semantic assertion")
         XCTAssertFalse(app.staticTexts["Cloud history is not available on this device."].exists)
         if !pending { XCTAssertTrue(cardText.hasPrefix("History synchronized:")) }
@@ -7056,6 +7155,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             if state == "idle" { app.launchEnvironment["TASK145_SCOPE_INCREMENTAL_UI"] = "healthy-incremental" }
             if state == "action" { app.launchEnvironment["TASK145_SCOPE_INCREMENTAL_UI"] = "membership-refusal" }
             if state == "retrying" { app.launchEnvironment["TASK145_RETRY_UI"] = "mixed-real-cooldown" }
+            // Registrazione prima del lancio, anche se la preparazione termina molto presto.
+            let actionReady = state == "action"
+                ? XCTDarwinNotificationExpectation(notificationName: "com.niwcyber.t18.action.\(runID)") : nil
             app.launch()
             switch state {
             case "idle": try t18AwaitIdleTerminal(timeout: 45)
@@ -7076,8 +7178,23 @@ final class LocalAvailabilityRootUITests: XCTestCase {
             case "retrying": try t18Await("task145.retry.cooldown-after-three", timeout: 45)
             case "action":
                 // Marker and native input admission share the original 30-second window.
-                let releaseDeadline = ProcessInfo.processInfo.systemUptime + 30
-                try t18Await("task145.seq6.ready", timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                let start = ProcessInfo.processInfo.systemUptime
+                let releaseDeadline = start + 30
+                guard let actionReady else { throw T18Stop(stage: "action-observer-missing") }
+                let published = XCTWaiter.wait(for: [actionReady],
+                    timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                let signaled = ProcessInfo.processInfo.systemUptime
+                print("TASK146_T18_ACTION signal=\(published) seconds=\(signaled - start)")
+                try t18Require(published == .completed && signaled < releaseDeadline,
+                    "producer-boundary-not-traversed-task145.seq6.ready-signal")
+                let marker = "task145.seq6.ready"
+                let readyText = app.staticTexts[marker]
+                if !readyText.exists {
+                    // SwiftUI può pubblicare il testo dopo la notifica del produttore.
+                    try t18Await(marker, timeout: max(0, releaseDeadline - ProcessInfo.processInfo.systemUptime))
+                }
+                try t18Require(ProcessInfo.processInfo.systemUptime < releaseDeadline,
+                    "producer-boundary-not-traversed-" + marker)
                 let release = app.buttons.matching(NSPredicate(format: "identifier == %@", "task144.controlled.release")).element(boundBy: 0)
                 let releaseReady = try controlledReleaseInputIsReady(release,
                     identifier: "task144.controlled.release", stage: groupID + "-release-admission",
@@ -7143,7 +7260,9 @@ final class LocalAvailabilityRootUITests: XCTestCase {
                     var timing: [String: Any] = [:]
                     defer { cells[index]["nativeTabSelection"] = timing }
                     try t18SelectNativeTab(route: route, label: titles[index],
-                                           identifier: try XCTUnwrap(nativeIdentifier), timing: &timing)
+                                           identifier: try XCTUnwrap(nativeIdentifier),
+                                           verifyStableTarget: observesInventoryTransition && state == "recovery",
+                                           timing: &timing)
                 } else {
                     var timing: [String: Any] = ["tapStartedUptime": ProcessInfo.processInfo.systemUptime]
                     defer { cells[index]["nativeTabSelection"] = timing }
@@ -7625,7 +7744,7 @@ final class LocalAvailabilityRootUITests: XCTestCase {
     }
 
     private func t18SelectNativeTab(route: String, label: String, identifier: String,
-                                     timing: inout [String: Any]) throws {
+                                     verifyStableTarget: Bool, timing: inout [String: Any]) throws {
         let admissionStarted = ProcessInfo.processInfo.systemUptime
         let admissionDeadline = admissionStarted + 5
         timing["admissionStartedUptime"] = admissionStarted
@@ -7638,7 +7757,28 @@ final class LocalAvailabilityRootUITests: XCTestCase {
         // post-tap deadline. No fixed coordinate or alternate tap is allowed.
         var target = nativeAppTabTarget(label: label, identifier: identifier)
         var admissionAttempts = 1
-        if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
+        // The first recovery tap can race a replacement of the native bar.
+        // Require two consecutive, valid observations of the same geometry
+        // in the original admission window. Never replay a missed event.
+        if verifyStableTarget {
+            var stable = false
+            try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+            while ProcessInfo.processInfo.systemUptime < admissionDeadline {
+                let previous = target
+                admissionAttempts += 1
+                target = nativeAppTabTarget(label: label, identifier: identifier)
+                try t18Require(target?.button.isSelected != true, route + "-already-selected-before-native-tap")
+                if let previous, let target {
+                    if previous.window == target.window && previous.bar == target.bar
+                        && previous.button.frame == target.button.frame && previous.offset == target.offset {
+                        stable = true
+                        break
+                    }
+                }
+            }
+            timing["stableTarget"] = stable
+            if !stable { target = nil }
+        } else if target == nil, ProcessInfo.processInfo.systemUptime < admissionDeadline {
             let reachable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 guard ProcessInfo.processInfo.systemUptime < admissionDeadline else { return false }
                 admissionAttempts += 1
@@ -7932,21 +8072,6 @@ extension LocalAvailabilityRootUITests {
         var tabDiagnostics: [[String: Any]] = []
         var exportedTabDiagnostics = false
         var diagnosticAppPID: Int?
-        var nativeDiagnosticSegments: [[String: Any]] = []
-        var nativeDiagnosticSegmentsDropped = 0
-        func captureNativeTabDiagnostics(_ reason: String) {
-            guard nativeDiagnosticSegments.count < 3 else { nativeDiagnosticSegmentsDropped += 1; return }
-            // Reopen checkpoints occur after all four original timed tab gates.
-            // Preserve each process RAM segment before its normal termination.
-            let value: String
-            if app.state == .runningForeground {
-                let readback = app.otherElements["task146.t19.tab-observation"]
-                value = readback.exists ? (readback.value as? String ?? "VALUE_ABSENT_NOT_OBSERVED") : "ELEMENT_ABSENT_NOT_OBSERVED"
-            } else { value = "APP_NOT_FOREGROUND_NOT_OBSERVED" }
-            nativeDiagnosticSegments.append(["reason": reason,
-                "expectedAppPID": diagnosticAppPID as Any? ?? NSNull(),
-                "capturedUptime": ProcessInfo.processInfo.systemUptime, "readback": value])
-        }
         func exportTabDiagnostics(_ reason: String) {
             guard !exportedTabDiagnostics else { return }
             exportedTabDiagnostics = true
@@ -7960,13 +8085,6 @@ extension LocalAvailabilityRootUITests {
             let bytes = (try? JSONSerialization.data(withJSONObject: driver, options: [.sortedKeys])) ?? Data()
             let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: "public.json")
             attachment.name = "T19 exact tab driver timestamps"; attachment.lifetime = .keepAlways; add(attachment)
-            captureNativeTabDiagnostics(reason)
-            let nativeValue: [String: Any] = ["protocol": "task146-t19-tab-observation-bundle-v1",
-                "namespace": runID, "segments": nativeDiagnosticSegments,
-                "droppedSegments": nativeDiagnosticSegmentsDropped]
-            let nativeBytes = (try? JSONSerialization.data(withJSONObject: nativeValue, options: [.sortedKeys])) ?? Data()
-            let native = XCTAttachment(data: nativeBytes, uniformTypeIdentifier: "public.json")
-            native.name = "T19 passive native tab timestamps"; native.lifetime = .keepAlways; add(native)
         }
         var terminal = "FAIL"
         var firstError: Error?
@@ -8009,9 +8127,34 @@ extension LocalAvailabilityRootUITests {
             var previousPID = originalPID
             var previousInvocations = Set<String>()
             let expectedVerified = try XCTUnwrap(baseline["verifiedText"] as? String)
+            #if targetEnvironment(simulator)
+            // XCTest checks the whole application before a coordinate tap. A
+            // SpringBoard banner can consume the entire tab budget before
+            // XCTest even sends the event. Dismiss only that interruption.
+            // The original clock includes the gesture and the selection query.
+            var bannerMonitor: NSObjectProtocol?
+            if mode == "cycles", cycles == 30 {
+                bannerMonitor = addUIInterruptionMonitor(withDescription: "T19 SpringBoard banner") { interruption in
+                    let identifier = "NotificationShortLookView"
+                    guard interruption.identifier == identifier else { return false }
+                    let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                        .descendants(matching: .any)[identifier].firstMatch
+                    guard banner.exists else { return false }
+                    banner.swipeUp(velocity: .fast)
+                    print("T19 SpringBoard banner swiped before native tab dispatch")
+                    return true
+                }
+            }
+            defer {
+                if let bannerMonitor { removeUIInterruptionMonitor(bannerMonitor) }
+            }
+            #endif
             for number in 1...cycles {
                 stage = "cycle-\(number)"
-                let state = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + (mode == "cycles" ? 45 : 80))) {
+                let state = try t19Wait(
+                    deadline: min(deadline, ProcessInfo.processInfo.systemUptime + (mode == "cycles" ? 45 : 80)),
+                    waitingForPeriodicCycle: mode == "cycles"
+                ) {
                     ($0["completed"] as? Int ?? 0) >= number
                 }
                 let completedBeforeTabs = try XCTUnwrap(state["completed"] as? Int)
@@ -8032,7 +8175,11 @@ extension LocalAvailabilityRootUITests {
                 let pid = try XCTUnwrap(row["pid"] as? Int)
                 let frame = try XCTUnwrap(row["frame"] as? Int)
                 XCTAssertGreaterThan(frame, 0)
-                let coordinateDrivenTabs = ["Database": "shippingbox", "Options": "gearshape"]
+                // History can be re-resolved by XCTest during a root replacement.
+                // Use the same current geometry and fresh selection proof as
+                // Database and Options for the thirty-cycle sequence only.
+                let coordinateDrivenTabs = ["Database": "shippingbox", "History": "clock.arrow.circlepath",
+                                            "Options": "gearshape"]
                 for tab in ["Database", "History", "Inventory", "Options"] {
                     XCTAssertEqual(app.state, .runningForeground)
                     let tabStart = ProcessInfo.processInfo.systemUptime
@@ -8095,18 +8242,36 @@ extension LocalAvailabilityRootUITests {
                     if !preTapSelected {
                         if coordinateIdentifier != nil {
                             let offset = try XCTUnwrap(preTap.offset)
-                            diagnostic["nativeAppTapOffset"] = ["x": offset.dx, "y": offset.dy]
-                            let point = app.coordinate(withNormalizedOffset: offset)
+                            // Database exposes a stable button ID on the tab bar.
+                            // After checking the current geometry, use that unique
+                            // button directly to avoid resolving the application
+                            // repeatedly while XCTest synthesizes a coordinate tap.
+                            let databaseButton: XCUIElement?
+                            if tab == "Database", preTap.button?.identifier == "shippingbox" {
+                                databaseButton = buttons.matching(identifier: "shippingbox").element
+                                diagnostic["tapDriver"] = "native-database-button-from-verified-bar"
+                            } else {
+                                databaseButton = nil
+                                diagnostic["nativeAppTapOffset"] = ["x": offset.dx, "y": offset.dy]
+                            }
                             let tapStarted = ProcessInfo.processInfo.systemUptime
                             diagnostic["tapStarted"] = tapStarted
                             if tapStarted > tabDeadline {
                                 tabDiagnostics.append(diagnostic); exportTabDiagnostics("native-coordinate-dispatch-deadline")
                             }
                             XCTAssertLessThanOrEqual(tapStarted, tabDeadline, "T19 \(tab) tap must start within the original deadline")
-                            point.tap()
+                            if let databaseButton { databaseButton.tap() }
+                            else { app.coordinate(withNormalizedOffset: offset).tap() }
                         } else {
+                            // XCTest sent a 50 ms tap to the center of History.
+                            // No selection request followed in the failing run.
+                            // Keep one native gesture, the original clock and the
+                            // same selected-state check. Never repeat a missed tap.
+                            let shortPress = mode == "repeated-material" && tab == "History"
+                            if shortPress { diagnostic["tapDriver"] = "native-element-press-150ms" }
                             diagnostic["tapStarted"] = ProcessInfo.processInfo.systemUptime
-                            button.tap()
+                            if shortPress { button.press(forDuration: 0.15) }
+                            else { button.tap() }
                         }
                         diagnostic["tapReturned"] = ProcessInfo.processInfo.systemUptime
                     }
@@ -8174,7 +8339,6 @@ extension LocalAvailabilityRootUITests {
                     "observedAppPID": try XCTUnwrap(afterTabs["pid"] as? Int)])
                 if cycles == 30 && [10, 20].contains(number) {
                     stage = "quiet-reopen-\(number)"
-                    captureNativeTabDiagnostics("before-quiet-reopen-\(number)")
                     app.terminate(); XCTAssertEqual(app.state, .notRunning); app.launch()
                     let reopened = try t19Wait(deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 45)) {
                         $0["qualifiedPID"] as? Int == $0["pid"] as? Int && ($0["pid"] as? Int) != previousPID
@@ -8218,7 +8382,7 @@ extension LocalAvailabilityRootUITests {
     }
 
     private func nativeAppTabTarget(label: String, identifier: String)
-        -> (button: XCUIElementSnapshot, offset: CGVector)? {
+        -> (button: XCUIElementSnapshot, offset: CGVector, window: CGRect, bar: CGRect)? {
         guard let root = try? app.snapshot(), root.elementType == .application else { return nil }
         var pending: [(XCUIElementSnapshot, CGRect?)] = [(root, nil)]
         var bars: [(XCUIElementSnapshot, CGRect)] = []
@@ -8244,7 +8408,8 @@ extension LocalAvailabilityRootUITests {
         // Synthesize the native hit using the same snapshot's application frame.
         // XCTest no longer needs to re-resolve the TabBar during each coordinate step.
         return (target.button, CGVector(dx: (bounds.midX - rootFrame.minX) / rootFrame.width,
-                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height))
+                                       dy: (bounds.midY - rootFrame.minY) / rootFrame.height),
+                windowFrame, bar.frame)
     }
 
     private struct NativeTabButtonObservation {
@@ -8264,6 +8429,7 @@ extension LocalAvailabilityRootUITests {
         switch identifier {
         case "doc.on.doc": return image == "document.on.document.fill"
         case "shippingbox": return image == "shippingbox.fill"
+        case "clock.arrow.circlepath": return image == "clock.arrow.trianglehead.counterclockwise.rotate.90"
         case "gearshape": return image == "gearshape.fill"
         default: return false
         }
@@ -8349,6 +8515,22 @@ extension LocalAvailabilityRootUITests {
         ]
         XCTAssertEqual(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                              buttons: english), 0)
+        XCTAssertEqual(nativeTabTargetIndex(label: "历史", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: captured), 2)
+        XCTAssertEqual(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath", frame: bar,
+                                             buttons: english), 2)
+        let historyImage = "clock.arrow.trianglehead.counterclockwise.rotate.90"
+        for invalid in [
+            [button("History", "other", [historyImage], historyFrame)],
+            [button("History", "", [historyImage, "other"], historyFrame)],
+            [button("History", "", ["other"], historyFrame)],
+            [button("History", "clock.arrow.circlepath", [], historyFrame, enabled: false)],
+            english + [button("Other", "", [historyImage], inventoryFrame)],
+            english + [button("Other", "other", [], english[2].frame)]
+        ] {
+            XCTAssertNil(nativeTabTargetIndex(label: "History", identifier: "clock.arrow.circlepath",
+                                              frame: bar, buttons: invalid))
+        }
         let overlapping = english + [button("Other", "unrelated", [], english[0].frame)]
         XCTAssertNil(nativeTabTargetIndex(label: "Inventory", identifier: "doc.on.doc", frame: bar,
                                            buttons: overlapping))
@@ -8404,7 +8586,7 @@ extension LocalAvailabilityRootUITests {
         return value
     }
 
-    private func t19Wait(deadline: TimeInterval, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
+    private func t19Wait(deadline: TimeInterval, waitingForPeriodicCycle: Bool = false, predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
         // Every poll observes the current, exact native control. XCUIElementSnapshot
         // exposes a bounded value, so retrieve the complete live state only upon
         // a new digest. The digest never substitutes for the full state checks.
@@ -8414,31 +8596,43 @@ extension LocalAvailabilityRootUITests {
         var snapshots = 0
         var liveReads = 0
         var observedDigest: String?
+        var interval: TimeInterval = 0.2
         defer {
             print("TASK146_T19_PASSIVE_WAIT snapshots=\(snapshots) live-reads=\(liveReads) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
         }
         while ProcessInfo.processInfo.systemUptime < deadline {
             snapshots += 1
+            var unchanged = false
             if let snapshot = try? control.snapshot(), snapshot.elementType == .button,
                snapshot.identifier == identifier, let boundedValue = snapshot.value as? String,
                let digest = boundedValue.components(separatedBy: ";").first,
-               digest.hasPrefix(Self.t19StateDigestPrefix), digest != observedDigest {
-                liveReads += 1
-                let readback = control.value as? String ?? ""
-                if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
-                    // A publication may arrive between the two native reads.
-                    // Validate the actual live state and its own digest together.
-                    let value = try t19State(readback)
-                    observedDigest = readback.components(separatedBy: ";").first
-                    if value["error"] != nil {
-                        let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
-                        evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
-                        throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+               digest.hasPrefix(Self.t19StateDigestPrefix) {
+                if digest == observedDigest {
+                    unchanged = true
+                } else {
+                    liveReads += 1
+                    let readback = control.value as? String ?? ""
+                    if readback.components(separatedBy: ";").contains(where: { $0.hasPrefix("task145.t19.") }) {
+                        // A publication may arrive between the two native reads.
+                        // Validate the actual live state and its own digest together.
+                        let value = try t19State(readback)
+                        observedDigest = readback.components(separatedBy: ";").first
+                        if value["error"] != nil {
+                            let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
+                            evidence.name = "T19 original failure"; evidence.lifetime = .keepAlways; add(evidence)
+                            throw NSError(domain: "Task145T19", code: 1, userInfo: [NSLocalizedDescriptionKey: "Passive native observer failed; preserve original owned ledger"])
+                        }
+                        if predicate(value) { return value }
                     }
-                    if predicate(value) { return value }
                 }
             }
-            Thread.sleep(forTimeInterval: 0.2)
+            // Only back off between identical snapshots of the periodic ledger.
+            // Every changed publication is validated above, before any sleep.
+            // Restore the fast cadence for the final seconds of the same window.
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            interval = waitingForPeriodicCycle && unchanged && remaining > 3.2
+                ? min(1.6, interval * 2) : 0.2
+            Thread.sleep(forTimeInterval: max(0, min(interval, remaining)))
         }
         throw NSError(domain: "Task145T19", code: 2, userInfo: [NSLocalizedDescriptionKey: "Bounded T19 observation timeout; do not retry or count missing cycles"])
     }
@@ -8455,6 +8649,8 @@ extension LocalAvailabilityRootUITests {
                                   "TASK145_PERF_CONFIG_PIN", "TASK145_PERF_TARGET_STORAGE"]
         try XCTSkipUnless(performancePinKeys.contains { ProcessInfo.processInfo.environment[$0] != nil },
                           "Performance UI requires its explicit four-pin binding.")
+        try task146ConfigureAnimationIdleDriver()
+        defer { task146RestoreAnimationIdleDriver() }
         let recorder = try MobileSyncPerformanceRecorder(caseName: "ios-r23-large-ui")
         defer { try? recorder.attach(to: self) }
         guard let sourcePin = ProcessInfo.processInfo.environment["TASK145_PERF_SOURCE_PIN"], !sourcePin.isEmpty,
@@ -8488,6 +8684,7 @@ extension LocalAvailabilityRootUITests {
                 runID = UUID().uuidString.lowercased()
                 app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_FIXTURE"] = runID
                 app.launchEnvironment["TASK145_PERF_MODE"] = "seed"
+                app.launchEnvironment["TASK144_LOCAL_AVAILABILITY_OBSERVE_NATIVE_NAME"] = "1"
                 app.launchEnvironment["TASK145_PERF_GROUP"] = group
                 app.launchEnvironment["TASK145_PERF_SOURCE_PIN"] = sourcePin
                 app.launchEnvironment["TASK145_PERF_ARTIFACT_PIN"] = artifactPin
@@ -8503,6 +8700,7 @@ extension LocalAvailabilityRootUITests {
                 app.terminate()
                 var measurements: [(kind: String, offline: Bool, variant: String, values: [String: Double])] = []
                 var expectedName = "Synthetic T20 20000", expectedRetail = "20"
+                var expectedPriceRows = 40_000
                 var expectedSupplier = "T20 Supplier One", expectedCategory = "T20 Category One"
                 var precedingColdPID: Int?
                 var pairPID: Int?
@@ -8515,6 +8713,7 @@ extension LocalAvailabilityRootUITests {
                     let variant = index <= 0 ? "name" : ["name", "price", "relations"][(index - 1) % 3]
                     app.launchEnvironment["TASK145_PERF_OFFLINE"] = offline ? "1" : "0"
                     app.launchEnvironment["TASK145_PERF_EXPECTED_EDITOR_NAME"] = expectedName
+                    app.launchEnvironment["TASK145_PERF_EXPECTED_PRICE_ROWS"] = String(expectedPriceRows)
                     app.launchEnvironment["TASK145_PERF_VARIANT"] = variant
                     app.launchEnvironment["TASK145_PERF_INDEX"] = String(index)
                     app.launch()
@@ -8523,7 +8722,27 @@ extension LocalAvailabilityRootUITests {
                         currentSample = (id, warmup)
                         if kind == "warm" {
                             // Actual user clear, outside next timing window. No seed/restart/clock reset.
-                            try r23ReplacePerformanceText(in: app.textFields["task144.database.search"], with: "")
+                            let search = try r23CatalogSearchField()
+                            let clear = app.buttons.matching(NSPredicate(format: "label == %@", "Clear search"))
+                            guard search.value as? String == "T20-020000", clear.count == 1 else {
+                                throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_previous_filter_missing")
+                            }
+                            try r23ReplacePerformanceText(in: search, with: "")
+                            if app.keyboards.count > 0 {
+                                let submit = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Search"))
+                                guard submit.count == 1, submit.element(boundBy: 0).isHittable else {
+                                    throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_search_submit_missing")
+                                }
+                                submit.element(boundBy: 0).tap()
+                                guard app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.keyboards.count == 0 else {
+                                    throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_search_keyboard_visible")
+                                }
+                            }
+                            // Il pulsante è presente esattamente quando il filtro è non vuoto.
+                            guard clear.count == 0, search.exists, app.staticTexts["Synthetic T20 1"].exists,
+                                  app.staticTexts["T20-000001"].exists else {
+                                throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_first_product_missing_after_clear")
+                            }
                             app.buttons["task145.perf.arm-warm"].tap()
                             guard app.staticTexts["task145.perf.warm-ready"].waitForExistence(timeout: 6) else {
                                 throw MobileSyncPerformanceRecorder.RecorderError.invariant("warm_arm_previous_runtime_not_released_or_journal_not_retired")
@@ -8544,6 +8763,7 @@ extension LocalAvailabilityRootUITests {
                             expectedPID: kind == "warm" ? pairPID : nil, precedingColdPID: kind == "cold" ? precedingColdPID : nil)
                         if kind == "cold" { precedingColdPID = observation.pid; pairPID = observation.pid }
                         expectedName = "T20 edited " + id; expectedRetail = afterRetail
+                        if variant == "price" { expectedPriceRows += 1 }
                         expectedSupplier = afterSupplier; expectedCategory = afterCategory
                         if !warmup { measurements.append((kind, offline, variant, observation.values)) }
                     }
@@ -8554,20 +8774,62 @@ extension LocalAvailabilityRootUITests {
             try recorder.writeUIPairedComparison(idle: groupResults["idle"]!, recovery: groupResults["recovery"]!)
         } catch {
             if let currentSample, !recorder.hasRecordedUI(currentSample.id) {
-                let raw = app.descendants(matching: .any).matching(identifier: "task145.perf.live-sample").firstMatch.value as? String ?? "{}"
-                let sample = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+                let raw = app.state == .runningForeground
+                    ? app.descendants(matching: .any).matching(identifier: "task145.perf.live-sample").firstMatch.value as? String
+                    : nil
+                let sample = raw.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
                 // A setup failure before warm T0 does not relabel cold timestamps as warm.
                 let current = sample["sampleID"] as? String == currentSample.id ? sample : [:]
                 _ = try? recorder.recordObservedUI(current, sampleID: currentSample.id, warmup: currentSample.warmup,
                     functionalFailure: String(describing: error))
                 traversed.insert(currentSample.id)
             }
-            try recorder.recordUIHarnessFailure(reason: String(describing: error))
-            try recorder.recordNotTraversed(sampleIDs: allIDs.filter { !traversed.contains($0) }, reason: "first_prior_FAIL: " + String(describing: error))
-            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "R23 large UI first failure"; shot.lifetime = .keepAlways; add(shot)
-            let hierarchy = XCTAttachment(string: app.debugDescription); hierarchy.name = "R23 large UI first failure hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
+            let originalFailure = String(describing: error)
+            func recordFailureEvidence(_ action: () throws -> Void) {
+                do { try action() } catch {
+                    let failure = XCTAttachment(string: "Errore iniziale \(originalFailure), errore di registrazione \(error)")
+                    failure.name = "T20 errore durante la registrazione"
+                    failure.lifetime = .keepAlways
+                    add(failure)
+                }
+            }
+            recordFailureEvidence { try recorder.recordUIHarnessFailure(reason: originalFailure) }
+            recordFailureEvidence {
+                try recorder.recordNotTraversed(sampleIDs: allIDs.filter { !traversed.contains($0) },
+                    reason: "first_prior_FAIL: " + originalFailure)
+            }
+            // Gli aggregati sono valutati dopo terminate(). Un secondo errore
+            // di snapshot non deve sostituire la prima violazione del protocollo.
+            if app.state == .runningForeground {
+                let shot = XCTAttachment(screenshot: app.screenshot())
+                shot.name = "R23 large UI first failure"
+                shot.lifetime = .keepAlways
+                add(shot)
+                let hierarchy = XCTAttachment(string: app.debugDescription)
+                hierarchy.name = "R23 large UI first failure hierarchy"
+                hierarchy.lifetime = .keepAlways
+                add(hierarchy)
+            } else {
+                let absence = XCTAttachment(string: "Stato app \(app.state.rawValue), errore iniziale \(error)")
+                absence.name = "T20 schermata non disponibile"
+                absence.lifetime = .keepAlways
+                add(absence)
+            }
             throw error
         }
+    }
+
+    @MainActor
+    private func r23CatalogSearchField() throws -> XCUIElement {
+        // SwiftUI può propagare al campo l'identificatore del contenitore.
+        // T14 osserva la stessa etichetta nel catalogo prodotti in inglese.
+        let fields = app.textFields.matching(NSPredicate(
+            format: "(identifier == %@ OR identifier == %@) AND label == %@",
+            "task144.database.search", "task140.database.root", "Search by barcode, name, or code"))
+        guard fields.count == 1 else {
+            throw MobileSyncPerformanceRecorder.RecorderError.invariant("product_search_missing_or_ambiguous")
+        }
+        return fields.element(boundBy: 0)
     }
 
     @MainActor
@@ -8579,7 +8841,11 @@ extension LocalAvailabilityRootUITests {
         func require(_ condition: @autoclosure () -> Bool, _ gate: String) throws {
             guard condition() else {
                 // The first gate failure is retained, then dependent actions stop.
-                if app.buttons["task145.perf.fail"].exists { app.buttons["task145.perf.fail"].tap() }
+                let failureButtons = app.buttons.matching(identifier: "task145.perf.fail")
+                for index in 0..<failureButtons.count {
+                    let button = failureButtons.element(boundBy: index)
+                    if button.isHittable { button.tap(); break }
+                }
                 let exported = observedPayload(), live = liveSample()
                 let payload = exported["sampleID"] as? String == sampleID ? exported
                     : (live["sampleID"] as? String == sampleID ? live : [:])
@@ -8588,7 +8854,15 @@ extension LocalAvailabilityRootUITests {
             }
         }
         func observedPayload() -> [String: Any] {
-            let json = app.staticTexts["task145.perf.sample-json"].value as? String ?? "{}"
+            let samples = app.staticTexts.matching(identifier: "task145.perf.sample-json")
+            // Durante la chiusura del foglio possono coesistere due pannelli.
+            // Una discordanza o un campione obsoleto non è un esito valido.
+            let count = samples.count
+            guard count > 0 else { return [:] }
+            let json = samples.element(boundBy: 0).value as? String ?? "{}"
+            for index in 1..<count {
+                guard samples.element(boundBy: index).value as? String == json else { return [:] }
+            }
             return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         }
         func liveSample() -> [String: Any] {
@@ -8603,10 +8877,15 @@ extension LocalAvailabilityRootUITests {
                       let finish = rows.first(where: { $0["name"] as? String == end })?["ns"] as? NSNumber else { return nil }
                 return (begin.uint64Value, finish.uint64Value)
             }
-            let observed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in times() != nil }, object: nil)
             // Read-only RAM observation after the real UI value exists. This wait
             // does not become the metric and cannot make a slow app-side result pass.
-            try require(XCTWaiter.wait(for: [observed], timeout: 1) == .completed, name + "_render_observation_missing")
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            var seen = times() != nil
+            while !seen && ProcessInfo.processInfo.systemUptime < deadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+                if ProcessInfo.processInfo.systemUptime < deadline { seen = times() != nil }
+            }
+            try require(seen && ProcessInfo.processInfo.systemUptime <= deadline, name + "_render_observation_missing")
             guard let (begin, finish) = times() else { throw MobileSyncPerformanceRecorder.RecorderError.invariant(name + "_observation_lost") }
             try require(finish >= begin && Double(finish - begin) / 1_000_000_000 <= maxSeconds, name + "_absolute_max_exceeded")
             if recovery && ["shell", "data"].contains(name) {
@@ -8620,12 +8899,24 @@ extension LocalAvailabilityRootUITests {
                     "recovery_hold_not_active_before_" + end)
             }
         }
+        func alreadyPresentOrWait(_ element: XCUIElement, within seconds: TimeInterval) -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + seconds
+            let exists = element.exists
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            let found = exists || (remaining > 0 && element.waitForExistence(timeout: remaining))
+            return found && ProcessInfo.processInfo.systemUptime <= deadline
+        }
         // AX waits are functional guards only, not timing samples or timestamps.
-        try require(app.tabBars.buttons["Options"].waitForExistence(timeout: 2), "shell_options_missing")
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        let initialOptions = app.tabBars.buttons["Options"]
+        let visible = initialOptions.exists
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        let found = visible || (remaining > 0 && initialOptions.waitForExistence(timeout: remaining))
+        try require(found && ProcessInfo.processInfo.systemUptime <= deadline, "shell_options_missing")
         // Navigate immediately. Do not put the remote-entry wait or four AX
         // queries between shell availability and its actual navigation endpoint.
-        app.tabBars.buttons["Options"].tap()
-        try require(app.navigationBars["Options"].waitForExistence(timeout: 2), "options_navigation_failed")
+        initialOptions.tap()
+        try require(alreadyPresentOrWait(app.navigationBars["Options"], within: 2), "options_navigation_failed")
         try checkMetric("shell", "t0", "optionsRender", maxSeconds: 2)
         for title in ["Inventory", "Database", "History", "Options"] {
             try require(app.tabBars.buttons[title].exists && app.tabBars.buttons[title].isHittable, "shell_tab_not_hittable_" + title)
@@ -8639,41 +8930,120 @@ extension LocalAvailabilityRootUITests {
         app.tabBars.buttons["Database"].tap()
         try require(app.staticTexts["Synthetic T20 1"].waitForExistence(timeout: 5), "qualified_initial_query_or_row_missing")
         try checkMetric("data", "t0", "dataRender", maxSeconds: sampleID.hasSuffix("-cold") ? 5 : 1)
-        let search = app.textFields["task144.database.search"]
+        let search = try r23CatalogSearchField()
         try require(search.exists && search.isHittable, "search_not_editable")
         search.tap(); search.typeText("T20-000")
-        try require(app.staticTexts["Synthetic T20 1"].waitForExistence(timeout: 1)
+        try require(alreadyPresentOrWait(app.staticTexts["Synthetic T20 1"], within: 1)
             && app.staticTexts["T20-000001"].exists && !app.staticTexts["T20-020000"].exists, "broad_search_wrong_visible_results")
         try require((liveSample()["metadata"] as? [String: String])?["broadQueryCount"] == "999", "broad_query_cardinality_wrong")
         try checkMetric("searchBroad", "searchBroadInputComplete", "searchBroadRender", maxSeconds: 1)
         try r23ReplacePerformanceText(in: search, with: "T20-020000")
         let target = app.staticTexts["T20-020000"].firstMatch
-        try require(target.waitForExistence(timeout: 1), "search_exact_record_missing")
+        try require(alreadyPresentOrWait(target, within: 1), "search_exact_record_missing")
         try require((liveSample()["metadata"] as? [String: String])?["selectiveQueryCount"] == "1", "selective_query_cardinality_wrong")
         try checkMetric("search", "searchInputComplete", "searchRender", maxSeconds: 1)
-        target.tap()
+        if app.keyboards.count > 0 {
+            let submit = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Search"))
+            try require(submit.count == 1 && submit.element(boundBy: 0).isHittable, "native_search_submit_missing")
+            submit.element(boundBy: 0).tap()
+            let end = ProcessInfo.processInfo.systemUptime + 5
+            let dismissed = app.keyboards.firstMatch.waitForNonExistence(timeout: 5)
+            try require(dismissed && app.keyboards.count == 0 && ProcessInfo.processInfo.systemUptime <= end,
+                        "native_search_keyboard_visible")
+        }
+        try require(search.value as? String == "T20-020000" && target.exists, "exact_search_target_missing")
+        let rows = app.cells.containing(.staticText, identifier: "T20-020000")
+        try require(rows.count == 1, "exact_search_cell_missing_or_ambiguous")
+        let productLabel = rows.element(boundBy: 0).staticTexts[expectedName]
+        try require(productLabel.exists && productLabel.isHittable, "exact_search_name_not_hittable")
+        productLabel.tap()
         let name = app.textFields["task144.product.name"]
-        try require(name.waitForExistence(timeout: 1), "editor_not_editable")
+        try require(alreadyPresentOrWait(name, within: 1), "editor_not_editable")
         try require(app.textFields["task141.product.barcode"].value as? String == "T20-020000", "editor_wrong_record")
         try require(name.value as? String == expectedName && name.isEnabled && name.isHittable, "editor_wrong_name_or_not_editable")
         try checkMetric("editor", "editorTap", "editorRender", maxSeconds: 1)
         let expected = "T20 edited " + sampleID
         try r23ReplacePerformanceText(in: name, with: expected)
+        let next = app.keyboards.firstMatch.buttons.matching(NSPredicate(format: "identifier == %@", "Next:"))
+        if app.keyboards.count > 0 && next.count == 1 && next.element(boundBy: 0).isHittable {
+            next.element(boundBy: 0).tap()
+        }
         let retail = app.textFields["task141.product.retail-price"]
-        for _ in 0..<4 { if retail.isHittable { break }; app.swipeUp() }
-        try require(retail.value as? String == expectedRetail, "editor_wrong_retail_price")
+        let form = app.collectionViews.matching(NSPredicate(format: "identifier != %@", "task140.database.root")).firstMatch
+        try require(name.value as? String == expected && form.exists, "editor_name_or_form_missing")
+        func scrollEditor(_ upwards: Bool, targets: [XCUIElement] = []) throws {
+            let bounds = form.frame
+            let frame = bounds.intersection(app.frame)
+            let band = app.buttons["task144.controlled.editor.release"]
+            let keyboard = app.keyboards.firstMatch
+            let top = max(frame.minY, band.exists ? band.frame.maxY : app.navigationBars["Edit product"].frame.maxY) + 18
+            let hasKeyboard = app.keyboards.count > 0
+            let bottom = min(frame.maxY, hasKeyboard ? keyboard.frame.minY - 44 : frame.maxY) - 36
+            try require(frame.width > 24 && bottom > top + 50, "editor_no_scroll_viewport")
+            // Il tastierino prezzi cambia lo spazio utile. Se UIKit espone
+            // già i campi, centrarli con un gesto nella direzione necessaria.
+            let visibleFrames = targets.compactMap { $0.exists ? $0.frame : nil }.filter { !$0.isEmpty }
+            let step = min(440, (bottom - top) * 0.8)
+            var distance: CGFloat = upwards ? -step : step
+            if !visibleFrames.isEmpty {
+                let area = visibleFrames.reduce(CGRect.null) { $0.union($1) }
+                // Se la prossima modifica apre la tastiera, lasciare
+                // spazio anche al secondo campo prima di dare il focus.
+                let reserve = variant == "relations" && targets.count == 2 && !hasKeyboard
+                    ? min(frame.height * 0.4, max(0, bottom - top - area.height)) : 0
+                distance = (top + bottom - reserve) / 2 - area.midY
+            }
+            let y = distance < 0 ? bottom : top
+            let dy = min(max(24, abs(distance)), bottom - top) * (distance < 0 ? -1 : 1)
+            let start = form.coordinate(withNormalizedOffset: .zero).withOffset(
+                CGVector(dx: frame.minX - bounds.minX + frame.width * 0.04, dy: y - bounds.minY))
+            // Un gesto ampio finché il campo non è disponibile. Per il
+            // ritorno al nome, lasciare che la lista scorra dopo il rilascio.
+            let returningToName = !upwards && targets.isEmpty
+            start.press(forDuration: 0, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
+                        withVelocity: returningToName ? XCUIGestureVelocity(rawValue: 5_000) : .fast,
+                        thenHoldForDuration: returningToName ? 0 : 0.18)
+        }
+        for _ in 0..<4 {
+            if retail.exists && retail.isHittable { break }
+            try scrollEditor(true, targets: [retail])
+        }
+        try require(retail.exists && retail.isHittable && retail.value as? String == expectedRetail, "editor_wrong_retail_price")
         if variant == "price" { try r23ReplacePerformanceText(in: retail, with: afterRetail) }
         let supplier = app.textFields["Supplier name"], category = app.textFields["Category name"]
-        for _ in 0..<4 { if supplier.isHittable && category.isHittable { break }; app.swipeUp() }
+        var relationDrags = 0
+        while relationDrags < 4 {
+            if supplier.exists && category.exists && supplier.isHittable && category.isHittable { break }
+            try scrollEditor(true, targets: [supplier, category])
+            relationDrags += 1
+        }
+        try require(supplier.exists && category.exists && supplier.isHittable && category.isHittable, "editor_relations_not_hittable")
         try require(supplier.value as? String == expectedSupplier && category.value as? String == expectedCategory, "editor_wrong_existing_relations")
         if variant == "relations" {
             try r23ReplacePerformanceText(in: supplier, with: afterSupplier)
+            // La tastiera del fornitore può coprire la categoria. Usare
+            // soltanto i gesti ancora disponibili e rileggere il campo.
+            func categoryIsReady() -> Bool {
+                guard let geometry = observeRelatedInputViewport(label: "Category name"),
+                      relatedInputFullyVisible(geometry) else { return false }
+                return category.exists && category.isHittable
+            }
+            while relationDrags < 4 && !categoryIsReady() {
+                try scrollEditor(true, targets: [category])
+                relationDrags += 1
+            }
+            try require(categoryIsReady() && category.value as? String == expectedCategory,
+                        "editor_category_changed_or_not_hittable")
             try r23ReplacePerformanceText(in: category, with: afterCategory)
         }
-        try require(name.value as? String == expected, "editor_input_not_complete")
+        for _ in 0..<4 {
+            if name.exists && name.isHittable { break }
+            try scrollEditor(false)
+        }
+        try require(name.exists && name.isHittable && name.value as? String == expected, "editor_input_not_complete")
         app.buttons["Save"].tap()
-        try require(app.staticTexts[expected].waitForExistence(timeout: 1), "save_value_not_rendered")
-        try require(app.staticTexts["Saved on this device · Waiting for cloud confirmation"].waitForExistence(timeout: 1), "save_confirmation_missing")
+        try require(alreadyPresentOrWait(app.staticTexts[expected], within: 1), "save_value_not_rendered")
+        try require(alreadyPresentOrWait(app.staticTexts["Saved on this device · Waiting for cloud confirmation"], within: 1), "save_confirmation_missing")
         try checkMetric("save", "saveTap", "saveRender", maxSeconds: 1)
         if recovery {
             // An elapsed controlled hold is checked in the app, not inferred from waiting.
@@ -8708,11 +9078,32 @@ extension LocalAvailabilityRootUITests {
             let selectAll = app.descendants(matching: .any).matching(NSPredicate(
                 format: "label == %@ AND (elementType == %d OR elementType == %d)", "Select All",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.menuItem.rawValue)).firstMatch
-            guard selectAll.waitForExistence(timeout: 5) else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing") }
+            let selectionDeadline = ProcessInfo.processInfo.systemUptime + 5
+            // Il menu può essere già nell'albero AX durante l'animazione
+            // di ingresso. Attendere anche il riscontro del punto di tocco.
+            var ready = selectAll.exists && selectAll.isHittable
+            while !ready && ProcessInfo.processInfo.systemUptime < selectionDeadline {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+                if ProcessInfo.processInfo.systemUptime < selectionDeadline {
+                    ready = selectAll.exists && selectAll.isHittable
+                }
+            }
+            guard ready, ProcessInfo.processInfo.systemUptime <= selectionDeadline else {
+                throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_select_all_missing")
+            }
             selectAll.tap()
+            if field.identifier == "task144.product.name" {
+                try r3WaitNativeSelection(text: previous, start: 0, end: previous.utf16.count)
+            }
         }
         field.typeText(value.isEmpty ? XCUIKeyboardKey.delete.rawValue : value)
-        guard field.value as? String == value else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_input_incomplete") }
+        let actual = field.value
+        // Nel campo di ricerca vuoto AX può omettere il valore o mostrare il suggerimento. La verifica
+        // sulla prima riga avviene prima di preparare la riapertura a caldo.
+        if value.isEmpty, field.exists, field.label == "Search by barcode, name, or code",
+           let placeholder = field.placeholderValue, !placeholder.isEmpty, placeholder == field.label,
+           actual == nil || actual as? String == placeholder { return }
+        guard actual as? String == value else { throw MobileSyncPerformanceRecorder.RecorderError.invariant("native_input_incomplete") }
     }
 
 }

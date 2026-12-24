@@ -391,6 +391,9 @@ final class OptionsSyncSummaryProviderTests: XCTestCase {
         XCTAssertEqual(provider.businessReadCountForTesting, 3)
         XCTAssertEqual(remote.fetchCount, 0)
         XCTAssertNil(provider.accountSyncDecision)
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: nil))
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: UUID()))
+        XCTAssertTrue(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: fixture.owner))
         let otherOwner = UUID()
         provider.refreshAll(context: fixture.context,
             authSnapshot: OptionsSyncAuthSnapshot(isSignedIn: true, userID: otherOwner),
@@ -401,6 +404,17 @@ final class OptionsSyncSummaryProviderTests: XCTestCase {
         XCTAssertEqual(remote.fetchCount, 0, "Cloud owner B must never reconcile against local owner A.")
         XCTAssertNil(provider.syncCountDriftReport)
         XCTAssertFalse(provider.isCheckingRemoteCounts)
+
+        // Il riepilogo è già pubblicato. A parità di proprietario,
+        // contenitore e generazione, il registro va comunque riletto.
+        let generation = Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
+        try Data([0xde, 0xad, 0xbe, 0xef]).write(to: fixture.repository.recoveryJournalURL, options: [.atomic])
+        XCTAssertEqual(Task126OwnerStoreGate.localBodyProofAdmissionGeneration(), generation)
+        XCTAssertTrue(provider.isBusinessSummaryAvailable)
+        XCTAssertTrue(AccountBindingStore(defaults: fixture.defaults).hasPendingReplacementJournal)
+        XCTAssertNil(AccountBindingStore(defaults: fixture.defaults).pendingRecoveryJournal)
+        XCTAssertFalse(provider.isBusinessSummaryCurrent(context: fixture.context, localOwnerUserID: fixture.owner))
+        XCTAssertEqual(remote.fetchCount, 0)
     }
 
     private func refresh(_ provider: OptionsSyncSummaryProvider, fixture: OptionsQualifiedSummaryFixture,
@@ -620,6 +634,7 @@ struct OptionsQualifiedSummaryFixture {
         binding.clearPendingReplacement()
         XCTAssertFalse(binding.hasPendingReplacementJournal)
         let controller = try SyncStoreGenerationController(repository: repository, defaults: defaults)
+        testCase.retireFixtureReadersBeforeRemoval(controller)
         let qualified = await controller.awaitLocalBodyQualification()
         XCTAssertTrue(qualified, "The actual persisted catalog readback must qualify before provider tests start.")
         guard qualified else { throw OptionsSummaryFixtureError.qualificationFailed }
@@ -635,7 +650,7 @@ struct OptionsQualifiedSummaryFixture {
 
     func registerProviderTeardown(_ provider: OptionsSyncSummaryProvider, testCase: XCTestCase) {
         cleanupState.pendingProviderDrains += 1
-        testCase.addTeardownBlock {
+        testCase.addStoreFixtureCleanup {
             await MainActor.run {
                 provider.refreshAll(context: self.context,
                     authSnapshot: OptionsSyncAuthSnapshot(isSignedIn: false, userID: nil),
@@ -648,7 +663,8 @@ struct OptionsQualifiedSummaryFixture {
                     self.cleanupState.pendingProviderDrains -= 1
                     return true
                 }) { return }
-                try await Task.sleep(nanoseconds: 10_000_000)
+                do { try await Task.sleep(nanoseconds: 10_000_000) }
+                catch { return XCTFail("Options provider teardown interrupted.") }
             }
             XCTFail("Options provider did not drain before fixture teardown.")
         }

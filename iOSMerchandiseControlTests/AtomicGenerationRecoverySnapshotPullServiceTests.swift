@@ -139,7 +139,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 withUnsafeCurrentTask { $0?.cancel() }
             })
         let observedService = Task145CancellationObservedRecoveryProvider(base: service) { rawError = $0 }
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: observedService, activityRegistrationProvider: nil,
@@ -200,7 +200,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let markerBudgetProbe = Task145CoordinatorMarkerBudgetProbe(defaults: reopened.defaults, budgetKey: budgetKey)
         let healthy = AtomicRecoveryTestTransport(ownerUserID: reopened.ownerUserID,
             checkpoints: [checkpoint], productRows: [product], markerMutation: { markerBudgetProbe.capture() })
-        let freshRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let freshRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: reopened, transport: healthy),
@@ -924,7 +924,13 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: fixture.controller, storeGenerationLease: currentLease,
             defaults: fixture.defaults, decisionInputProvider: currentProvider,
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        defer { currentRoot.stop() }
+        addStoreFixtureCleanup {
+            currentRoot.stop()
+            runtime.releaseNext()
+            await currentRoot.awaitStoppedForegroundTaskForTesting()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await facade.cancellationTailForTesting?.value
+        }
         // This original witness still stops at runtime admission, before a
         // second facade call. It proves current-root liveness, not cloud ACK.
         currentRoot.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
@@ -1257,7 +1263,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
             defer { auth.close() }
             let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: nil,
                 recoverySnapshotPullProvider: recovery, activityRegistrationProvider: nil,
@@ -1332,7 +1338,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let checkpoint = makeCheckpoint(fixture: fixture, maxEventID: 0, seed: "task145-huge-retry-after")
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint])
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
@@ -1439,7 +1445,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } })
             closure.observe(facade, role: "legacy-facade")
             facade.cancellationLifecycleObservationForTesting = cancellationObservation
-            let runtime = RI08ObservedRealRuntime(facade: facade)
+            let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
             // The valid prepared journal now authorizes a qualified v4 phase, never
             // an error-text replay or a reset of the three historical attempts.
             let completed = expectation(description: "Qualified prepared legacy completes with its original history")
@@ -1760,7 +1766,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         var retryBytesBeforeScopeMutation: Data?
         var changedJournal: AccountRecoveryJournalSnapshot?
         var changedJournalBytes: Data?
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: makeService(fixture: reopened, transport: transport,
@@ -1807,7 +1813,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         orchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
         await fulfillment(of: [diagnostic, completed], timeout: 2)
         for _ in 0..<100 where state.state.phase.isAutomaticWorkActive { await Task.yield() }
-        orchestrator.stop()
+        await runtime.stopLegacyScenario(orchestrator)
         XCTAssertEqual(auth.networkBlocker.requestCount, 0)
         XCTAssertEqual(fixture.defaults.data(forKey: "\(prefix).automaticRecoveryAttempt.v1"), legacyBytes)
         XCTAssertEqual(runtime.actions, (mode == "duplicate-v1" || mode == "claim-flush") ? [] : [.fullRecovery], "Legacy admission never sends business push or event drain")
@@ -1847,7 +1853,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let nextLease = try XCTUnwrap(reopened.controller.captureLease(for: reopened.controller.modelContainer))
             let nextTransport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
                 checkpoints: [nextCheckpoint, nextCheckpoint, nextCheckpoint], productRows: [product], priceRows: prices)
-            let nextRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let nextRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: nil,
                 recoverySnapshotPullProvider: makeService(fixture: reopened, transport: nextTransport, maximumAttempts: 1, pageLimit: 1),
@@ -1864,7 +1870,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             nextOrchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
             await fulfillment(of: [nextCompleted], timeout: 2)
             for _ in 0..<100 where nextState.state.phase.isAutomaticWorkActive { await Task.yield() }
-            nextOrchestrator.stop()
+            await nextRuntime.stopLegacyScenario(nextOrchestrator)
             XCTAssertTrue(nextRuntime.results.last?.verifiedConvergence == true)
             XCTAssertNil(binding.pendingRecoveryJournal)
             XCTAssertEqual(fixture.defaults.data(forKey: "\(prefix).automaticRecoveryAttempt.v1"), legacyBytes)
@@ -2119,7 +2125,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 relaunched.submitForegroundTrigger(source: source, forceIncremental: true)
             }
             await fulfillment(of: [duplicate], timeout: 0.1)
-            relaunched.stop()
+            await runtime.stopLegacyScenario(relaunched)
             if ["stable", "unknown", "checkpoint-changed", "cancel"].contains(mode) {
                 task145PublishedAttachJSON(["fixture_mode": mode, "boundary": "after-relaunch",
                     "fixture_clock_epoch": clock.value.timeIntervalSince1970, "persisted_due_epoch": nextAllowedAt,
@@ -2152,7 +2158,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 }
                 await fulfillment(of: [dueCompleted], timeout: 2)
                 for _ in 0..<100 where dueState.state.phase.isAutomaticWorkActive { await Task.yield() }
-                dueOrchestrator.stop()
+                await runtime.stopLegacyScenario(dueOrchestrator)
                 await runtime.cancelAndWait()
                 await runtime.resumeAfterStoreReplacement()
                 XCTAssertEqual(runtime.actions, [.fullRecovery, .fullRecovery])
@@ -2294,7 +2300,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     })
                 let successorLease = try XCTUnwrap(successorFixture.controller.captureLease(for: successorFixture.controller.modelContainer))
                 var missingPrepublicationStages: Set<String> = []
-                let successorRuntime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+                let successorRuntime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                     authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                     historySessionProvider: nil, incrementalPullProvider: nil,
                     recoverySnapshotPullProvider: makeService(fixture: successorFixture, transport: successorTransport,
@@ -2322,7 +2328,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 successorOrchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
                 await fulfillment(of: [successorCompleted], timeout: 2)
                 for _ in 0..<100 where successorState.state.phase.isAutomaticWorkActive { await Task.yield() }
-                successorOrchestrator.stop()
+                await successorRuntime.stopLegacyScenario(successorOrchestrator)
                 XCTAssertEqual(successorRuntime.actions, [.fullRecovery])
                 if mode == "successor" {
                     XCTAssertTrue(successorRuntime.results.last?.verifiedConvergence == true)
@@ -2443,7 +2449,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil, recoverySnapshotPullProvider: recovery,
             activityRegistrationProvider: nil,
@@ -2561,7 +2567,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 AccountBindingStore.accountHash(for: UUID()))
         }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
             historySessionProvider: nil, incrementalPullProvider: nil,
             recoverySnapshotPullProvider: recovery, activityRegistrationProvider: nil,
@@ -3590,11 +3596,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
             ownerUserID: fixture.ownerUserID, defaults: fixture.defaults) { context in
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             let accumulator = LocalPendingChangeAccumulator(context: context,
                 ownerUserID: fixture.ownerUserID, storeIdentity: original.storeIdentity)
             let change = try XCTUnwrap(accumulator.recordProductChange(product: product, operation: .update,
-                origin: .manualCatalogSave, changedFields: ["stockQuantity"]))
+                origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline))
             let history = HistoryEntry(id: "ACK_SCOPE_PENDING", timestamp: Date(timeIntervalSince1970: 1_784_635_200),
                 data: [["Item", "Quantity"], ["Independent pending history", "1"]], uid: UUID())
             context.insert(history)
@@ -4737,7 +4744,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
             checkpoints: [checkpoint], productRows: [ordinaryContinuationProduct(
                 fixture: fixture, id: productID, stock: 0)])
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: container,
                 remote: remote, defaults: fixture.defaults),
@@ -5028,7 +5035,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             }
             XCTAssertEqual(proof.remote.catalogPushCallCount, 0)
             XCTAssertEqual(proof.remote.recordRequests.count, 0)
-            let runtime = RI08ObservedRealRuntime(facade: facade)
+            let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "Same-scope automatic resume finishes after actual Catalog ACK")
             runtime.expectedCompletions = [finished]
             let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth,
@@ -5187,7 +5194,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
                 defaults: fixture.defaults,
                 runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } })
-            let observed = RI08ObservedRealRuntime(facade: facade)
+            let observed = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "The real automatic plan finishes after prior journal completion")
             let journalFinalized = expectation(description: "beforeRun really completes the same-entity journal")
             let firstResult = expectation(description: "The first actual facade/engine result is observed")
@@ -5394,7 +5401,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     if completesDuringAdmission { try await completeJournal() }
                     try await MainActor.run { try controller.validateLease(lease) }
                 })
-            let observed = RI08ObservedRealRuntime(facade: facade)
+            let observed = RI08ObservedRealRuntime(test: self, facade: facade)
             let finished = expectation(description: "\(phase): ordinary current generation plan finishes")
             let firstResult = expectation(description: "\(phase): first runtime result")
             let runtime = CompletingRuntime(underlying: observed, finished: finished, firstResult: firstResult,
@@ -5585,59 +5592,105 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     func testPendingFinalizedRecoveryJournalAutomaticallyResumesForForegroundAndReconnect() async throws {
         for source in [SyncAutomaticTriggerSource.rootForeground, .networkReconnect] {
-            let proof = try await makeRealContinuationProof()
-            let fixture = proof.fixture
-            let manifest = try XCTUnwrap(fixture.controller.activeManifest)
-            let binding = AccountBindingStore(defaults: fixture.defaults)
-            XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
-                storeIdentity: manifest.storeIdentity, reason: "actual-pending-auto-resume",
-                deviceIdentityHash: proof.scope.deviceIdentityHash))
-            var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
-                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
-            XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
-                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-                generationID: manifest.generationID, scope: scope))
-            scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
-                defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
-            XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
-                storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
-                generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
-                watermark: try XCTUnwrap(manifest.checkpoint.maxEventID), baselineRunID: manifest.baselineRunID, scope: scope))
-            XCTAssertNotNil(binding.pendingRecoveryJournal)
-            XCTAssertTrue(proof.stateStore.recoveryJournalIsPending)
-            proof.stateStore.recordRunResult(.recoveryRequired())
-            let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
-            defer { auth.close() }
-            XCTAssertTrue(auth.viewModel.isSignedIn)
-            let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-            let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
-                checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)])
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
-                catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
-                incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
-                activityRegistrationProvider: nil,
-                deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
-                runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } }))
-            let finished = expectation(description: "Actual pending journal resumes automatically: \(source)")
-            runtime.expectedCompletions = [finished]
-            let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth, runtime: runtime, lease: lease)
-            orchestrator.submitForegroundTrigger(source: source, forceIncremental: true)
-            await fulfillment(of: [finished], timeout: 2)
-            for _ in 0..<100 where proof.stateStore.state.phase != .idle { await Task.yield() }
-            XCTAssertEqual(runtime.actions, [.bootstrap])
-            XCTAssertEqual(runtime.sources, [source])
-            XCTAssertEqual(runtime.results.count, 1)
-            XCTAssertTrue(runtime.results.first?.verifiedConvergence == true,
-                "Actual resume result: \(runtime.results.map { "\($0.status)/\($0.errorCode ?? "none")" })")
-            XCTAssertNil(binding.pendingRecoveryJournal)
-            XCTAssertEqual(proof.stateStore.state.phase, .idle)
-            XCTAssertEqual(fixture.controller.activeManifest?.generationID, manifest.generationID)
-            XCTAssertEqual(ordinaryWatermark(fixture: fixture), 41)
-            XCTAssertEqual(transport.counts().checkpoints, 0, "The durable finalized checkpoint must be reused")
-            XCTAssertEqual(transport.counts().pages, 0)
-            XCTAssertEqual(auth.networkBlocker.requestCount, 0)
-            orchestrator.stop()
+            try await assertPendingFinalizedResume(source: source)
         }
+    }
+
+    func testPendingRecoveryReevaluatesAfterShopRefreshCancelsFirstDecision() async throws {
+        for interruption in ["current", "retry", "revoked", "stopped"] {
+            try await assertPendingFinalizedResume(source: interruption == "retry" ? .releaseCard : .rootForeground,
+                refresh: interruption)
+        }
+    }
+
+    private func assertPendingFinalizedResume(source: SyncAutomaticTriggerSource, refresh: String? = nil) async throws {
+        let proof = try await makeRealContinuationProof()
+        let fixture = proof.fixture
+        let manifest = try XCTUnwrap(fixture.controller.activeManifest)
+        let binding = AccountBindingStore(defaults: fixture.defaults)
+        XCTAssertTrue(binding.beginSameScopeRecovery(accountHash: proof.scope.accountHash,
+            storeIdentity: manifest.storeIdentity, reason: "actual-pending-auto-resume",
+            deviceIdentityHash: proof.scope.deviceIdentityHash))
+        var scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+        XCTAssertTrue(binding.recordPendingRecoveryStaging(accountHash: scope.accountHash,
+            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+            generationID: manifest.generationID, scope: scope))
+        scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+        XCTAssertTrue(binding.recordPendingRecoveryVerified(accountHash: scope.accountHash,
+            storeIdentity: manifest.storeIdentity, deviceIdentityHash: scope.deviceIdentityHash,
+            generationID: manifest.generationID, checkpointDigest: manifest.checkpoint.checkpointDigest,
+            watermark: try XCTUnwrap(manifest.checkpoint.maxEventID), baselineRunID: manifest.baselineRunID, scope: scope))
+        XCTAssertNotNil(binding.pendingRecoveryJournal)
+        XCTAssertTrue(proof.stateStore.recoveryJournalIsPending)
+        proof.stateStore.recordRunResult(.recoveryRequired())
+        let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
+        defer { auth.close() }
+        XCTAssertTrue(auth.viewModel.isSignedIn)
+        let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
+        let transport = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+            checkpoints: [proof.checkpoint], productRows: [ordinaryContinuationProduct(fixture: fixture, id: proof.productID, stock: 0)])
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+            catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
+            incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
+            activityRegistrationProvider: nil,
+            deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
+            runAdmissionValidator: { try await MainActor.run { try fixture.controller.validateLease(lease) } }))
+        let finished = expectation(description: "Actual pending journal resumes automatically: \(source)")
+        runtime.expectedCompletions = [finished]
+        let held = refresh.map { _ in expectation(description: "Prima decisione sospesa") }
+        let provider = held.map { Task146SuspendedDecisionProvider(
+            base: completedRecoveryDecisionProvider(fixture), entered: $0) }
+        let orchestrator = makeCompletedRecoveryOrchestrator(proof: proof, auth: auth,
+            runtime: runtime, lease: lease, decisionProvider: provider)
+        defer { orchestrator.stop() }
+        if let refresh, let held, let provider {
+            await orchestrator.bootstrap(scenePhase: .active)
+            await fulfillment(of: [held], timeout: 2)
+            // La prima opportunità di rete può introdurre un secondo intento
+            // legittimo. Esaurirla con la decisione ancora bloccata.
+            let deadline = ProcessInfo.processInfo.systemUptime + 6
+            while orchestrator.rootPresentationStartupReadiness == "WAITING_FOR_NETWORK",
+                  ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(orchestrator.rootPresentationStartupReadiness, "WAITING_FOR_FOREGROUND")
+            await provider.updateNetworkStatus(.satisfied)
+            XCTAssertTrue(runtime.actions.isEmpty)
+            orchestrator.handleShopContextChanged()
+            if refresh == "retry" { orchestrator.retryPendingRecoveryRootAction() }
+            if refresh == "stopped" { orchestrator.stop() }
+            if refresh == "revoked" { XCTAssertTrue(recordCompletedRecoveryDenial(proof)) }
+            provider.release()
+            if refresh == "revoked" || refresh == "stopped" {
+                finished.isInverted = true
+                await fulfillment(of: [finished], timeout: 1)
+                XCTAssertEqual(provider.snapshotCount, 1)
+                XCTAssertTrue(runtime.actions.isEmpty)
+                XCTAssertNotNil(binding.pendingRecoveryJournal)
+                XCTAssertEqual(transport.counts().pages, 0)
+                XCTAssertEqual(auth.networkBlocker.requestCount, 0)
+                return
+            }
+        } else {
+            orchestrator.submitForegroundTrigger(source: source, forceIncremental: true)
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        for _ in 0..<100 where proof.stateStore.state.phase != .idle { await Task.yield() }
+        if let provider { XCTAssertEqual(provider.snapshotCount, 2) }
+        XCTAssertEqual(runtime.actions, [.bootstrap])
+        XCTAssertEqual(runtime.sources, [source])
+        XCTAssertEqual(runtime.results.count, 1)
+        XCTAssertTrue(runtime.results.first?.verifiedConvergence == true,
+            "Actual resume result: \(runtime.results.map { "\($0.status)/\($0.errorCode ?? "none")" })")
+        XCTAssertNil(binding.pendingRecoveryJournal)
+        XCTAssertEqual(proof.stateStore.state.phase, .idle)
+        XCTAssertEqual(fixture.controller.activeManifest?.generationID, manifest.generationID)
+        XCTAssertEqual(ordinaryWatermark(fixture: fixture), 41)
+        XCTAssertEqual(transport.counts().checkpoints, 0, "The durable finalized checkpoint must be reused")
+        XCTAssertEqual(transport.counts().pages, 0)
+        XCTAssertEqual(auth.networkBlocker.requestCount, 0)
     }
 
     func testGenuinePendingTransferAndRealACKDoNotStartAnotherRecoveryOnSecondOrdinaryDrain() async throws {
@@ -5697,7 +5750,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         })
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
             authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: fixture.controller.modelContainer,
                 remote: remote, defaults: fixture.defaults),
@@ -5799,7 +5852,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
             let pull = SyncEventIncrementalPullService(modelContainer: fixture.controller.modelContainer,
                 remote: proof.remote, defaults: fixture.defaults, storeGenerationController: fixture.controller)
-            let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(
+            let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(
                 authViewModel: auth.viewModel, catalogPushProvider: nil, productPriceProvider: nil,
                 historySessionProvider: nil, incrementalPullProvider: pull,
                 recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
@@ -6054,6 +6107,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
 
     func testSameScopeShopRefreshAfterPublicationCompletesOnlyThePublishedGeneration() async throws {
         let fixture = try makeFixture()
+        let bootstrap = SyncStoreBootstrap(opened: fixture.controller)
+        let initialContainer = fixture.controller.modelContainer
+        var rootChanges = 0
+        let observation = bootstrap.objectWillChange.sink { rootChanges += 1 }
+        defer { observation.cancel() }
+        XCTAssertEqual(rootChanges, 0)
         let product = localAvailabilityProduct(fixture: fixture)
         let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
             seed: "same-scope-finalization-refresh", products: [product], prices: [])
@@ -6097,6 +6156,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let summary = try await service.recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
         XCTAssertTrue(refreshed)
         XCTAssertTrue(summary.completedRecoveryJournal)
+        XCTAssertEqual(rootChanges, 1, "La sostituzione deve aggiornare la radice una sola volta senza dipendere dalle immagini")
+        XCTAssertTrue(bootstrap.controller === fixture.controller)
+        XCTAssertFalse(initialContainer === fixture.controller.modelContainer)
         XCTAssertEqual(fixture.controller.activeManifest?.generationID, publishedGeneration)
         XCTAssertEqual(fixture.controller.activeManifest?.checkpoint, publishedCheckpoint)
         XCTAssertNil(AccountBindingStore(defaults: fixture.defaults).pendingRecoveryJournal)
@@ -6859,7 +6921,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     func testPhysicalPriceParentPagesKeepActualRelationsAfterLegitimateEditAndReopen() async throws {
-        for corruption in ["different-valid-parent", "missing-parent"] {
+        for (corruption, count) in [("different-valid-parent", 257), ("missing-parent", 257),
+                                    ("different-valid-parent", 2_049), ("catalog-only", 3), ("catalog-and-ledger", 3)] {
             let fixture = try makeFixture()
             let original = localAvailabilityProduct(fixture: fixture)
             let other = RemoteInventoryProductRow(id: UUID(), ownerUserID: fixture.ownerUserID,
@@ -6868,7 +6931,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil,
                 updatedAt: original.updatedAt, deletedAt: nil)
             let products = [original, other].sorted { $0.id.uuidString.lowercased() < $1.id.uuidString.lowercased() }
-            let prices = (0..<257).map { index in
+            let prices = (0..<count).map { index in
                 let effective = ProductPriceEffectiveAtCanonicalizer.canonicalString(
                     from: Date(timeIntervalSince1970: 1_784_635_200 + Double(index)))
                 return RemoteInventoryProductPriceRow(id: UUID(), ownerUserID: fixture.ownerUserID,
@@ -6905,23 +6968,44 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             do {
                 let context = ModelContext(edited.controller.modelContainer)
                 let row = try XCTUnwrap(context.fetch(FetchDescriptor<ProductPrice>()).first { $0.remoteID == lastPriceID })
-                if corruption == "different-valid-parent" {
+                if corruption.hasPrefix("catalog-") {
+                    let parent = try XCTUnwrap(row.product)
+                    parent.productName = "Modifica priva di intento corrispondente"
+                } else if corruption == "different-valid-parent" {
                     row.product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first { $0.remoteID == other.id })
                 } else { row.product = nil }
                 try context.save()
                 XCTAssertEqual(try context.fetchCount(FetchDescriptor<Product>()), 2)
-                XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), 257)
+                XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), count)
                 XCTAssertFalse(try context.fetch(FetchDescriptor<LocalPendingChange>()).contains { $0.entityKind == .productPrice })
             }
+            if corruption == "catalog-and-ledger" {
+                let repository = try physicalProofRepository(edited)
+                let file = try repository.storeURLForLocalBodyReadback(XCTUnwrap(admittedManifest))
+                    .deletingLastPathComponent().appendingPathComponent("recovery-ledger-v1/prices.ndjson")
+                XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+                try Data("{}\n".utf8).write(to: file)
+            }
             let corrupted = try reopenFixture(edited)
+            if corruption.hasPrefix("catalog-") {
+                corrupted.controller.startLocalBodyQualification(ownerUserID: corrupted.ownerUserID)
+            }
             let corruptQualified = await corrupted.controller.awaitLocalBodyQualification()
-            XCTAssertFalse(corruptQualified, "The second price page must read its actual \(corruption), never the expected ledger parent")
+            XCTAssertFalse(corruptQualified, "The last price page must read its actual \(corruption), never the expected ledger parent")
             XCTAssertEqual(corrupted.controller.activeManifest, admittedManifest)
             XCTAssertEqual(corrupted.controller.localBodyPhysicalReuseCountForTesting, 0)
             XCTAssertGreaterThan(corrupted.controller.localBodyFullReadbackCountForTesting, 0)
             XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalAccess(
                 modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
                 defaults: corrupted.defaults))
+            if corruption.hasPrefix("catalog-") {
+                XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalRead(.catalog,
+                    modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
+                    defaults: corrupted.defaults))
+                XCTAssertEqual(Task126OwnerStoreGate.permitsSameScopeLocalRead(.sessions,
+                    modelContainer: corrupted.controller.modelContainer, ownerUserID: corrupted.ownerUserID,
+                    defaults: corrupted.defaults), corruption == "catalog-only", corruption)
+            }
         }
     }
 
@@ -6960,6 +7044,66 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         let reopened = try repository.loadActive()
         XCTAssertEqual(reopened.manifest?.generationID, fixture.controller.activeManifest?.generationID)
         XCTAssertEqual(mirror.watermark(for: mirrorScope), 43)
+    }
+
+    func testReopeningPreservesOpenSQLiteFamiliesAndRetiresOnlyClosedStores() async throws {
+        let (seed, activeID, retired) = try await holdStoresAcrossRecovery()
+        let legacy = seed.root.appendingPathComponent("legacy-default.store")
+        let repository = try SyncStoreGenerationRepository(
+            baseDirectory: seed.root.appendingPathComponent("generation-root"),
+            legacyDefaultStoreURL: legacy, defaults: try XCTUnwrap(UserDefaults(suiteName: seed.suiteName)))
+        XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        guard !FileManager.default.fileExists(atPath: retired.path) else {
+            return XCTFail("Closed generation should have been removed")
+        }
+        // With the SwiftData owner gone, a raw reader on any sidecar must
+        // still protect the whole family from the opportunistic sweep.
+        let probe = retired.deletingLastPathComponent().appendingPathComponent(
+            UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: probe, withIntermediateDirectories: false)
+        let database = probe.appendingPathComponent("store.store")
+        let sidecar = probe.appendingPathComponent("store.store-wal")
+        try Data([1]).write(to: database, options: .withoutOverwriting)
+        try Data([2]).write(to: sidecar, options: .withoutOverwriting)
+        try autoreleasepool {
+            let file = try FileHandle(forReadingFrom: sidecar)
+            defer { file.closeFile() }
+            XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+            XCTAssertEqual(try Data(contentsOf: database), Data([1]))
+            XCTAssertEqual(try Data(contentsOf: sidecar), Data([2]))
+        }
+        XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: probe.path))
+    }
+
+    private func holdStoresAcrossRecovery() async throws -> (Task145ReleasedFixtureSeed, UUID, URL) {
+        let fixture = try makeFixture()
+        let legacy = fixture.controller.modelContainer
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "open-file-cleanup", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let activeID = try XCTUnwrap(fixture.controller.activeManifest?.generationID)
+        let retired = fixture.temporaryRoot.appendingPathComponent("generation-root/generations")
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: retired, withIntermediateDirectories: true)
+        let url = retired.appendingPathComponent("store.store")
+        try autoreleasepool {
+            let old = try SyncStoreSchema.makeFileBackedContainer(at: url)
+            try withExtendedLifetime((legacy, old)) {
+                let repository = try physicalProofRepository(fixture)
+                XCTAssertEqual(try repository.loadActive().manifest?.generationID, activeID)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath:
+                    fixture.temporaryRoot.appendingPathComponent("legacy-default.store").path))
+            }
+        }
+        await fixture.controller.retireLocalQualificationsForTesting()
+        return (Task145ReleasedFixtureSeed(fixture), activeID, retired)
     }
 
     func testLocalWriterMarksPhysicalProofDirtyBeforeCommitAndReopenRequalifies() async throws {
@@ -7129,6 +7273,63 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         }
         XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<Product>()).first?.productName,
             "Saved after complete qualification")
+    }
+
+    func testValidatedOfflineWriterRequiresLiveOwnerAndUnchangedSelectionDuringDiscovery() async throws {
+        let fixture = try makeFixture()
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "offline-owner-pending-shop", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults)
+        let selected = SelectedShopStore(defaults: fixture.defaults)
+        selected.markResolutionUnresolved(accountHash: scope.accountHash)
+        let reopened = try reopenFixture(fixture)
+        let controller = reopened.controller
+        let owner = reopened.ownerUserID
+        let container = controller.modelContainer
+        controller.authenticatedLocalOwner = { owner }
+        controller.localBodyQualificationBeforePublicationForTesting = { [weak controller] in
+            controller?.authenticatedLocalOwner = { nil }
+        }
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let signedOut = await controller.awaitLocalBodyQualification()
+        XCTAssertFalse(signedOut)
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        let shop = try XCTUnwrap(selected.selectedShop(accountHash: scope.accountHash))
+        controller.authenticatedLocalOwner = { owner }
+        controller.localBodyQualificationBeforePublicationForTesting = {
+            XCTAssertTrue(selected.clear(accountHash: scope.accountHash))
+            XCTAssertTrue(selected.save(shop, accountHash: scope.accountHash, resolutionReady: false))
+        }
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let stale = await controller.awaitLocalBodyQualification()
+        XCTAssertFalse(stale)
+        XCTAssertFalse(Task126OwnerStoreGate.hasCurrentLocalBodyProof(container))
+        controller.localBodyQualificationBeforePublicationForTesting = nil
+        // Previously selected shops may predate the optional selection stamp.
+        fixture.defaults.removeObject(forKey: "mobile.shopContext.selected.v1.account." + scope.accountHash + ".selectionStamp")
+        XCTAssertNil(selected.readSelectionStamp(accountHash: scope.accountHash))
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let ready = await controller.awaitLocalBodyQualification()
+        XCTAssertTrue(ready)
+        XCTAssertFalse(selected.isResolutionReady(accountHash: scope.accountHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner,
+            defaults: fixture.defaults))
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { context in
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            XCTAssertEqual(row.remoteID, product.id)
+        }
+        XCTAssertTrue(selected.recordDeviceAuthorization(.init(status: "revoked", code: "TEST_DEVICE_REVOKED",
+            canWrite: false, serverTime: nil, lastSeenAt: nil, reasonCode: "revoked", recommendedAction: "none",
+            checkedAt: Date()), ownerUserID: owner, shopID: reopened.shopID, deviceIdentityHash: scope.deviceIdentityHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { _ in XCTFail("Revoked local writer") })
     }
 
     func testAuthenticatedPhysicalProofAdmitsOnlyReadsWhileShopDiscoveryIsPending() async throws {
@@ -9630,7 +9831,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             stateStore: state, storeGenerationController: controller, storeGenerationLease: admissionLease,
             defaults: fixture.defaults, decisionInputProvider: completedRecoveryDecisionProvider(fixture),
             backgroundScheduler: SyncNoopBackgroundTaskScheduler())
-        addTeardownBlock {
+        addStoreFixtureCleanup {
             let shouldWaitForReturn = await MainActor.run {
                 orchestrator.stop()
                 held.release() // Latched even if setup failed before the hold was installed.
@@ -9643,6 +9844,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 // never started it. Every expectation is waited at most once.
                 await self.fulfillment(of: [returnedB], timeout: 2)
             }
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await facade.cancellationTailForTesting?.value
         }
         orchestrator.handleScenePhaseChanged(.active)
         orchestrator.submitForegroundTrigger(source: .rootForeground, forceIncremental: true)
@@ -9866,7 +10069,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 }
                 await gate.wait()
             })
-        let runtime = RI08ObservedRealRuntime(facade: facade)
+        let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
         runtime.expectedCompletions = [finished]
         let orchestrator = SyncOrchestrator(automaticRuntime: runtime, authViewModel: auth.viewModel,
             activityCenter: ForegroundCloudWorkflowActivityCenter(), syncEventSignalWatcher: nil,
@@ -10003,7 +10206,49 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(proof.stateStore.state.phase, .recoveryRequired, mutation)
             XCTAssertNil(proof.stateStore.state.lastVerifiedAt, mutation)
             XCTAssertEqual(proof.fixture.defaults.data(forKey: "ri08.real-receipt.lastVerifiedProof.v2"), canonicalBytes)
+
+            let inspect = {
+                try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: proof.scope)
+            }
+            switch mutation {
+            case "foreignPending", "unknownPending", "unknownOutbox":
+                XCTAssertThrowsError(try inspect(), mutation) { error in
+                    guard case SyncStoreGenerationError.activationReadBackFailed = error else {
+                        return XCTFail("Errore inatteso per \(mutation): \(error)")
+                    }
+                }
+            case "outbox":
+                XCTAssertEqual(try inspect(), .init(pendingLocalCount: 0, outboxCount: 1), mutation)
+            case "localCountDrift":
+                XCTAssertTrue(try inspect().isDrained, mutation)
+            default:
+                XCTAssertEqual(try inspect(), .init(pendingLocalCount: 1, outboxCount: 0), mutation)
+            }
         }
+
+        let fixture = try makeFixture()
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults)
+        let context = ModelContext(fixture.controller.modelContainer)
+        context.autosaveEnabled = false
+        let storeID = scope.storeIdentity.storeId
+        for status in [LocalPendingChangeStatus.acknowledged, .superseded] {
+            context.insert(LocalPendingChange(ownerUserID: fixture.ownerUserID, storeId: storeID,
+                entityKind: .importBatch, operation: .update, status: status,
+                origin: .manualCatalogSave, logicalKey: "import:cap:retained:\(status.rawValue)"))
+        }
+        let history = HistoryEntry(id: "ri08-synced.xlsx", remotePayloadFingerprint: "synced",
+            localChangeRevision: 1, lastSyncedLocalRevision: 1,
+            ownerUserID: fixture.ownerUserID.uuidString.lowercased(), storeID: storeID, shopID: fixture.shopID)
+        context.insert(history)
+        context.insert(HistoryEntry(id: "ri08-foreign.xlsx", ownerUserID: UUID().uuidString.lowercased(),
+                                    storeID: storeID, shopID: fixture.shopID))
+        try context.save()
+        XCTAssertTrue(try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: scope).isDrained)
+        history.localChangeRevision += 1
+        try context.save()
+        XCTAssertEqual(try SameScopeRecoveryActiveWorkInspector.snapshot(container: context.container, scope: scope),
+                       .init(pendingLocalCount: 1, outboxCount: 0))
     }
 
     func testOrdinaryContinuationReceiptPreservesGenuineRecoveryAndCancelsOriginatingRun() async throws {
@@ -10469,7 +10714,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         defer { auth.close() }
         let pull = SyncEventIncrementalPullService(modelContainer: fixture.controller.modelContainer,
             remote: current.remote, defaults: fixture.defaults, storeGenerationController: fixture.controller)
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: CatalogPushService(modelContainer: fixture.controller.modelContainer,
                 remote: current.remote, defaults: fixture.defaults),
             productPriceProvider: nil, historySessionProvider: nil, incrementalPullProvider: pull,
@@ -10830,6 +11075,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let proof = setup.proof
             let fixture = proof.fixture
             var savedB: LocalPendingChangeCASToken?
+            defer { proof.remote.beforeCatalogResponse = nil }
             proof.remote.beforeCatalogResponse = {
                 guard savedB == nil else { throw SyncStoreGenerationError.activationReadBackFailed }
                 savedB = try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: fixture.controller.modelContainer,
@@ -10934,10 +11180,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: proof.fixture.ownerUserID, defaults: proof.fixture.defaults) { context in
             let id = proof.productID
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == id })).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             try LocalPendingChangeAccumulator(context: context, ownerUserID: proof.fixture.ownerUserID,
                 storeIdentity: proof.scope.storeIdentity).recordProductChange(
-                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"])
+                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline)
             try context.save()
         }
         proof.stateStore.updatePhase(.pushing)
@@ -10945,6 +11192,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             remote: proof.remote, defaults: proof.fixture.defaults).pushPendingCatalog(ownerUserID: proof.fixture.ownerUserID)
         XCTAssertEqual(pushed.productUpdates, 1)
         XCTAssertEqual(proof.remote.catalogPushCallCount, 1)
+        let readsAfterPush = proof.remote.catalogFetchCallCount
+        XCTAssertEqual(readsAfterPush, 1, "The edit must check exactly one remote version before the PATCH")
         let beforeRegistration = ModelContext(proof.fixture.controller.modelContainer)
         XCTAssertEqual(try beforeRegistration.fetch(FetchDescriptor<LocalPendingChange>()).first?.status, .acknowledged)
         let eventsBefore = try beforeRegistration.fetch(FetchDescriptor<SyncEventOutboxEntry>()).filter { $0.domain == "catalog" }
@@ -10971,7 +11220,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertNotNil(selfResult.continuationReceipt)
         XCTAssertFalse(selfResult.verifiedConvergence)
         XCTAssertEqual(ordinaryWatermark(fixture: proof.fixture), 42)
-        XCTAssertEqual(proof.remote.catalogFetchCallCount, 0, "Self ACK must never targeted-fetch its already applied row")
+        XCTAssertEqual(proof.remote.catalogFetchCallCount - readsAfterPush, 0, "Self ACK must never targeted-fetch its already applied row")
         proof.stateStore.recordRunResult(selfResult)
         XCTAssertEqual(proof.stateStore.state.phase, .idle)
         proof.remote.replace(event: try ordinaryContinuationEvent(fixture: proof.fixture, productID: proof.productID, id: 43),
@@ -11006,10 +11255,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: proof.fixture.ownerUserID, defaults: proof.fixture.defaults) { context in
             let id = proof.productID
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == id })).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             try LocalPendingChangeAccumulator(context: context, ownerUserID: proof.fixture.ownerUserID,
                 storeIdentity: proof.scope.storeIdentity).recordProductChange(
-                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"])
+                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline)
             try context.save()
         }
         let pushed = try await CatalogPushService(modelContainer: proof.fixture.controller.modelContainer,
@@ -11266,7 +11516,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 storeGenerationController: controller),
             activityRegistrationProvider: nil, deviceAuthorization: remote, defaults: fixture.defaults,
             runAdmissionValidator: { try await MainActor.run { try controller.validateLease(lease) } })
-        let runtime = RI08ObservedRealRuntime(facade: facade)
+        let runtime = RI08ObservedRealRuntime(test: self, facade: facade)
         let orchestrator = makeOrdinaryOrchestrator(fixture: fixture, auth: auth,
             runtime: runtime, stateStore: stateStore)
         defer { orchestrator.stop() }
@@ -11610,12 +11860,20 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         )
         let firstEvent = try ordinaryContinuationEvent(fixture: fixture, productID: productID, id: 42)
         let firstFinished = expectation(description: "First ordinary real runtime finished")
-        var runtime = makeOrdinaryRuntime(fixture: fixture, auth: auth, remote: remote)
+        let timing = includeNoEventsAndThirdDelta ? RI08ContinuationTiming() : nil
+        var runtime = makeOrdinaryRuntime(fixture: fixture, auth: auth, remote: remote, timing: timing)
         var orchestrator = makeOrdinaryOrchestrator(
             fixture: fixture, auth: auth, runtime: runtime, stateStore: stateStore
         )
-        // This covers the currently assigned instance before any await or throwing assertion.
-        defer { orchestrator.stop() }
+        // stop() starts asynchronous cancellation. Calling it from a second
+        // defer after joining the runtime would create a new unjoined tail.
+        func stopAndDrain() async {
+            orchestrator.stop()
+            await runtime.cancelAndWait()
+            await orchestrator.awaitStoppedForegroundTaskForTesting()
+            await fixture.controller.retireLocalQualificationsForTesting()
+            await runtime.resumeAfterStoreReplacement()
+        }
         do {
             if includeNoEventsAndThirdDelta {
                 let initialEmptyFinished = expectation(description: "Initial real empty poll after verified recovery")
@@ -11677,9 +11935,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTAssertEqual(stateStore.state.phase, .idle,
                 "A valid ordinary continuation must stay automatically admissible without claiming a new full proof")
             if reopenBeforeSecondEvent {
-                orchestrator.stop()
-                await runtime.cancelAndWait()
-                await runtime.resumeAfterStoreReplacement()
+                await stopAndDrain()
                 try recordOrdinaryReopenMetadata("before-fresh-open", fixture: fixture)
                 fixture = try reopenFixture(fixture)
                 let locallyQualified = await fixture.controller.awaitLocalBodyQualification()
@@ -11699,9 +11955,17 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             let secondEvent = try ordinaryContinuationEvent(fixture: fixture, productID: productID, id: 43)
             remote.replace(event: secondEvent,
                 product: ordinaryContinuationProduct(fixture: fixture, id: productID, stock: 2))
+            runtime.continuationTiming = timing
+            remote.continuationTiming = timing
+            timing?.mark("trigger")
             orchestrator.submitForegroundTrigger(source: .remoteSyncEvent, forceIncremental: true)
             await fulfillment(of: [secondFinished], timeout: 2)
+            timing?.mark("waiterReturned")
             let secondStatePublished = await awaitOrdinaryTerminalPublication(stateStore)
+            timing?.mark("stateObserved")
+            timing?.report()
+            remote.continuationTiming = nil
+            runtime.continuationTiming = nil
             XCTAssertTrue(secondStatePublished,
                 "Second result state publication timed out: \(ordinaryObservedEvidence(stateStore, runtime: runtime))")
             try recordOrdinaryActualStage("second-delta-43", fixture: fixture,
@@ -11802,13 +12066,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                     expectedBodyProofs: 1, materialThrough: 44)
             }
             XCTAssertEqual(auth.networkBlocker.requestCount, 0, "Synthetic SDK auth must not use network")
-            orchestrator.stop()
-            await runtime.cancelAndWait()
-            await runtime.resumeAfterStoreReplacement()
+            await stopAndDrain()
         } catch {
-            orchestrator.stop()
-            await runtime.cancelAndWait()
-            await runtime.resumeAfterStoreReplacement()
+            await stopAndDrain()
             throw error
         }
     }
@@ -11991,7 +12251,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
     }
 
     private func makeOrdinaryRuntime(
-        fixture: AtomicRecoveryFixture, auth: RI08SyntheticAuth, remote: RI08OrdinaryIncrementalRemote
+        fixture: AtomicRecoveryFixture, auth: RI08SyntheticAuth, remote: RI08OrdinaryIncrementalRemote,
+        timing: RI08ContinuationTiming? = nil
     ) -> RI08ObservedRealRuntime {
         let lease = fixture.controller.captureLease(for: fixture.controller.modelContainer)
         let controller = fixture.controller
@@ -12000,7 +12261,16 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: SyncEventIncrementalPullService(
                 modelContainer: fixture.controller.modelContainer, remote: remote, defaults: fixture.defaults,
-                storeGenerationController: fixture.controller
+                storeGenerationController: fixture.controller,
+                domainApplyServiceFactory: { remote, defaults in
+                    guard let timing else {
+                        return SyncEventIncrementalDomainApplyService(eventFetcher: remote, remote: remote, defaults: defaults)
+                    }
+                    return SyncEventIncrementalDomainApplyService(eventFetcher: remote, remote: remote, defaults: defaults,
+                        atomicMutationProbeForTesting: { phase in
+                            if case .afterMutationsBeforeCommit = phase { timing.mark("beforeCommit") }
+                        }, afterAtomicMutationForTesting: { timing.mark("committed") })
+                }
             ),
             activityRegistrationProvider: nil, deviceAuthorization: remote, defaults: fixture.defaults,
             runAdmissionValidator: {
@@ -12008,7 +12278,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 try await MainActor.run { try controller.validateLease(lease) }
             }
         )
-        return RI08ObservedRealRuntime(facade: facade)
+        return RI08ObservedRealRuntime(test: self, facade: facade)
     }
 
     private func makeOrdinaryOrchestrator(
@@ -12703,9 +12973,9 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertLessThanOrEqual(transport.counts().pages, ShopSyncRecoveryDomain.allCases.count * 2)
     }
 
-    private func makeActivatedUnfinalizedArchiveFixture() async throws -> (
-        AtomicRecoveryFixture, RemoteInventoryProductRow, SyncStoreGenerationManifest, AccountRecoveryJournalSnapshot
-    ) {
+    // La riapertura simula un altro processo. Al confine conserviamo solo
+    // identità e percorso, senza lasciare attivi i lettori del primo archivio.
+    private func prepareInterruptedArchive() async throws -> (Task145ReleasedFixtureSeed, RemoteInventoryProductRow) {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
         let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
@@ -12724,7 +12994,21 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             XCTFail("The negative setup must stop after the actual durable cutover")
         } catch { XCTAssertEqual(error as? Task126OwnerStoreGateError, .cancelled) }
         XCTAssertTrue(interruptedAfterActivation)
-        let reopened = try reopenFixture(fixture)
+        await fixture.controller.retireLocalQualificationsForTesting()
+        return (Task145ReleasedFixtureSeed(fixture), product)
+    }
+
+    private func makeActivatedUnfinalizedArchiveFixture() async throws -> (
+        AtomicRecoveryFixture, RemoteInventoryProductRow, SyncStoreGenerationManifest, AccountRecoveryJournalSnapshot
+    ) {
+        let (seed, product) = try await prepareInterruptedArchive()
+        let reopened = try reopenFixture(seed)
+        // XCTest esegue i blocchi in ordine inverso. Termina le letture prima
+        // che il blocco registrato da makeFixture rimuova il database.
+        let cleanup = Task146HeldPreparationCleanup {
+            await reopened.controller.retireLocalQualificationsForTesting()
+        }
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
         let manifest = try XCTUnwrap(reopened.controller.activeManifest)
         let journal = try XCTUnwrap(AccountBindingStore(defaults: reopened.defaults).pendingRecoveryJournal)
         XCTAssertEqual(journal.phase, .activated)
@@ -13734,6 +14018,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             baseDirectory: seed.root.appendingPathComponent("generation-root"),
             legacyDefaultStoreURL: seed.root.appendingPathComponent("legacy-default.store"), defaults: defaults)
         let controller = try SyncStoreGenerationController(repository: repository, defaults: defaults)
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(controller: controller, defaults: defaults, suiteName: seed.suiteName,
             temporaryRoot: seed.root, recoveryJournalURL: repository.recoveryJournalURL,
             recoveryFinalizationURL: repository.recoveryFinalizationURL, ownerUserID: seed.owner,
@@ -13767,6 +14052,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             repository: repository,
             defaults: fixture.defaults
         )
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(
             controller: controller,
             defaults: fixture.defaults,
@@ -14172,6 +14458,31 @@ extension XCTestCase {
         )
     }
 
+    /// XCTest can retain a registered block past execution. Release its captures
+    /// after the async work finishes, before the next LIFO block removes the store.
+    func addStoreFixtureCleanup(_ operation: @escaping @MainActor () async -> Void) {
+        let cleanup = Task146HeldPreparationCleanup(operation: operation)
+        addTeardownBlock { @MainActor [cleanup] in await cleanup.run() }
+    }
+
+    // A weak observer does not extend the lifetime of a controller through
+    // tests that intentionally destroy and reopen the same store. XCTest
+    // executes this hook before the registered physical root cleanup.
+    func retireFixtureReadersBeforeRemoval(_ controller: SyncStoreGenerationController) {
+        let retired = Task146ReleasedReaders()
+        controller.onQualificationReleaseForTesting = { qualification, refresh in
+            retired.qualification = qualification
+            retired.refresh = refresh
+        }
+        addTeardownBlock { @MainActor [weak controller] in
+            await controller?.retireLocalQualificationsForTesting()
+            retired.refresh?.cancel()
+            retired.qualification?.cancel()
+            _ = await retired.qualification?.value
+            await retired.refresh?.value
+        }
+    }
+
     fileprivate func makeFixture(
         activationBoundaryProbe: @escaping @Sendable (SyncStoreActivationBoundary) -> Void = { _ in }
     ) throws -> AtomicRecoveryFixture {
@@ -14231,9 +14542,10 @@ extension XCTestCase {
             if let physicalLifetime {
                 try physicalLifetime.logicalTeardownCompleted()
             } else {
-                try? FileManager.default.removeItem(at: temporaryRoot)
+                try FileManager.default.removeItem(at: temporaryRoot)
             }
         }
+        retireFixtureReadersBeforeRemoval(controller)
         return AtomicRecoveryFixture(
             controller: controller,
             defaults: defaults,
@@ -15392,10 +15704,28 @@ private nonisolated func ordinaryStrongNoWorkMarker(
         from: JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
 }
 
+/// Passive, per-invocation timestamps. Emit only after the actual waiter and
+/// terminal state observation, keeping console I/O outside the measured path.
+nonisolated private final class RI08ContinuationTiming: @unchecked Sendable {
+    private let lock = NSLock()
+    private var marks: [(String, UInt64)] = []
+    func mark(_ phase: String) {
+        lock.withLock {
+            guard phase == "trigger" || (!marks.isEmpty && marks.last?.0 != "stateObserved") else { return }
+            marks.append((phase, DispatchTime.now().uptimeNanoseconds))
+        }
+    }
+    func report() {
+        let values = lock.withLock { marks }
+        guard let start = values.first?.1 else { return }
+        print("RI08_42_43 elapsed_us " + values.map { "\($0.0)=\(($0.1 - start) / 1000)" }.joined(separator: " "))
+    }
+}
+
 @MainActor
 private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemote,
     ShopScopedIncrementalRPCAuthorizing, ShopScopedIncrementalFencePersisting,
-    ShopDeviceAuthorizationChecking, SyncAutomaticCatalogRemoteWriting, SyncEventRecording, ShopScopedReconciliationRemoteCountFetching, @unchecked Sendable {
+    ShopDeviceAuthorizationChecking, SyncVersionedCatalogRemote, SyncEventRecording, ShopScopedReconciliationRemoteCountFetching, @unchecked Sendable {
     nonisolated let usesServerAuthorizedShopScope = true
     private let ownerUserID: UUID
     private let shopID: UUID
@@ -15404,6 +15734,7 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
     private var event: RemoteSyncEventRow?
     private var product: RemoteInventoryProductRow?
     private(set) var fenceAdvances: [RI08FenceAdvance] = []
+    var continuationTiming: RI08ContinuationTiming?
     private(set) var eventReads: [RI08EventRead] = []
     private(set) var catalogFetchCallCount = 0
     private(set) var reconciliationFetchCallCount = 0
@@ -15455,22 +15786,34 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
         throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
     }
     func updateProduct(id: UUID, payload: SyncAutomaticProductUpdatePayload) async throws -> RemoteInventoryProductRow {
+        throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
+    }
+    func updateProductConditionally(id: UUID, payload: SyncAutomaticProductUpdatePayload,
+        expectedVersion: SyncCatalogConditionalVersion, changedFields: [String]) async throws -> [RemoteInventoryProductRow] {
+        try expectedVersion.validate()
+        _ = try SyncCatalogConditionalProductWirePayload(payload: payload, changedFields: changedFields)
         _ = try verifiedScope()
         guard let product, product.id == id, payload.stockQuantity == expectedUpdateStockQuantity else {
             throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
         }
+        guard product.ownerUserID == ownerUserID, product.shopID == shopID,
+              changedFields == ["stockQuantity"] else {
+            throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
+        }
         catalogPushCallCount += 1
+        guard product.updatedAt == expectedVersion.expectedUpdatedAt,
+              product.deletedAt == expectedVersion.expectedDeletedAt else { return [] }
         if let catalogRejectionBeforeCommit { throw SyncCatalogWriteRejectedWithoutCommit(sqlstate: catalogRejectionBeforeCommit) }
         let row = RemoteInventoryProductRow(id: id, ownerUserID: ownerUserID, shopID: shopID,
-            barcode: payload.barcode ?? product.barcode, itemNumber: payload.itemNumber ?? product.itemNumber,
-            productName: payload.productName ?? product.productName,
+            barcode: product.barcode, itemNumber: product.itemNumber,
+            productName: product.productName,
             secondProductName: product.secondProductName, purchasePrice: product.purchasePrice,
             retailPrice: product.retailPrice, supplierID: product.supplierID, categoryID: product.categoryID,
             stockQuantity: payload.stockQuantity, updatedAt: catalogResponseUpdatedAt, deletedAt: nil)
         self.product = row
         try beforeCatalogResponse?()
         if let catalogFailureAfterCommit { throw catalogFailureAfterCommit }
-        return row
+        return [row]
     }
     func record(_ request: SyncEventRecordRequest) async throws -> SyncEventRecordResult {
         _ = try verifiedScope()
@@ -15546,12 +15889,14 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
               event?.id == newWatermark, newWatermark == watermark + 1 else {
             throw ShopSyncRecoveryContractError.scopeFenceMissing
         }
+        continuationTiming?.mark("fenceStart")
         guard ShopSyncRecoveryFenceStore(defaults: defaults.value).saveAuthoritative(
             scope: authoritativeScope, watermark: newWatermark,
             accountHash: scope.accountHash, storeIdentity: scope.storeIdentity,
             deviceIdentityHash: scope.deviceIdentityHash
         ) else { throw ShopSyncRecoveryContractError.scopeFenceMissing }
         fenceAdvances.append(.init(from: watermark, through: newWatermark))
+        continuationTiming?.mark("fenceSaved")
     }
 
     func fetchReconciliationRemoteCounts(scope: Task126VerifiedOwnerStoreScope,
@@ -15840,6 +16185,12 @@ private final class Task145LivenessAdmissionRuntime: SyncAutomaticRuntimeProvidi
     func resumeAfterStoreReplacement() async { await initial.resumeAfterStoreReplacement() }
 }
 
+@MainActor
+private final class Task146ReleasedReaders {
+    var qualification: Task<Bool, Never>?
+    var refresh: Task<Void, Never>?
+}
+
 /// Release the joined test operation's captures before physical fixture cleanup.
 @MainActor
 private final class Task146HeldPreparationCleanup {
@@ -15890,6 +16241,8 @@ private nonisolated final class Task146HeldPreparationObservation: @unchecked Se
             "change": change, "boundary": boundary, "runCount": runCount,
             "heldStatus": heldStatus ?? "NOT_RETURNED", "dropped": lost,
             "checkpoints": counts.checkpoints, "pages": counts.pages, "tailPages": counts.tailPages,
+            "attemptRecorded": defaults.data(forKey: "task145.held-terminal.\(change).automaticRecoveryAttempt.v2") != nil,
+            "recoveryStarted": defaults.object(forKey: "sync.runtime.automatic.recovery.lastStartedAt") != nil,
             "engineOutcome": defaults.string(forKey: "sync.runtime.automatic.lastOutcome") ?? "NOT_RECORDED",
             "events": snapshot.map { ["phase": $0.phase, "uptimeNS": $0.uptimeNS] as [String: Any] },
             "gaps": "Phase hooks only; no stacks/CPU or unobserved-stage duration inferred. Exit hooks may throw."
@@ -15960,27 +16313,57 @@ private final class Task145HeldTerminalRuntime: SyncAutomaticRuntimeProviding {
 @MainActor
 private final class RI08ObservedRealRuntime: SyncAutomaticRuntimeProviding {
     private let facade: AutomaticSyncRuntimeFacade
+    var continuationTiming: RI08ContinuationTiming?
     private(set) var results: [SyncAutomaticRunResult] = []
     private(set) var actions: [SyncAction] = []
     private(set) var sources: [SyncAutomaticTriggerSource] = []
     var expectedCompletions: [XCTestExpectation] = []
     var beforeRunForTesting: (() -> Void)?
     var afterRunForTesting: ((SyncAutomaticRunResult) -> Void)?
-    init(facade: AutomaticSyncRuntimeFacade) { self.facade = facade }
+    // stop() starts a cancellation task on the facade. Preserve only a
+    // pending cancellation until it is joined, never an unused fixture.
+    @MainActor private final class PendingCancellation {
+        var tail: Task<Void, Never>?
+    }
+    private let pending = PendingCancellation()
+    init(test: XCTestCase, facade: AutomaticSyncRuntimeFacade) {
+        self.facade = facade
+        test.addStoreFixtureCleanup { [pending] in
+            await pending.tail?.value
+            pending.tail = nil
+        }
+    }
     var isRunning: Bool { facade.isRunning }
     func run(action: SyncAction, source: SyncAutomaticTriggerSource) async -> SyncAutomaticRunResult {
         actions.append(action)
         sources.append(source)
         beforeRunForTesting?()
+        continuationTiming?.mark("runtimeStart")
         let result = await facade.run(action: action, source: source)
+        continuationTiming?.mark("runtimeReturned")
         results.append(result)
         afterRunForTesting?(result)
         if expectedCompletions.indices.contains(results.count - 1) {
+            continuationTiming?.mark("notify")
             expectedCompletions[results.count - 1].fulfill()
+            continuationTiming?.mark("notified")
         }
         return result
     }
-    func cancel() { facade.cancel() }
+    // The RPC and result still have the original XCTest deadline. After that
+    // check, join both owners before another launch can reuse the runtime or
+    // its expectations. cancelAndWait() would suspend the shared single flight.
+    func stopLegacyScenario(_ orchestrator: SyncOrchestrator) async {
+        orchestrator.stop()
+        await orchestrator.awaitStoppedForegroundTaskForTesting()
+        await pending.tail?.value
+        XCTAssertFalse(isRunning)
+    }
+
+    func cancel() {
+        facade.cancel()
+        pending.tail = facade.cancellationTailForTesting
+    }
     func cancelAndWait() async { await facade.cancelAndWait() }
     func resumeAfterStoreReplacement() async { await facade.resumeAfterStoreReplacement() }
 }
@@ -17024,7 +17407,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
             recoveryRemote: ShopSyncRecoveryRemoteAdapter(transport: transport, defaults: fixture.defaults),
             defaults: fixture.defaults, pageLimit: 25, maximumAttempts: 1)
         let forbidden = Task145PublishedForbiddenProviders()
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: forbidden, productPriceProvider: forbidden, historySessionProvider: forbidden,
             incrementalPullProvider: forbidden, recoverySnapshotPullProvider: service, activityRegistrationProvider: nil,
             deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true), defaults: fixture.defaults,
@@ -18174,7 +18557,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: nil, deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
@@ -18246,7 +18629,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let auth = try RI08SyntheticAuth(ownerUserID: fixture.ownerUserID)
         defer { auth.close() }
         let lease = try XCTUnwrap(fixture.controller.captureLease(for: fixture.controller.modelContainer))
-        let runtime = RI08ObservedRealRuntime(facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
+        let runtime = RI08ObservedRealRuntime(test: self, facade: AutomaticSyncRuntimeFacade(authViewModel: auth.viewModel,
             catalogPushProvider: nil, productPriceProvider: nil, historySessionProvider: nil,
             incrementalPullProvider: nil, recoverySnapshotPullProvider: makeService(fixture: fixture, transport: transport),
             activityRegistrationProvider: nil, deviceAuthorization: AtomicRecoveryDeviceAuthorization(status: "active", canWrite: true),
@@ -18755,6 +19138,17 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         XCTAssertTrue(try SameScopeRecoveryActiveWorkInspector.isContinuationDrained(container: reopened.controller.modelContainer))
     }
 
+
+    // Read each side independently. Materializing both ends of a
+    // bidirectional relationship in one SwiftData context can keep the
+    // entire store alive even when all readers have returned.
+    private func verifyTombstonePriceHistory(of product: Product, in container: ModelContainer) throws {
+        let context = ModelContext(container)
+        let parent = try CatalogConflictResolutionService.product(remoteID: try XCTUnwrap(product.remoteID), context: context)
+        XCTAssertEqual(parent.persistentModelID, product.persistentModelID)
+        XCTAssertEqual(parent.priceHistory.count, 1)
+    }
+
     func testR23ConflictServiceRejectsTombstoneWithPriceChildWithoutPartialDecisionAndQualifiesReopen() async throws {
         let prepared = try await makeR23ConflictServiceFixture()
         let fixture = prepared.setup.proof.fixture
@@ -18797,7 +19191,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let product = try CatalogConflictResolutionService.product(remoteID: productID, context: read)
         XCTAssertEqual(CatalogConflictProductValues(product: product), productBefore)
         XCTAssertNil(product.remoteDeletedAt)
-        XCTAssertEqual(product.priceHistory.count, 1)
+        try verifyTombstonePriceHistory(of: product, in: read.container)
         let price = try XCTUnwrap(read.fetch(FetchDescriptor<ProductPrice>()).first)
         XCTAssertEqual(try read.fetchCount(FetchDescriptor<ProductPrice>()), 1)
         XCTAssertEqual(price.product?.remoteID, productID)
@@ -18826,7 +19220,7 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         let reopenedProduct = try CatalogConflictResolutionService.product(remoteID: productID, context: reopenedContext)
         XCTAssertEqual(CatalogConflictProductValues(product: reopenedProduct), productBefore)
         XCTAssertNil(reopenedProduct.remoteDeletedAt)
-        XCTAssertEqual(reopenedProduct.priceHistory.count, 1)
+        try verifyTombstonePriceHistory(of: reopenedProduct, in: reopenedContext.container)
         let reopenedPrice = try XCTUnwrap(reopenedContext.fetch(FetchDescriptor<ProductPrice>()).first)
         XCTAssertEqual(try reopenedContext.fetchCount(FetchDescriptor<ProductPrice>()), 1)
         XCTAssertEqual(LocalPendingChangeLogicalKey.productPriceFingerprintHash(reopenedPrice), child.fingerprint)
@@ -18901,6 +19295,99 @@ extension AtomicGenerationRecoverySnapshotPullServiceTests {
         }
         XCTAssertEqual(large.requests, totalPages)
         XCTAssertNil(large.activeRequest)
+
+        // L'evento aggiorna il cursore. Verificare anche la rilettura dopo
+        // un guasto tra la richiesta di registrazione e la pubblicazione.
+        let last = directory.appendingPathComponent("products-19750.json")
+        let products = try JSONDecoder().decode([RemoteInventoryProductRow].self, from: Data(contentsOf: last))
+        let product = try XCTUnwrap(products.first { $0.id == Task145PerformanceConfiguration.targetID })
+        let file = directory.appendingPathComponent("controlled-server-ledger.json")
+        func ledger() throws -> Task145PerformanceServerLedger {
+            try JSONDecoder().decode(Task145PerformanceServerLedger.self, from: Data(contentsOf: file))
+        }
+        let key = "test-registro-catalogo"
+        let payload: [String: Any] = ["id": "42", "owner_user_id": fixture.ownerUserID.uuidString,
+            "shop_id": scope.shopID.uuidString, "domain": "catalog", "event_type": "catalog_changed",
+            "changed_count": 1, "requires_full_recovery": false, "created_at": "2026-07-21T12:01:00Z",
+            "client_event_key": ShopSyncRecoveryCanonical.sha256(key)]
+        let event = try JSONDecoder().decode(RemoteSyncEventRow.self, from: JSONSerialization.data(withJSONObject: payload))
+        let original = Task145PerformanceServerLedger(current: product, events: [], eventClientIDs: [:], extraPrices: [])
+        try await original.publish(using: large)
+        let pending = Task145PerformanceServerLedger(current: product, events: [event], eventClientIDs: [key: event], extraPrices: [])
+        let first = directory.appendingPathComponent("prices-0.json")
+        let bytes = try Data(contentsOf: first)
+        try (bytes + Data([0x20])).write(to: first, options: .atomic)
+        for _ in 0..<2 {
+            try large.beginRequest("activity-registration")
+            do {
+                try await pending.publish(using: large)
+                XCTFail("Registrazione ammessa con una pagina di prezzi cambiata")
+            } catch ShopSyncRecoveryContractError.invalidCheckpoint {}
+            large.finishRequest(success: false)
+        }
+        XCTAssertEqual(large.checkpointValue.maxEventID, 41)
+        XCTAssertThrowsError(try pending.replay(key, against: large.checkpointValue))
+        let reopened = try Task145LargeUITransport(directory: directory)
+        XCTAssertNil(try ledger().replay(key, against: reopened.checkpointValue))
+        try reopened.beginRequest("activity-registration")
+        do {
+            try await pending.publish(using: reopened)
+            XCTFail("Registrazione ammessa al riavvio con una pagina di prezzi cambiata")
+        } catch ShopSyncRecoveryContractError.invalidCheckpoint {}
+        reopened.finishRequest(success: false)
+        XCTAssertNil(try ledger().replay(key, against: reopened.checkpointValue))
+        try bytes.write(to: first, options: .atomic)
+        try reopened.beginRequest("activity-registration")
+        try await pending.publish(using: reopened)
+        reopened.finishRequest(success: true)
+        let published = reopened.checkpointValue
+        XCTAssertEqual(published.maxEventID, 42)
+        XCTAssertEqual(published.syncEvents.domainMaxIds.catalog, "42")
+        XCTAssertEqual(published.syncEvents.domainMaxIds.prices, "41")
+        let full = try Task145LargeUITransport(directory: directory)
+        XCTAssertEqual(try ledger().replay(key, against: full.checkpointValue), event)
+        try await full.recordServerProduct(product, extraPrices: [], eventMaxID: 42, catalogMaxID: 42, pricesMaxID: 41)
+        XCTAssertEqual(full.checkpointValue, published)
+        XCTAssertEqual(try ledger().events.count, 1)
+
+        let priceFile = directory.appendingPathComponent("prices-0.json")
+        let seedPrices = try JSONSerialization.jsonObject(with: Data(contentsOf: priceFile)) as? [[String: Any]]
+        var samplePrice = try XCTUnwrap(seedPrices?.first)
+        var added: [RemoteInventoryProductPriceRow] = []
+        for id in ["A0000000-0000-4000-8000-000000000001", "0F000000-0000-4000-8000-000000000001",
+                   "30000000-0000-4000-8000-00000000024A"] {
+            samplePrice["id"] = id
+            added.append(try JSONDecoder().decode(RemoteInventoryProductPriceRow.self,
+                from: JSONSerialization.data(withJSONObject: samplePrice)))
+        }
+        try await full.recordServerProduct(product, extraPrices: added + [added[1]],
+            eventMaxID: 42, catalogMaxID: 42, pricesMaxID: 41)
+        XCTAssertEqual(full.checkpointValue.prices.activeCount, 40_003)
+        let cursors = try JSONDecoder().decode([String: Int].self,
+            from: Data(contentsOf: directory.appendingPathComponent("price-cursors.json")))
+        var expectedIDs = (1...40_000).map { String(format: "30000000-0000-4000-8000-%012d", $0) }
+        expectedIDs.append(contentsOf: added.map { $0.id.uuidString.lowercased() })
+        expectedIDs.sort()
+        var received: [String] = []
+        var ids = ShopSyncRecoveryCanonical.checkpointChainInitialDigest
+        var versions = ShopSyncRecoveryCanonical.checkpointChainInitialDigest
+        for start in stride(from: 0, to: expectedIDs.count, by: 250) {
+            let url = directory.appendingPathComponent("prices-\(start).json")
+            let page = try JSONDecoder().decode([RemoteInventoryProductPriceRow].self, from: Data(contentsOf: url))
+            for row in page {
+                let record = try ShopSyncRecoveryRowContract.price(row, checkpoint: published)
+                ids = ShopSyncRecoveryCanonical.checkpointChainStep(state: ids, value: record.idLine)
+                versions = ShopSyncRecoveryCanonical.checkpointChainStep(state: versions, value: record.versionLine)
+            }
+            received.append(contentsOf: page.map { $0.id.uuidString.lowercased() })
+            let end = min(start + 250, expectedIDs.count)
+            XCTAssertEqual(received.count, end)
+            XCTAssertEqual(cursors[expectedIDs[end - 1]], end < expectedIDs.count ? end : nil)
+        }
+        XCTAssertEqual(cursors.count, 160)
+        XCTAssertEqual(received, expectedIDs)
+        XCTAssertEqual(full.checkpointValue.prices, ShopSyncRecoveryEntityDigest(
+            activeCount: expectedIDs.count, tombstoneCount: 0, idSetDigest: ids, versionDigest: versions))
     }
 }
 

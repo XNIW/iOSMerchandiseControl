@@ -446,6 +446,7 @@ struct ScannerView: View {
 
     @State private var screenState: ScannerScreenState = .authorizing
     @State private var didRunInitialEvaluation = false
+    @State private var closed = false
     @State private var didRequestAccess = false
     @State private var torchRequestedOn = false
     @State private var isTorchAvailable = false
@@ -477,6 +478,7 @@ struct ScannerView: View {
             resetTorchUIState()
             refreshScannerState(requestAccessIfNeeded: true)
         }
+        .onDisappear { closed = true }
         .onChange(of: scenePhase) { _, newPhase in
             handleScenePhaseChange(newPhase)
         }
@@ -604,8 +606,10 @@ struct ScannerView: View {
     }
 
     private func handleCodeScanned(_ code: String) {
+        guard !closed, scenePhase == .active else { return }
+        closed = true
         onCodeScanned(code)
-        closeScannerAndResetTorch()
+        dismissAndResetTorch()
     }
 
     private func handleSessionReady() {
@@ -712,6 +716,12 @@ struct ScannerView: View {
     }
 
     private func closeScannerAndResetTorch() {
+        guard !closed else { return }
+        closed = true
+        dismissAndResetTorch()
+    }
+
+    private func dismissAndResetTorch() {
         resetTorchUIState()
         DispatchQueue.main.async {
             dismiss()
@@ -719,6 +729,8 @@ struct ScannerView: View {
     }
 
     private func handleFallbackRequested() {
+        guard !closed else { return }
+        closed = true
         resetTorchUIState()
         DispatchQueue.main.async {
             dismiss()

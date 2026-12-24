@@ -402,6 +402,10 @@ final class ManualPendingDispatchCASTests: XCTestCase {
         }
         let remote = ManualCASPriceRemote()
         let auth = ManualCASAuthorization()
+        addStoreFixtureCleanup {
+            remote.beforeInsertResponse = nil
+            auth.duringExecute = nil
+        }
         let adapter = SyncProductPriceAdapter(modelContainer: local.controller.modelContainer, remote: remote, defaults: local.defaults)
         return PriceFixture(defaults: local.defaults, controller: local.controller, owner: owner,
             scope: scope, productID: productID, changeID: changeID, remote: remote, authorization: auth,
@@ -1012,6 +1016,13 @@ final class ManualPendingDispatchCASTests: XCTestCase {
         let remote = ManualCASRemote(owner: owner, shop: scope.shopID)
         if linkExisting { remote.existingLinkRow = originalRemote }
         let authorization = ManualCASAuthorization()
+        addStoreFixtureCleanup {
+            // Callbacks can capture the whole fixture, including their own provider.
+            remote.beforeResponse = nil
+            remote.beforeSupplierResponse = nil
+            authorization.duringExecute = nil
+            (generatedPriceRemote as? ManualCASGeneratedPrices)?.beforeReturn = nil
+        }
         let adapter = SyncCatalogPushAdapter(context: ModelContext(container),
             manualPushService: SupabaseManualPushService(remote: remote),
             generatedPriceRemote: generatedPriceRemote, defaults: local.defaults)

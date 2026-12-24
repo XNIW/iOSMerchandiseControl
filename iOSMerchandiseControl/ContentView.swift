@@ -138,7 +138,6 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var supabaseAuthViewModel: SupabaseAuthViewModel
     @EnvironmentObject private var syncStoreGenerationController: SyncStoreGenerationController
-    @EnvironmentObject private var productImageStore: ProductImageStore
     @Environment(\.localRootPresentationState) private var localPresentation
     @Environment(\.localModelGenerationIsCurrent) private var modelGenerationIsCurrent
     @StateObject private var excelSession: ExcelSessionViewModel
@@ -158,14 +157,10 @@ struct ContentView: View {
         nonmutating set {
             #if DEBUG
             let observedPresentation = syncStoreGenerationController.presentationID
-            let observedRequest = Task146T19TabObservation.bindingRequested(from: selectedTab, to: newValue,
-                presentationID: observedPresentation)
             let t18Fixture = Task144LocalAvailabilityRootFixture.current
             t18Fixture?.recordT18TabTransition("requested", tab: newValue,
                 currentTab: selectedTab, presentationID: observedPresentation)
             defer {
-                Task146T19TabObservation.bindingAssignmentReturned(request: observedRequest,
-                    tab: newValue, presentationID: observedPresentation)
                 t18Fixture?.recordT18TabTransition("setter-returned", tab: newValue,
                     currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
             }
@@ -182,15 +177,7 @@ struct ContentView: View {
     }
     private var selectedTabBinding: Binding<Int> {
         Binding(get: {
-            let value = selectedTab
-            #if DEBUG
-            if Task146T19TabObservation.enabled {
-                Task146T19TabObservation.bindingValueRead(value,
-                    presentationID: syncStoreGenerationController.presentationID,
-                    mountedPresentationID: mountedPresentationID)
-            }
-            #endif
-            return value
+            selectedTab
         }, set: { selectedTab = $0 })
     }
     @State private var mountedPresentationID: String?
@@ -323,16 +310,15 @@ struct ContentView: View {
         .accessibilityHidden(true)
         }
         .background(LocalAuthorizationRevisionObservation(state: localAuthorizationRevisionState))
-        .accountSyncDecisionDialog(
+        .modifier(RecoveryDecisionDialog(
             isPresented: $isCorruptJournalReviewPresented,
-            decision: Self.interruptedRecoveryDecision,
-            isCloudReplacementEnabled: isCorruptJournalReplacementEnabled,
-            onChoose: { choice in
+            canReview: isCorruptJournalReplacementEnabled,
+            onChoose: { choice, images in
                 if case .discardLocalAndBind = choice, let orchestrator = scopedSyncOrchestrator {
-                    beginCorruptJournalReplacement(using: orchestrator)
+                    beginCorruptJournalReplacement(using: orchestrator, productImageStore: images)
                 } else { isCorruptJournalReviewPresented = false }
             }
-        )
+        ))
         .alert(L("options.accountDecision.error.title"), isPresented: Binding(
             get: { corruptJournalReplacementError != nil },
             set: { if !$0 { corruptJournalReplacementError = nil } }
@@ -369,8 +355,6 @@ struct ContentView: View {
         .onChange(of: syncStoreGenerationController.presentationID) { _, _ in restoreLocalPresentation() }
         .onChange(of: selectedTab) { _, value in
             #if DEBUG
-            Task146T19TabObservation.publicationObserved(tab: value,
-                presentationID: syncStoreGenerationController.presentationID)
             Task144LocalAvailabilityRootFixture.current?.recordT18TabTransition("published", tab: value,
                 currentTab: selectedTab, presentationID: syncStoreGenerationController.presentationID)
             #endif
@@ -505,7 +489,25 @@ struct ContentView: View {
         )
     }
 
-    private var isCorruptJournalReplacementEnabled: Bool {
+    // Image progress changes the replacement button's availability, but
+    // must not rebuild the tabs and runtime host on every thumbnail update.
+    private struct RecoveryDecisionDialog: ViewModifier {
+        @EnvironmentObject private var images: ProductImageStore
+        @Binding var isPresented: Bool
+        let canReview: @MainActor (ProductImageStore) -> Bool
+        let onChoose: @MainActor (AccountSyncUserChoice, ProductImageStore) -> Void
+
+        func body(content: Content) -> some View {
+            content.accountSyncDecisionDialog(
+                isPresented: $isPresented,
+                decision: ContentView.interruptedRecoveryDecision,
+                isCloudReplacementEnabled: canReview(images),
+                onChoose: { onChoose($0, images) }
+            )
+        }
+    }
+
+    private func isCorruptJournalReplacementEnabled(_ productImageStore: ProductImageStore) -> Bool {
         isCorruptJournalReviewPresented
             && corruptJournalReplacementPreflight != nil
             && corruptJournalReplacementTask == nil
@@ -513,7 +515,7 @@ struct ContentView: View {
             && productImageStore.canBeginAccountStoreReplacement
     }
 
-    private func beginCorruptJournalReplacement(using runtime: SyncOrchestrator) {
+    private func beginCorruptJournalReplacement(using runtime: SyncOrchestrator, productImageStore: ProductImageStore) {
         isCorruptJournalReviewPresented = false
         guard corruptJournalReplacementTask == nil,
               let initialPreflight = corruptJournalReplacementPreflight,
@@ -639,32 +641,6 @@ struct ContentView: View {
         .onChange(of: selectedTab, initial: true) { _, tab in
             if !openedTabs.contains(tab) { openedTabs.insert(tab) }
         }
-        #if DEBUG
-        .background {
-            if Task146T19TabObservation.enabled {
-                let tab = selectedTab
-                let presentation = syncStoreGenerationController.presentationID
-                let request = Task146T19TabObservation.requestOrdinal
-                ZStack {
-                    Task145PerformanceRenderBoundary(event: "t19-native-tab-selection", qualifies: true,
-                        facts: "\(request):\(tab):\(presentation)",
-                        validateNative: { view in
-                            Task146T19TabObservation.nativeQualifies(view, tab: tab,
-                                request: request, presentationID: presentation)
-                        }, onNativeRendered: { view in
-                            Task146T19TabObservation.nativeCommitted(view, tab: tab,
-                                request: request, presentationID: presentation)
-                        }, onNativeObservationEnded: { _, reason in
-                            Task146T19TabObservation.nativeObservationEnded(reason,
-                                tab: tab, request: request, presentationID: presentation)
-                        })
-                    Task145PerformanceReadback(identifier: "task146.t19.tab-observation",
-                        readValue: { Task146T19TabObservation.readback() })
-                        .frame(width: 1, height: 1)
-                }.allowsHitTesting(false)
-            }
-        }
-        #endif
         .task145PerformanceRender("tabsRender")
     }
 
@@ -685,6 +661,40 @@ struct ContentView: View {
         })
     }
 
+    // Un aggiornamento del banner o dell'host di sincronizzazione non
+    // cambia necessariamente gli ingressi della destinazione. Ogni nuova
+    // revisione dell'autorità deve comunque attraversare il confine.
+    private struct DatabaseDestination: View, Equatable {
+        let preparing: Bool
+        let retained: Bool
+        let controller: SyncStoreGenerationController
+        let shop: ShopContextStore
+        // Retain the gate for this view's lifetime. Equality reads only the
+        // immutable identity captured on the main actor during construction.
+        private let access: LocalBusinessAccessGate
+        private let accessID: ObjectIdentifier
+
+        init(preparing: Bool, retained: Bool, controller: SyncStoreGenerationController,
+             shop: ShopContextStore, access: LocalBusinessAccessGate) {
+            self.preparing = preparing
+            self.retained = retained
+            self.controller = controller
+            self.shop = shop
+            self.access = access
+            self.accessID = ObjectIdentifier(access)
+        }
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.preparing == rhs.preparing && lhs.retained == rhs.retained
+                && lhs.controller === rhs.controller && lhs.shop === rhs.shop && lhs.accessID == rhs.accessID
+        }
+
+        var body: some View {
+            DatabaseView(isFirstSnapshotPreparing: preparing, hasRetainedEditor: retained,
+                generationController: controller, shopContextStore: shop)
+        }
+    }
+
     private func databaseTab(shown: Bool, catalogAvailable: Bool, presentationID: String,
                              syncOrchestrator: SyncOrchestrator?) -> AnyView {
         guard shown else { return AnyView(Color.clear) }
@@ -697,9 +707,11 @@ struct ContentView: View {
                 let _ = Task144RootObservation.recordCachedCatalogPhase("database-navigation-content")
                 #endif
                 if catalogAvailable {
-                    DatabaseView(isFirstSnapshotPreparing: syncStoreGenerationController.permitsScopedEmptyRoot(
+                    DatabaseDestination(preparing: syncStoreGenerationController.permitsScopedEmptyRoot(
                         ownerUserID: supabaseAuthViewModel.localMutationOwnerUserID),
-                        hasRetainedEditor: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true)
+                        retained: localPresentation?.hasRetainedEditor(presentationID: presentationID) == true,
+                        controller: syncStoreGenerationController, shop: shopContextStore, access: localBusinessAccess)
+                        .equatable()
                 } else {
                     businessPrivacyGate(syncOrchestrator: syncOrchestrator)
                         .navigationTitle(L("tab.database"))
@@ -885,11 +897,23 @@ private struct AppSyncRootHost<Content: View>: View {
         #endif
     }
 
-    var body: some View {
-        let rootBannerState = syncOrchestrator.rootPresentationState
-        let showsRootBanner = syncOrchestrator.shouldShowRootBanner(rootBannerState, selectedTab: selectedTab)
+    // Un solo aggiornamento SwiftUI può cambiare sia utente sia accesso.
+    // L'autorità viene verificata di nuovo quando si gestisce l'evento.
+    private struct AuthenticationChange: Equatable {
+        let userID: UUID?
+        let isSignedIn: Bool
+    }
 
-        let published = showsRootBanner && significantWorkVisible ? rootBannerState : .hidden
+    private var publishedPresentation: SyncRootPresentationState {
+        // Resolving the current phase validates the persisted sync receipt.
+        // No banner can be shown until this invocation becomes visible.
+        guard significantWorkVisible else { return .hidden }
+        let state = syncOrchestrator.rootPresentationState
+        return syncOrchestrator.shouldShowRootBanner(state, selectedTab: selectedTab) ? state : .hidden
+    }
+
+    var body: some View {
+        let published = publishedPresentation
         content(syncOrchestrator)
             #if DEBUG
             .background {
@@ -915,7 +939,7 @@ private struct AppSyncRootHost<Content: View>: View {
                 #endif
                 await refreshShopContextAndResumeSync()
                 #if DEBUG
-                Task144LocalAvailabilityRootFixture.current?.startIfNeeded()
+                Task144LocalAvailabilityRootFixture.current?.rootBootstrapCompleted(generation: t10PresentationGenerationID)
                 #endif
             }
             .onChange(of: scenePhase) { _, phase in
@@ -937,13 +961,8 @@ private struct AppSyncRootHost<Content: View>: View {
             .onChange(of: authViewModel.canSignIn) { _, _ in
                 syncOrchestrator.handleAuthPresentationChanged()
             }
-            .onChange(of: authViewModel.sessionInfo?.userID) { _, _ in
-                Task { @MainActor in
-                    await refreshShopContextAndResumeSync()
-                }
-                syncOrchestrator.handleAuthPresentationChanged()
-            }
-            .onChange(of: authViewModel.isSignedIn) { _, _ in
+            .onChange(of: AuthenticationChange(userID: authViewModel.sessionInfo?.userID,
+                isSignedIn: authViewModel.isSignedIn)) { _, _ in
                 Task { @MainActor in
                     await refreshShopContextAndResumeSync()
                 }
@@ -953,6 +972,9 @@ private struct AppSyncRootHost<Content: View>: View {
                 // Revoke the previous callback's authority synchronously.
                 // A suspended heartbeat must not invalidate a fresh run later.
                 syncOrchestrator.handleShopContextChanged()
+                #if DEBUG
+                Task144LocalAvailabilityRootFixture.current?.rootAppliedShopContext(context)
+                #endif
                 Task { @MainActor in
                     #if DEBUG
                     let heldPreviousHeartbeat = await Task144LocalAvailabilityRootFixture.current?.awaitControlledShopHeartbeatForOrderingProof() ?? false

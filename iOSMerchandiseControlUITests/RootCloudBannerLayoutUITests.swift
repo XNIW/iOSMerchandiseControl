@@ -102,7 +102,13 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
         // A scoped failed outcome is retained in its relevant surface. We do not
         // generalize the ordinary no-flight case to "every error is silent".
         let attention = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Automatic sync needs attention")).firstMatch
-        let diagnostics = app.buttons["Diagnostics"]
+        // Retry, Check again and Diagnostics inherit the same identifier.
+        // Resolve the current button by both fields after every native scroll.
+        func diagnosticsButton(_ label: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@",
+                "options.sync-business-summary", label)).element
+        }
+        var diagnostics: XCUIElement { diagnosticsButton("Diagnostics") }
         let deadline = ProcessInfo.processInfo.systemUptime + 15
         var attentionWasReachable = false
         for drag in 0...5 {
@@ -120,24 +126,29 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
             // The cloud card is the first section. A missing title seeks back
             // toward it; after actually seeing it, seek down for Diagnostics.
             var fingerDown = !attentionWasReachable
+            let center = (top + bottom) / 2
+            var travel = bottom - top - 2
             if target.exists {
                 let targetFrame = target.frame
                 if targetFrame.width > 0 && targetFrame.height > 0
                     && [targetFrame.minX, targetFrame.minY, targetFrame.width, targetFrame.height].allSatisfy({ $0.isFinite }) {
                     if targetFrame.minY < top { fingerDown = true }
                     else if targetFrame.maxY > bottom { fingerDown = false }
+                    travel = min(travel, max(160, abs(targetFrame.midY - center)))
                 }
             }
             guard ProcessInfo.processInfo.systemUptime < deadline else { break }
-            let halfTravel = min(CGFloat(160), bottom - top - 2) / 2
-            let center = (top + bottom) / 2
+            // End the drag at rest. A fling can still be decelerating
+            // when Diagnostics first reports a hittable center, consuming
+            // the next tap even at the correct point.
+            let halfTravel = travel / 2
             let offset = fingerDown ? -halfTravel : halfTravel
             let origin = app.coordinate(withNormalizedOffset: .zero)
             let start = origin.withOffset(CGVector(dx: viewport.midX - snapshot.frame.minX,
                 dy: center + offset - snapshot.frame.minY))
             let end = origin.withOffset(CGVector(dx: viewport.midX - snapshot.frame.minX,
                 dy: center - offset - snapshot.frame.minY))
-            start.press(forDuration: 0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+            start.press(forDuration: 0, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.2)
         }
         try requirePresentation(attentionWasReachable && diagnostics.isHittable,
             "scoped-error-and-diagnostics-reachable-in-Options")
@@ -157,7 +168,7 @@ final class RootCloudBannerLayoutUITests: XCTestCase {
             "native-diagnostics-button-center-within-Options")
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
             dx: tapPoint.x - diagnosticsSnapshot.frame.minX, dy: tapPoint.y - diagnosticsSnapshot.frame.minY)).tap()
-        try requirePresentation(app.buttons["Hide diagnostics"].waitForExistence(timeout: 5), "real-diagnostics-action-opens")
+        try requirePresentation(diagnosticsButton("Hide diagnostics").waitForExistence(timeout: 5), "real-diagnostics-action-opens")
         let after = try observePresentation()
         try requirePresentation(finalPresentationIsQualified(after: after, before: before),
             "same-presentation-no-invented-owner-no-release")

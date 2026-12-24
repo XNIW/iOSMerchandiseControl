@@ -93,6 +93,47 @@ class CoverageReceiptTests(unittest.TestCase):
             exit_code = CI['aggregate'](self.root)
         return exit_code, json.loads((self.root / 'aggregate.json').read_text())
 
+    def test_fast_profile_preserves_unit_target_and_only_active_smoke(self):
+        manifest = CI['load_manifest']()
+        unit = CI['selected_shard'](manifest, 'unit-target')
+        fast = CI['selected_shard'](manifest, 'fast')
+        self.assertEqual(fast['expected'], unit['expected'] + [CI['FAST_SMOKE']])
+        self.assertEqual(fast['onlyTesting'], ['iOSMerchandiseControlTests', CI['FAST_SMOKE']])
+        self.assertFalse(CI['shard_selection'](manifest, fast)['deferredIds'])
+        manifest['allowedOptInSkips'].append(CI['FAST_SMOKE'])
+        with self.assertRaises(AssertionError):
+            CI['selected_shard'](manifest, 'fast')
+
+    def test_fast_profile_rejects_missing_smoke_wrong_scope_and_missing_release(self):
+        self.settings['IOS_CI_PROFILE'] = 'fast'
+        unit = 'iOSMerchandiseControlTests/ExampleTests/testUnit'
+        smoke = CI['FAST_SMOKE']
+        CI['write'](self.manifest, {
+            'allowedOptInSkips': [],
+            'shards': [dict(id='unit-target', expected=[unit], onlyTesting=['iOSMerchandiseControlTests']),
+                       dict(id='ui-core', expected=[smoke, SHARDS['ui-core']], onlyTesting=[smoke, SHARDS['ui-core']])],
+        })
+        steps = STEPS + [dict(name=name, status='completed', conclusion='success') for name in (
+            'Build Debug', 'Verify shared contract hashes', 'Check canonical local device helpers',
+            'Analyze', 'Secret scan', 'Build Release')]
+        with mock.patch.dict(SHARDS, fast=unit):
+            for scope, missing, release, expected in [('FAST_PR_MAIN', False, True, 0),
+                                                      ('FAST_PR_MAIN', True, True, 1),
+                                                      ('FULL_SHARD', False, True, 1),
+                                                      ('FOCUSED_NOT_FINAL', False, True, 1),
+                                                      ('FAST_PR_MAIN', False, False, 1)]:
+                cases = [unit] if missing else [unit, smoke]
+                self.write_receipt('fast', coverageScope=scope, activeExpected=[unit, smoke],
+                                   selectedOnlyTesting=['iOSMerchandiseControlTests', smoke],
+                                   cases=dict.fromkeys(cases, 'Passed'), expectedTotal=2, observedTotal=len(cases),
+                                   counts={'Passed': len(cases)}, observedCounts={'Passed': len(cases)})
+                exit_code, report = self.evaluate([job('fast', steps=steps if release else steps[:-1])])
+                self.assertEqual(exit_code, expected, report['errors'])
+                self.assertEqual(report['outsideProfile'], 1)
+                self.assertEqual(report['profile'], 'fast')
+                self.assertNotIn(SHARDS['ui-core'], report['cases'])
+
+
     def test_consumes_only_proven_receipts_and_preserves_allowed_skip_reason(self):
         reason = 'Requires explicit test environment admission.'
         self.write_receipt('ui-core', result='Skipped', skipReasons={SHARDS['ui-core']: reason})

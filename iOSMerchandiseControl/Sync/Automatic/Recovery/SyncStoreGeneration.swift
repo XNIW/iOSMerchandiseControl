@@ -6,6 +6,75 @@ import SwiftData
 import Darwin
 #endif
 
+/// Different repositories can reopen a root while the previous SwiftData
+/// stack is still alive. Serialize only admission to open and cleanup. SQLite
+/// initialization and all ordinary reads and writes stay outside this lock.
+private nonisolated final class GenerationStoreFiles: @unchecked Sendable {
+    static let shared = GenerationStoreFiles()
+    private struct Owner {
+        let path: String
+        weak var container: ModelContainer?
+    }
+    private let lock = NSLock()
+    private var opening = [String: Int]()
+    private var owners: [Owner] = []
+
+    func open(at url: URL, make: () throws -> ModelContainer) rethrows -> ModelContainer {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        lock.withLock { opening[path, default: 0] += 1 }
+        var result: ModelContainer?
+        defer {
+            lock.withLock {
+                if let count = opening[path], count > 1 { opening[path] = count - 1 }
+                else { opening.removeValue(forKey: path) }
+                owners.removeAll { $0.container == nil }
+                if let result { owners.append(Owner(path: path, container: result)) }
+            }
+        }
+        let container = try make()
+        result = container
+        return container
+    }
+
+    /// Keep a family intact if a container still owns it or SQLite has not
+    /// closed all descriptors yet. An inconclusive check defers cleanup too.
+    func removeIfClosed(at url: URL, remove: () -> Void) {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        lock.withLock {
+            guard opening[path] == nil,
+                  !owners.contains(where: { $0.path == path && $0.container != nil }),
+                  Self.descriptorsClosed(path) else { return }
+            remove()
+        }
+    }
+
+    private static func descriptorsClosed(_ path: String) -> Bool {
+        var family: [stat] = []
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            var info = stat()
+            if Darwin.lstat(path + suffix, &info) == 0 {
+                guard info.st_mode & S_IFMT == S_IFREG else { return false }
+                family.append(info)
+            } else if errno != ENOENT { return false }
+        }
+        if family.isEmpty { return true }
+        var limit = rlimit()
+        guard Darwin.getrlimit(RLIMIT_NOFILE, &limit) == 0,
+              limit.rlim_cur > 0, limit.rlim_cur <= 65_536 else { return false }
+        for fd in 0..<Int32(limit.rlim_cur) {
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0 else {
+                if errno == EBADF { continue }
+                return false
+            }
+            if family.contains(where: { $0.st_dev == info.st_dev && $0.st_ino == info.st_ino }) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 nonisolated enum SyncStoreSchema {
     static var schema: Schema {
         Schema([
@@ -43,7 +112,9 @@ nonisolated enum SyncStoreSchema {
             allowsSave: true,
             cloudKitDatabase: .none
         )
-        return try ModelContainer(for: schema, configurations: [configuration])
+        return try GenerationStoreFiles.shared.open(at: storeURL) {
+            try ModelContainer(for: schema, configurations: [configuration])
+        }
     }
 
     static func makeInMemoryContainer() throws -> ModelContainer {
@@ -1478,7 +1549,9 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
             let generation = UUID(uuidString: directory.lastPathComponent)
             guard generation != activeGenerationID, generation != resumableGeneration else { continue }
             deletionAttempts += 1
-            try? fileManager.removeItem(at: directory)
+            GenerationStoreFiles.shared.removeIfClosed(at: directory.appendingPathComponent("store.store")) {
+                try? fileManager.removeItem(at: directory)
+            }
         }
     }
 
@@ -1493,8 +1566,10 @@ nonisolated final class SyncStoreGenerationRepository: @unchecked Sendable {
             URL(fileURLWithPath: legacyDefaultStoreURL.path + "-shm"),
             URL(fileURLWithPath: legacyDefaultStoreURL.path + "-wal")
         ]
-        for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
-            try? fileManager.removeItem(at: candidate)
+        GenerationStoreFiles.shared.removeIfClosed(at: legacyDefaultStoreURL) {
+            for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
+                try? fileManager.removeItem(at: candidate)
+            }
         }
     }
 
@@ -1786,6 +1861,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
     @Published private(set) var active: SyncStoreActiveGeneration
     @Published private(set) var loadFailureCode: String?
     @Published private(set) var localBodyQualificationRevision = 0
+
+    // Only the foreground session can attest a live local identity. Neither a
+    // stored owner ID nor a provisional read publication is a writer grant.
+    var authenticatedLocalOwner: (@MainActor () -> UUID?)?
     private(set) var sameScopeRecoveryHostPublication: SyncSameScopeRecoveryHostPublication?
     private let repository: SyncStoreGenerationRepository?
     private let defaults: UserDefaults
@@ -2027,7 +2106,18 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         return withdrewProof
     }
 
-    isolated deinit { cachedReadPublication?.revoke() }
+    #if DEBUG
+    /// Test fixtures can outlive a controller after a real reopen. Preserve
+    /// only the worker handles still outstanding at its deinitialization.
+    var onQualificationReleaseForTesting: (@MainActor (Task<Bool, Never>?, Task<Void, Never>?) -> Void)?
+    #endif
+
+    isolated deinit {
+        cachedReadPublication?.revoke()
+        #if DEBUG
+        onQualificationReleaseForTesting?(localBodyQualificationTask, durableQualificationRefreshTask)
+        #endif
+    }
 
     private func finishManifestQualification(_ identity: UUID, published: Bool, cancelled: Bool) {
         guard manifestQualificationID == identity else { return }
@@ -2159,7 +2249,11 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
         let expectedBinding = bindingStore.currentBinding
         let expectedJournal = bindingStore.pendingRecoveryJournal
         let expectedPendingJournal = bindingStore.hasPendingReplacementJournal
-        let expectedShop = SelectedShopStore(defaults: defaults).selectedShop(accountHash: manifest.accountHash)
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        let expectedShop = selectedStore.selectedShop(accountHash: manifest.accountHash)
+        let selectionStamp = selectedStore.readSelectionStamp(accountHash: manifest.accountHash)
+        let authorizationRevision = selectedStore.localAuthorizationRevision
+        let liveOwner = authenticatedLocalOwner?()
         let device = try? DeviceInstallIDStore(defaults: defaults).requireDeviceInstallID()
         let identity = UUID()
         manifestQualificationID = identity
@@ -2291,6 +2385,17 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                             let storeURL = try repository.storeURLForLocalBodyReadback(manifest)
                             var pending: Set<Task126LocalReadDomain> = [.catalog, .sessions, .priceHistory]
                             var rejected: Set<Task126LocalReadDomain> = []
+                            // La lettura usa un ModelContext indipendente e il registro in sola lettura.
+                            // La prova dei prezzi si pubblica solo dopo catalogo e sessioni, con gli
+                            // stessi vincoli di generazione e autorizzazione. Il figlio termina qui
+                            // anche in caso di annullamento della verifica o di rifiuto del catalogo.
+                            async let priceRead: Void = {
+                                if earlyMemoPublicationAllowed {
+                                    try Task.checkCancellation()
+                                    try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
+                                        storeURL: storeURL, domain: .priceHistory)
+                                }
+                            }()
                             while !pending.isEmpty {
                                 try Task.checkCancellation()
                                 let preferred = await MainActor.run { [weak self] in self?.preferredLocalReadDomain ?? .catalog }
@@ -2302,13 +2407,18 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                 else if pending.contains(.sessions) { domain = .sessions }
                                 else { domain = .priceHistory }
                                 pending.remove(domain)
-                                if domain == .priceHistory, rejected.contains(.catalog) { continue }
+                                if domain == .priceHistory, rejected.contains(.catalog), !earlyMemoPublicationAllowed { continue }
                                 #if DEBUG
                                 try await self?.localBodyQualificationBeforeDomainForTesting?(domain)
                                 #endif
                                 do {
-                                    try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
-                                        storeURL: storeURL, domain: domain)
+                                    if domain == .priceHistory && earlyMemoPublicationAllowed {
+                                        try await priceRead
+                                        if rejected.contains(.catalog) { continue }
+                                    } else {
+                                        try LocalCatalogBodyProofStore.validate(container: container, manifest: manifest,
+                                            storeURL: storeURL, domain: domain)
+                                    }
                                 } catch SyncStoreGenerationError.activationReadBackFailed {
                                     rejected.insert(domain)
                                     continue
@@ -2490,6 +2600,10 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                     Task144RootObservation.recordCachedCatalogPhase("publication-authority-entry")
                     var mainProbe = B2QualificationTimingProbe("main-publication", active: readback.reuseToken != nil)
                     #endif
+                    // Read the SDK outside the store lock. This MainActor turn
+                    // does not suspend before checking the durable authority.
+                    let sameLocalSession = liveOwner != nil && liveOwner == ownerUserID
+                        && self.authenticatedLocalOwner?() == liveOwner
                     published = LocalCatalogPhysicalProofStore.withLatestBinding(readback.reuseToken) {
                         #if DEBUG
                         mainProbe.mark("protected-binding-ready")
@@ -2560,7 +2674,17 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                                   observeAuthority(journal.replacement.storeIdentity == manifest.storeIdentity, "journal-store-mismatch"),
                                   observeAuthority(journal.deviceIdentityHash == manifest.deviceIdentityHash, "journal-device-manifest-mismatch") else { return false }
                         }
-                        guard observeAuthority(selectedStore.isResolutionReady(accountHash: manifest.accountHash), "resolution-unready") else {
+                        // Discovery fences cloud work, including replay. A fully
+                        // validated local body can still serve the same signed-in
+                        // writer while discovery is unavailable. Revalidate the
+                        // selection even across a switch away and back. Never
+                        // set resolutionReady or renew a captured automatic scope.
+                        let localOnly = sameLocalSession && !expectedPendingJournal
+                            && currentShop.canWrite
+                            && selectedStore.readSelectionStamp(accountHash: manifest.accountHash) == selectionStamp
+                            && selectedStore.localAuthorizationRevision == authorizationRevision
+                        guard observeAuthority(selectedStore.isResolutionReady(accountHash: manifest.accountHash)
+                            || localOnly, "resolution-unready") else {
                             canPublishCachedReads = readback.reuseToken != nil && ownerUserID != nil
                             return false
                         }
@@ -2574,8 +2698,8 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         mainProbe.mark("body-proof-return")
                         #endif
                         // The exact local archive can serve reads during shop
-                        // discovery. The full proof and writers still require
-                        // a resolved shop. Recheck the current lease and fence.
+                        // discovery even without full local write authority.
+                        // Recheck the current lease and fence.
                         if canPublishCachedReads {
                             for domain in [Task126LocalReadDomain.catalog, .sessions, .priceHistory] {
                                 if Task126OwnerStoreGate.acceptCurrentLocalReadProof(container: container, domain: domain,
@@ -3339,6 +3463,20 @@ nonisolated struct SameScopeRecoveryActiveWorkSnapshot: Sendable, Equatable {
 }
 
 nonisolated enum SameScopeRecoveryActiveWorkInspector {
+    // Escludi solo gli stati terminali noti. Anche gli stati sconosciuti di altri
+    // negozi devono arrivare alla validazione.
+    private static func pendingDescriptor() -> FetchDescriptor<LocalPendingChange> {
+        FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
+            $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"
+        })
+    }
+
+    private static func historyDescriptor() -> FetchDescriptor<HistoryEntry> {
+        FetchDescriptor<HistoryEntry>(predicate: #Predicate {
+            $0.remotePayloadFingerprint == nil || $0.localChangeRevision > $0.lastSyncedLocalRevision
+        })
+    }
+
     /// Bounded materialization for synchronous continuation admission/readback.
     /// Unknown or foreign active work is deliberately rejected as well. SQL
     /// may still scan retained rows; this does not claim constant query cost.
@@ -3347,9 +3485,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         context.autosaveEnabled = false
         guard try ManualPendingAtomicRequestStore.protectedChangeIDs(context: context).isEmpty else { return false }
         let resolved = try LocalCatalogConflictResolutionStore.resolvedChangeIDs(context: context)
-        var pending = FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
-            $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"
-        })
+        var pending = pendingDescriptor()
         pending.fetchLimit = resolved.count + 1
         guard try context.fetch(pending).allSatisfy({ resolved.contains($0.changeID) }) else { return false }
         let terminalOutboxStatuses: [String] = [
@@ -3362,9 +3498,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         )
         outbox.fetchLimit = 1
         guard try context.fetch(outbox).isEmpty else { return false }
-        var history = FetchDescriptor<HistoryEntry>(predicate: #Predicate {
-            $0.remotePayloadFingerprint == nil || $0.localChangeRevision > $0.lastSyncedLocalRevision
-        })
+        var history = historyDescriptor()
         history.fetchLimit = 1
         return try context.fetch(history).isEmpty
     }
@@ -3381,7 +3515,7 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
         let manualRequests = try ManualPendingAtomicRequestStore.blockingChangeIDs(context: context, scope: scope)
         var activePending = manualRequests.isEmpty ? 0 : 1
 
-        for change in try context.fetch(FetchDescriptor<LocalPendingChange>()) {
+        for change in try context.fetch(pendingDescriptor()) {
             guard let status = LocalPendingChangeStatus(rawValue: change.statusRaw) else {
                 throw SyncStoreGenerationError.activationReadBackFailed
             }
@@ -3394,18 +3528,16 @@ nonisolated enum SameScopeRecoveryActiveWorkInspector {
             activePending += 1
         }
 
-        let scopedSnapshot = try LocalPendingChangeSnapshotProvider(context: context)
-            .loadSnapshot(
+        // Il ciclo conta già tutte le modifiche attive, inclusi i limiti di importazione.
+        // Solo la cronologia modificata può aggiungere lavoro senza una riga pendente.
+        let shopID = UUID(uuidString: expectedStore)
+        if try context.fetch(historyDescriptor()).contains(where: { entry in
+            entry.isCompatibleWithHistoryScope(
                 ownerUserID: scope.ownerUserID,
+                selectedShopID: shopID,
                 storeIdentity: scope.storeIdentity
             )
-        if scopedSnapshot.pendingCatalogChangeCount > 0
-            || scopedSnapshot.pendingProductPriceChangeCount > 0
-            || scopedSnapshot.pendingHistorySessionChangeCount > 0
-            || scopedSnapshot.blockedCount > 0
-            || scopedSnapshot.staleBaselineCount > 0
-            || scopedSnapshot.sentCount > 0
-            || scopedSnapshot.isCapped {
+        }) {
             activePending = max(activePending, 1)
         }
 

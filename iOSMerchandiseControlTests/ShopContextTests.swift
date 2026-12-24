@@ -419,6 +419,13 @@ final class ShopContextTests: XCTestCase {
         XCTAssertEqual(shops.count, 1)
         XCTAssertEqual(shops.first?.shopID, shopID)
         XCTAssertEqual(shops.first?.name, "TASK068E REHEARSAL")
+        XCTAssertEqual(shops.first?.role, "shop_owner")
+        for role in ["shop_manager", "viewer", "unknown"] {
+            let alternative = String(decoding: payload, as: UTF8.self)
+                .replacingOccurrences(of: "shop_owner", with: role)
+            let decoded = try MobileLinkedShopRPCDecoder.decode(Data(alternative.utf8))
+            XCTAssertEqual(decoded.first?.role, role)
+        }
         XCTAssertTrue(shops.first?.isValidSelection == true)
     }
 
@@ -673,6 +680,49 @@ final class ShopContextTests: XCTestCase {
         )
         XCTAssertEqual(contextStore.context.selectedShop?.shopID, shopB.shopID)
         XCTAssertNotEqual(contextStore.context.selectedShop?.shopID, shopA.shopID)
+    }
+
+    @MainActor
+    func testUnresolvedSelectionCannotOverridePermissionRefusalOrCrossAccounts() async throws {
+        let ownerUserID = UUID()
+        let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
+        let shopA = linkedShop(id: UUID(), name: "Shop A")
+        let shopB = linkedShop(id: UUID(), name: "Shop B")
+        let defaults = makeDefaults()
+        let selectedStore = SelectedShopStore(defaults: defaults)
+        XCTAssertTrue(selectedStore.save(
+            SelectedShop(linkedShop: shopA, selectedAt: Date(timeIntervalSince1970: 1)),
+            accountHash: accountHash
+        ))
+        let fetcher = DeferredLinkedShopFetcher()
+        let contextStore = ShopContextStore(
+            fetcher: fetcher,
+            selectedStore: selectedStore,
+            accountBindingStore: AccountBindingStore(defaults: defaults)
+        )
+
+        let initialRefresh = Task { await contextStore.refresh(ownerUserID: ownerUserID) }
+        try await fetcher.waitForCallCount(1)
+        fetcher.resume(call: 0, shops: [shopA, shopB])
+        await initialRefresh.value
+
+        contextStore.selectShop(shopB.shopID, ownerUserID: UUID())
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash)?.shopID, shopA.shopID)
+        let request = Task { await contextStore.refresh(ownerUserID: ownerUserID) }
+        try await fetcher.waitForCallCount(2)
+        contextStore.selectShop(shopB.shopID, ownerUserID: ownerUserID)
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertFalse(contextStore.context.syncAllowed)
+        XCTAssertEqual(selectedStore.selectedShop(accountHash: accountHash)?.shopID, shopA.shopID)
+        fetcher.fail(call: 1, error: SupabaseTransportClientError.permissionDeniedOrRLS(
+            statusCode: 403, code: "42501", message: nil))
+        await request.value
+        contextStore.selectShop(shopA.shopID)
+        contextStore.selectShop(shopB.shopID, ownerUserID: ownerUserID)
+        XCTAssertTrue(contextStore.context.linkedShops.isEmpty)
+        XCTAssertNil(selectedStore.selectedShop(accountHash: accountHash))
+        XCTAssertFalse(selectedStore.isResolutionReady(accountHash: accountHash))
+        XCTAssertFalse(contextStore.context.syncAllowed)
     }
 
     @MainActor

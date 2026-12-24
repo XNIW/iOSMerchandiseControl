@@ -348,6 +348,16 @@ nonisolated final class SelectedShopStore: @unchecked Sendable {
         case "active" where snapshot.canWrite: denied = false
         default: return false // Expiry, refresh and network failure do not revoke local access.
         }
+        return setDeviceDenial(denied, ownerUserID: ownerUserID, shopID: shopID, deviceIdentityHash: deviceIdentityHash)
+    }
+
+    func blockCatalogAccess(owner: UUID, shop: UUID, device: String) {
+        _ = setDeviceDenial(true, ownerUserID: owner, shopID: shop,
+                            deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device))
+    }
+
+    private func setDeviceDenial(_ denied: Bool, ownerUserID: UUID, shopID: UUID,
+                                 deviceIdentityHash: String) -> Bool {
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
         let key = localDeviceDenialKey(accountHash: accountHash, shopID: shopID,
             deviceIdentityHash: deviceIdentityHash)
@@ -524,7 +534,7 @@ nonisolated private struct MobileLinkedShopRPCRow: Decodable, Sendable {
         let name = container.decodeOptionalString(aliases: ["name", "shop_name", "shopName", "display_name"])
             ?? code
             ?? shopID.uuidString.lowercased()
-        let role = container.decodeOptionalString(aliases: ["role", "member_role", "access_role"]) ?? "member"
+        let role = container.decodeOptionalString(aliases: ["role_key", "role", "member_role", "access_role"]) ?? "member"
         let status = container.decodeOptionalString(aliases: ["status", "shop_status", "mapping_state"]) ?? "active"
         let selectable = container.decodeOptionalBool(aliases: ["selectable", "can_select", "canSelect"])
             ?? !["revoked", "suspended", "disabled", "inactive"].contains(status.lowercased())
@@ -620,6 +630,10 @@ final class ShopContextStore: ObservableObject {
     private let accountBindingStore: AccountBindingStore
     private let now: () -> Date
     private var refreshGeneration = 0
+    // A tap on the previous list expresses intent only. Apply it against
+    // fresh membership from the same refresh, never against stale rights.
+    private var resolvingMembership = false
+    private var requestedShopID: UUID?
     private struct TransientDiscoveryRetry {
         let ownerUserID: UUID
         let selection: SelectedShop
@@ -654,6 +668,23 @@ final class ShopContextStore: ObservableObject {
         self.context = .legacy
     }
 
+    /// A preview refusal is authoritative for the dispatched owner, device and selection only.
+    func rejectCatalogAccess(_ scope: CatalogPreview.Scope) {
+        let hash = AccountBindingStore.accountHash(for: scope.owner)
+        guard selectedStore.selectedShop(accountHash: hash)?.shopID == scope.shop,
+              selectedStore.readSelectionStamp(accountHash: hash) == scope.stamp,
+              selectedStore.localAuthorizationRevision == scope.revision,
+              DeviceInstallIDStore().lastKnownDeviceInstallID == scope.device else { return }
+        refreshGeneration &+= 1
+        transientDiscoveryRetry = nil
+        inFlightDiscoveryRetry = nil
+        resolvingMembership = false
+        requestedShopID = nil
+        selectedStore.blockCatalogAccess(owner: scope.owner, shop: scope.shop, device: scope.device)
+        _ = selectedStore.clear(accountHash: hash)
+        context = .blocked(accountHash: hash, message: L("catalog.denied"))
+    }
+
     func refresh(ownerUserID: UUID?) async {
         await refresh(ownerUserID: ownerUserID, retryAdmission: nil)
     }
@@ -663,12 +694,18 @@ final class ShopContextStore: ObservableObject {
         transientDiscoveryRetry = nil
         refreshGeneration &+= 1
         let expectedGeneration = refreshGeneration
+        resolvingMembership = true
+        requestedShopID = nil
         if let previousRetry, retryAdmission != nil {
             inFlightDiscoveryRetry = InFlightDiscoveryRetry(scope: previousRetry, generation: expectedGeneration)
         } else {
             inFlightDiscoveryRetry = nil
         }
         defer {
+            if refreshGeneration == expectedGeneration {
+                resolvingMembership = false
+                requestedShopID = nil
+            }
             if inFlightDiscoveryRetry?.generation == expectedGeneration { inFlightDiscoveryRetry = nil }
         }
         guard let ownerUserID else {
@@ -685,7 +722,7 @@ final class ShopContextStore: ObservableObject {
             accountBindingStore.permitsLocalShopSelection(ownerUserID: ownerUserID, selectedShop: $0) ? $0 : nil
         }
         context = ShopContext(accountHash: accountHash,
-            linkedShops: context.accountHash == accountHash ? context.linkedShops : [],
+            linkedShops: retryAdmission == nil && context.accountHash == accountHash ? context.linkedShops : [],
             selectedShop: localSelection, syncAllowed: false, errorMessage: nil)
 
         // The current retry must still own its original account and local
@@ -717,10 +754,13 @@ final class ShopContextStore: ObservableObject {
                 keepRetryUnresolved()
                 return
             }
+            let requested = requestedShopID.flatMap { id in
+                linkedShops.first { $0.shopID == id && $0.isValidSelection }
+            }.map { SelectedShop(linkedShop: $0, selectedAt: now()) }
             let resolution = ShopContextResolver.resolve(
                 accountHash: accountHash,
                 linkedShops: linkedShops,
-                persistedSelection: persistedSelection,
+                persistedSelection: requested ?? persistedSelection,
                 now: now()
             )
             if retryAdmission != nil, let localSelection {
@@ -788,23 +828,8 @@ final class ShopContextStore: ObservableObject {
                         notBefore: failure.retryAfterUntil, remainingAttempts: Self.maximumDiscoveryAttempts)
                 }
             }
-            if context.accountHash == accountHash {
-                context = ShopContext(
-                    accountHash: accountHash,
-                    linkedShops: context.linkedShops,
-                    selectedShop: restoredSelection,
-                    syncAllowed: false,
-                    errorMessage: error.localizedDescription
-                )
-            } else {
-                context = ShopContext(
-                    accountHash: accountHash,
-                    linkedShops: [],
-                    selectedShop: restoredSelection,
-                    syncAllowed: false,
-                    errorMessage: error.localizedDescription
-                )
-            }
+            context = ShopContext(accountHash: accountHash, linkedShops: [],
+                selectedShop: restoredSelection, syncAllowed: false, errorMessage: error.localizedDescription)
         }
     }
 
@@ -870,21 +895,17 @@ final class ShopContextStore: ObservableObject {
     }
 
     func selectShop(_ shopID: UUID, ownerUserID: UUID?) {
-        guard let ownerUserID,
-              let linkedShop = context.linkedShops.first(where: { $0.shopID == shopID && $0.isValidSelection }) else {
-            return
-        }
-        let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
-        let selected = SelectedShop(linkedShop: linkedShop, selectedAt: now())
-        guard selectedStore.save(selected, accountHash: accountHash) else { return }
-        transientDiscoveryRetry = nil
-        refreshGeneration &+= 1
-        context = ShopContext(accountHash: accountHash, linkedShops: context.linkedShops, selectedShop: selected)
+        guard let ownerUserID, AccountBindingStore.accountHash(for: ownerUserID) == context.accountHash else { return }
+        selectShop(shopID)
     }
 
     func selectShop(_ shopID: UUID) {
         guard let accountHash = context.accountHash,
               let linkedShop = context.linkedShops.first(where: { $0.shopID == shopID && $0.isValidSelection }) else {
+            return
+        }
+        if resolvingMembership {
+            requestedShopID = shopID
             return
         }
         let selected = SelectedShop(linkedShop: linkedShop, selectedAt: now())

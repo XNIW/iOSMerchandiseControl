@@ -100,7 +100,14 @@ final class OptionsSyncSummaryProvider: ObservableObject {
     /// The view checks this at render time, before its change handlers run.
     /// Session refresh is not the authority for otherwise qualified local access.
     func isBusinessSummaryCurrent(context: ModelContext, localOwnerUserID: UUID?) -> Bool {
-        guard isBusinessSummaryAvailable, let publishedBusinessScope else { return false }
+        // Se cambia la generazione, il riepilogo è già superato. Per
+        // mostrarlo restano necessari sia l'intero riscontro del negozio
+        // sia il controllo finale della generazione dopo la lettura.
+        guard isBusinessSummaryAvailable, let publishedBusinessScope,
+              publishedBusinessScope.container == ObjectIdentifier(context.container),
+              publishedBusinessScope.localOwnerUserID == localOwnerUserID,
+              publishedBusinessScope.generation == Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
+        else { return false }
         let actual = businessScope(context: context, localOwnerUserID: localOwnerUserID)
         return actual.permitsLocalAccess && actual == publishedBusinessScope
             && actual.generation == Task126OwnerStoreGate.localBodyProofAdmissionGeneration()
@@ -354,10 +361,6 @@ final class OptionsSyncSummaryProvider: ObservableObject {
     }
 
     private func refreshBusinessSummary(_ request: SummaryRefreshRequest) throws {
-        #if DEBUG
-        let startedAt = Task146T19TabObservation.beginFirstOptionsWork()
-        defer { Task146T19TabObservation.finishFirstOptionsWork("options-summary-read-and-publish", startedAt: startedAt) }
-        #endif
         try requireBusinessRead(request)
         recordBusinessReadForTesting()
         let local = try LocalDatabasePublicSummary.makeReconciliationAware(context: request.context)

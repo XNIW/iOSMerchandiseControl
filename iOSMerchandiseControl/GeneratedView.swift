@@ -125,6 +125,9 @@ struct GeneratedView: View {
 
     /// errori da scanner / aggiunta manuale
     @State private var scanError: String?
+    @State private var catalogScan: CatalogLocalReader.Scan?
+    @State private var scanConfirmation: CatalogLocalReader.Notice?
+    @State private var onlineScan: CatalogLocalReader.Notice?
 
     /// riepilogo di una sincronizzazione andata a buon fine
     @State private var syncSummaryMessage: String?
@@ -146,7 +149,13 @@ struct GeneratedView: View {
     /// Hook per scanner / input barcode
     @State private var productToEdit: Product?
     @State private var productForHistory: Product?
-    @State private var showScanner: Bool = false
+    @State private var cameraScan: CatalogLocalReader.Scan?
+    private var showScanner: Bool { cameraScan != nil }
+
+    private func startCatalogScanner() {
+        catalogScan = nil
+        cameraScan = .init(scope: .init(context, owner: supabaseAuthViewModel.localMutationOwnerUserID))
+    }
     
     @State private var flashRowIndex: Int? = nil
     
@@ -323,9 +332,9 @@ struct GeneratedView: View {
             }
         }
         .onChange(of: showScanner) { _, isShown in
-            guard !isShown else { return }
-
-            reopenPendingRowDetailAfterScannerDismiss()
+            if !isShown {
+                reopenPendingRowDetailAfterScannerDismiss()
+            }
         }
         .id(entry.id)
         .navigationTitle(entryTitle)
@@ -392,7 +401,7 @@ struct GeneratedView: View {
 
             if entry.isManualEntry && autoOpenScanner {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    showScanner = true
+                    startCatalogScanner()
                 }
             }
         }
@@ -407,6 +416,26 @@ struct GeneratedView: View {
                     flushAutosaveNow()
                 }
             }
+        }
+        .alert(L("database.scanner_title"), isPresented: Binding(
+            get: { scanError != nil }, set: { if !$0 { scanError = nil } }
+        )) {
+            Button(L("common.ok"), role: .cancel) { scanError = nil }
+        } message: { Text(scanError ?? "") }
+        .sheet(item: $onlineScan) { notice in
+            CatalogPreviewView(scan: notice, valid: {
+                catalogScan?.id == notice.scan.id && !showManualEntrySheet && allowsEditing
+                    && notice.scan.scope == .init(context, owner: supabaseAuthViewModel.localMutationOwnerUserID)
+                    && localReadIsAllowed(.catalog)
+            }, create: {
+                handleScannedBarcode(notice.code, scan: notice.scan, verified: true)
+            })
+        }
+        .alert(item: $scanConfirmation) { notice in
+            Alert(title: Text(L("database.scanner_title")), message: Text(L(notice.message)),
+                  primaryButton: .default(Text(L("generated.action.add_row"))) {
+                      handleScannedBarcode(notice.code, scan: notice.scan, confirmed: true)
+                  }, secondaryButton: .cancel())
         }
         .alert(alertTitle, isPresented: isAlertPresented) {
             Button(L("common.ok"), role: .cancel) {
@@ -503,16 +532,19 @@ struct GeneratedView: View {
                 )
             }
         }
-        .sheet(isPresented: $showScanner, onDismiss: {
+        .sheet(item: $cameraScan, onDismiss: {
             reopenPendingRowDetailAfterScannerDismiss()
-        }) {
+        }) { scan in
             ScannerView(
                 title: L("scanner.default_title"),
                 fallbackActionTitle: L("scanner.action.enter_manually"),
                 onFallbackRequested: {
-                    guard !reopenRowDetailAfterScan else { return }
-
+                    guard cameraScan?.id == scan.id, !reopenRowDetailAfterScan else { return }
+                    cameraScan = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        guard cameraScan == nil, catalogScan == nil, allowsEditing,
+                              scan.scope == .init(context, owner: supabaseAuthViewModel.localMutationOwnerUserID)
+                        else { return }
                         if entry.isManualEntry {
                             manualEntryEditIndex = nil
                             showManualEntrySheet = true
@@ -522,9 +554,12 @@ struct GeneratedView: View {
                     }
                 }
             ) { code in
+                guard cameraScan?.id == scan.id else { return }
+                cameraScan = nil
+                catalogScan = scan
                 let touchedRow = handleScannedBarcode(
                     code,
-                    incrementExistingRow: !reopenRowDetailAfterScan
+                    incrementExistingRow: !reopenRowDetailAfterScan, scan: scan
                 )
 
                 if reopenRowDetailAfterScan, touchedRow != nil {
@@ -533,8 +568,6 @@ struct GeneratedView: View {
 
                 let shouldReopenDetail = reopenRowDetailAfterScan
                 reopenRowDetailAfterScan = false
-
-                showScanner = false
 
                 if shouldReopenDetail,
                    let touchedRow,
@@ -635,7 +668,9 @@ struct GeneratedView: View {
                         }
                     },
                     onApplyBarcode: { code in
-                        handleScannedBarcode(code)
+                        let request = CatalogLocalReader.Scan(scope: .init(context, owner: supabaseAuthViewModel.localMutationOwnerUserID))
+                        catalogScan = request
+                        handleScannedBarcode(code, scan: request)
                     }
                 )
             }
@@ -1126,7 +1161,7 @@ struct GeneratedView: View {
         rowDetail = nil
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            showScanner = true
+            startCatalogScanner()
         }
     }
 
@@ -1168,7 +1203,7 @@ struct GeneratedView: View {
             // Scanner (primario)
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                showScanner = true
+                startCatalogScanner()
             } label: {
                 Image(systemName: "barcode.viewfinder")
                     .font(.system(size: 22, weight: .semibold))
@@ -1842,7 +1877,13 @@ struct GeneratedView: View {
 
     /// Logica principale di "scan": aggiorna o aggiunge una riga partendo dal barcode.
     @discardableResult
-    private func handleScannedBarcode(_ code: String, incrementExistingRow: Bool = true) -> Int? {
+    private func handleScannedBarcode(_ code: String, incrementExistingRow: Bool = true,
+                                      scan: CatalogLocalReader.Scan, confirmed: Bool = false, verified: Bool = false) -> Int? {
+        func current() -> Bool {
+            catalogScan?.id == scan.id && !showManualEntrySheet && allowsEditing
+                && scan.scope == .init(context, owner: supabaseAuthViewModel.localMutationOwnerUserID) && localWriteIsAllowed()
+        }
+        guard current() else { return nil }
         let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
 
@@ -1873,7 +1914,7 @@ struct GeneratedView: View {
         if let existingIndex = data.indices.dropFirst().first(where: { index in
             let row = data[index]
             guard row.indices.contains(barcodeIndex) else { return false }
-            return row[barcodeIndex].trimmingCharacters(in: .whitespacesAndNewlines) == cleaned
+            return row[barcodeIndex].trimmingCharacters(in: .whitespacesAndNewlines).utf8.elementsEqual(cleaned.utf8)
         }) {
             if incrementExistingRow {
                 
@@ -1950,15 +1991,29 @@ struct GeneratedView: View {
             newRow[idx] = cleaned
         }
 
-        // Cerco il Product nel DB per riempire nome e prezzo
-        var product: Product?
-        do {
-            let descriptor = FetchDescriptor<Product>(
-                predicate: #Predicate { $0.barcode == cleaned }
-            )
-            product = try context.fetch(descriptor).first
-        } catch {
+        let product: Product?
+        switch CatalogLocalReader.lookup(cleaned, in: context, scan: scan,
+                current: { current() && localReadIsAllowed(.catalog) }, canWrite: { localWriteIsAllowed() }) {
+        case .found(let row):
+            product = row
+        case .absentOffline where confirmed:
             product = nil
+        case .absentOffline:
+            scanConfirmation = .init(scan: scan, code: cleaned, message: "catalog.scan.offline", canCreate: true)
+            return nil
+        case .verificationRequired:
+            if verified, localWriteIsAllowed(), Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                modelContainer: context.container, ownerUserID: scan.scope.owner) {
+                product = nil
+            } else {
+                onlineScan = .init(scan: scan, code: cleaned, message: "catalog.scan.verify", canCreate: false)
+                return nil
+            }
+        case .failed:
+            scanError = L("catalog.scan.failed") + " " + cleaned
+            return nil
+        case .superseded:
+            return nil
         }
 
         if let nameIndex = header.firstIndex(of: "productName"),

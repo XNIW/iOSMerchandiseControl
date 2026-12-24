@@ -462,26 +462,37 @@ actor ShopDeviceRegistrationService: ShopDeviceAuthorizationChecking {
             let rpcName = selectedShopID == nil
                 ? "shop_device_status_current_owner"
                 : "shop_device_status_for_shop"
-            let responseData: Data
-            if let selectedShopID {
-                responseData = try await admittedClient
-                    .rpc(
-                        "shop_device_status_for_shop",
-                        params: ShopDeviceStatusForShopRPCParameters(
-                            shopID: selectedShopID,
-                            deviceIdentifier: deviceInstallID
+            let snapshot: ShopDeviceAuthorizationSnapshot
+            do {
+                let responseData: Data
+                if let selectedShopID {
+                    responseData = try await admittedClient
+                        .rpc(
+                            "shop_device_status_for_shop",
+                            params: ShopDeviceStatusForShopRPCParameters(
+                                shopID: selectedShopID,
+                                deviceIdentifier: deviceInstallID
+                            )
                         )
-                    )
-                    .execute()
-                    .data
-            } else {
-                responseData = try await admittedClient
-                    .rpc("shop_device_status_current_owner", params: params)
-                    .execute()
-                    .data
+                        .execute()
+                        .data
+                } else {
+                    responseData = try await admittedClient
+                        .rpc("shop_device_status_current_owner", params: params)
+                        .execute()
+                        .data
+                }
+                let result = try JSONDecoder().decode(ShopDeviceStatusRPCResult.self, from: responseData)
+                snapshot = result.snapshot(checkedAt: now)
+            } catch {
+                // Both forms of the SDK response pass through the same admission
+                // checks as a successful RPC. Expiration never records a denial.
+                guard let status = Self.refusalStatus(error) else { throw error }
+                snapshot = ShopDeviceAuthorizationSnapshot(status: status, code: status,
+                    canWrite: false, serverTime: nil, lastSeenAt: lastStatusSnapshot?.lastSeenAt,
+                    reasonCode: status, recommendedAction: status == "blocked" ? "check_device_status" : "sign_in",
+                    checkedAt: now)
             }
-            let result = try JSONDecoder().decode(ShopDeviceStatusRPCResult.self, from: responseData)
-            let snapshot = result.snapshot(checkedAt: now)
             // A late callback from another account/shop/install cannot grant
             // or revoke the current local scope. Every status entry point,
             // including heartbeat and polling, shares this durable callback.
@@ -573,6 +584,23 @@ actor ShopDeviceRegistrationService: ShopDeviceAuthorizationChecking {
 
     private func authorizationScope(shopID: UUID?) -> String {
         shopID?.uuidString.lowercased() ?? "legacy"
+    }
+
+    private nonisolated static func refusalStatus(_ error: Error) -> String? {
+        if let error = error as? PostgrestError {
+            switch error.code {
+            case "42501": return "blocked"
+            case "PGRST301", "PGRST302", "PGRST303": return "unauthorized"
+            default: return nil
+            }
+        }
+        let status: Int
+        if let error = error as? HTTPError {
+            status = error.response.statusCode
+        } else if let error = error as? AuthError, case .api(_, _, _, let response) = error {
+            status = response.statusCode
+        } else { return nil }
+        return status == 403 ? "blocked" : status == 401 ? "unauthorized" : nil
     }
 
     private func networkErrorSnapshot(error: Error, checkedAt: Date) -> ShopDeviceAuthorizationSnapshot {

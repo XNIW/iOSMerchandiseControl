@@ -116,12 +116,12 @@ def main():
     consumer_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if same_workflow:
         producer_for_shard = {
-            "ui-core": "ui-core",
-            "ui-core-continuation": "ui-core",
-            "ui-t18-it": "ui-core",
-            "ui-t18-en": "ui-core",
-            "ui-t18-es": "ui-core",
-            "ui-t18-zh": "ui-core",
+            "ui-core": "unit-target",
+            "ui-core-continuation": "unit-target",
+            "ui-t18-it": "unit-target",
+            "ui-t18-en": "unit-target",
+            "ui-t18-es": "unit-target",
+            "ui-t18-zh": "unit-target",
             "ui-cached-catalog": "ui-long-observation",
             "ui-long-observation": "ui-long-observation",
             "ui-tab-cycles": "ui-long-observation",
@@ -170,7 +170,7 @@ def main():
     assert app["debugBuildProfile"] == native["debugBuildProfile"]
     profile = native["debugBuildProfile"]
     assert profile["SDKBuildExit"] == 0 and profile["SDKProfileVerification"]["status"] == "PASS"
-    if same_workflow and expected_producer == "ui-core":
+    if same_workflow and expected_producer == "unit-target":
         assert profile["name"] == "DEBUG_STANDARD"
         assert profile["optimization"] == "-Onone(project Debug)"
         assert profile["assertConfiguration"] == "Debug(project default)"

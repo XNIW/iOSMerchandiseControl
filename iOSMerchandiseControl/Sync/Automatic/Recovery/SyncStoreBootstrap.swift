@@ -53,6 +53,7 @@ final class SyncStoreBootstrap: ObservableObject {
     private var admittedAttempt: UUID?
     private var waiters: [UUID: CheckedContinuation<SyncStoreGenerationController, Error>] = [:]
     private var openedObserver: ((SyncStoreGenerationController) -> Void)?
+    private var generationObservation: AnyCancellable?
 
     init(loader: @escaping @Sendable () async throws -> SyncStoreOpenedGeneration = SyncStoreOpenedGeneration.loadDefaultAsync) {
         self.loader = loader
@@ -61,7 +62,19 @@ final class SyncStoreBootstrap: ObservableObject {
     init(opened controller: SyncStoreGenerationController) {
         self.loader = { throw SyncStoreGenerationError.unavailable }
         self.controller = controller; self.phase = .opened
+        observeGeneration(of: controller)
     }
+
+    /// La radice installa il ModelContainer e la verifica di generazione sopra
+    /// ContentView. Deve rivalutarli a ogni sostituzione, anche se le immagini
+    /// e gli altri servizi non pubblicano nulla. Il valore iniziale è già letto
+    /// all'apertura. I progressi della qualificazione rimangono nel controller.
+    private func observeGeneration(of controller: SyncStoreGenerationController) {
+        generationObservation = controller.$active.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+
     var canRetry: Bool { phase == .failed && physicalFlight == nil }
     var hasPhysicalFlight: Bool { physicalFlight != nil }
     func observeOpened(_ observer: @escaping (SyncStoreGenerationController) -> Void) {
@@ -131,6 +144,7 @@ final class SyncStoreBootstrap: ObservableObject {
         do {
             let adopted = try SyncStoreGenerationController(adopting: result.get())
             // Value presentation and boundary observer are installed before the business branch is visible.
+            observeGeneration(of: adopted)
             openedObserver?(adopted)
             adopted.startInitialLocalBodyQualificationIfIdle()
             controller = adopted; phase = .opened

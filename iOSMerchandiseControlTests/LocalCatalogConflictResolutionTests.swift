@@ -232,6 +232,40 @@ final class LocalCatalogConflictResolutionTests: XCTestCase {
         XCTAssertEqual(try fixture.token(childID), childBefore)
         XCTAssertEqual(try fixture.token(next.changeID), next)
 
+        // Il genitore e il prezzo orfano cadono entrambi dopo il primo
+        // blocco. Le date uguali attraversano il confine tra due finestre.
+        let staging = try fixture.makeStaging(name: "Adopted parent R", item: "old")
+        let context = ModelContext(staging.container)
+        let early = Date(timeIntervalSince1970: 1_600_000_000)
+        for index in 0..<2_049 {
+            let other = Product(barcode: "A-\(index)", remoteID: UUID())
+            context.insert(other)
+            context.insert(ProductPrice(type: .retail, price: 5, effectiveAt: early, createdAt: early, product: other))
+        }
+        let orphan = ProductPrice(type: .purchase, price: 11, createdAt: early.addingTimeInterval(1))
+        context.insert(orphan)
+        try context.save()
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), 2_050)
+        let nextGeneration = UUID()
+        func transfer() throws {
+            try SameScopeRecoveryLocalWorkTransfer.apply(from: fixture.container, to: staging.container,
+                scope: fixture.scope, sourceGenerationID: fixture.generationID, stagingGenerationID: nextGeneration)
+        }
+        XCTAssertThrowsError(try transfer()) {
+            XCTAssertEqual($0 as? SyncStoreGenerationError, .activationReadBackFailed)
+        }
+        XCTAssertEqual(try ModelContext(staging.container).fetchCount(FetchDescriptor<LocalPendingChange>()), 0)
+        context.delete(orphan)
+        try context.save()
+        try transfer()
+        let verified = ModelContext(try Fixture.makeContainer(url: staging.url))
+        let staged = try verified.fetch(FetchDescriptor<ProductPrice>())
+        XCTAssertEqual(staged.count, 2_050)
+        let saved = try XCTUnwrap(staged.first { $0.type == .purchase })
+        XCTAssertEqual(saved.product?.remoteID, fixture.remoteID)
+        XCTAssertEqual(saved.price, 10)
+        XCTAssertEqual(try fixture.token(childID), childBefore)
+
         let unknown = try Fixture(rejected: false)
         _ = try unknown.addPriceChild()
         XCTAssertEqual(try unknown.blockedParents(), [unknown.remoteID], "An unknown sealed parent remains protected")

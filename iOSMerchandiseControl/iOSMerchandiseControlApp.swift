@@ -16,7 +16,9 @@ private final class RootTabSelection {
 @main
 struct iOSMerchandiseControlApp: App {
     @StateObject private var supabaseAuthViewModel: SupabaseAuthViewModel
-    @StateObject private var productImageStore: ProductImageStore
+    // Come per la vetrina, la scena conserva l'istanza. Le viste che
+    // leggono le immagini ne osservano le revisioni tramite EnvironmentObject.
+    @State private var productImageStore: ProductImageStore
     // Own the stable reference without observing list/filter publications at
     // the App scene. Database and editors observe it through EnvironmentObject.
     @State private var storefrontAuthoringStore: StorefrontAuthoringStore
@@ -91,7 +93,7 @@ struct iOSMerchandiseControlApp: App {
         _foregroundActivityCenter = StateObject(wrappedValue: ForegroundCloudWorkflowActivityCenter())
         _localRootPresentationState = StateObject(wrappedValue: localPresentation)
         _supabaseAuthViewModel = StateObject(wrappedValue: dependencies.authViewModel)
-        _productImageStore = StateObject(wrappedValue: productImageStore)
+        _productImageStore = State(initialValue: productImageStore)
         _storefrontAuthoringStore = State(initialValue: dependencies.storefrontAuthoringStore)
         _storeBootstrap = StateObject(wrappedValue: bootstrap)
         let shouldScheduleBackground = !Self.isRunningHostedXCTest && !isTask138VisualHarness
@@ -105,12 +107,19 @@ struct iOSMerchandiseControlApp: App {
         if ordinaryRoot { SyncBackgroundTaskScheduler.shared.register() }
         #if DEBUG
         let qualifiesCachedLocalReadsEarly = ordinaryRoot || (controlledRoot != nil
-            && ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache")
+            && (ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
+                || Task145PerformanceConfiguration.measures))
         #else
         let qualifiesCachedLocalReadsEarly = ordinaryRoot
         #endif
         bootstrap.observeOpened { [weak productImageStore, weak localPresentation, weak excelSession,
                                    weak auth = dependencies.authViewModel] controller in
+            if ordinaryRoot {
+                controller.authenticatedLocalOwner = { [weak auth] in
+                    guard let auth, auth.isSignedIn else { return nil }
+                    return auth.localMutationOwnerUserID
+                }
+            }
             localPresentation?.advanceStoreGeneration(presentationID: controller.presentationID)
             productImageStore?.advanceStoreGeneration(presentationID: controller.presentationID)
             controller.setPresentationBoundaryObserver { [weak productImageStore, weak localPresentation, weak excelSession] presentationID in
@@ -149,6 +158,12 @@ struct iOSMerchandiseControlApp: App {
         syncEventSignalWatcher = dependencies.syncEventSignalWatcher
         shopDeviceRegistrationService = dependencies.shopDeviceRegistrationService
         #if DEBUG
+        if isTask140UITest && Self.task141ResetUIStateRequested {
+            // The editor requires the real recovered store. Submit its
+            // idempotent preparation as soon as the dependencies are wired,
+            // concurrently with the first scene instead of after its layout.
+            controlledRoot?.prepareIfNeeded()
+        }
         if ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache" {
             controlledRoot?.prepareIfNeeded()
             Task144RootObservation.recordCachedCatalogPhase("app-init-return")
@@ -181,6 +196,8 @@ struct iOSMerchandiseControlApp: App {
             .modifier(LocalWorkbookImportHost(preparation: workbookPreparation, session: excelSession,
                 activityCenter: foregroundActivityCenter))
             .modifier(POSReadPresentationHost(auth: supabaseAuthViewModel, remote: supabaseTransportClient))
+            .environment(\.catalogTransport, supabaseTransportClient)
+            .environment(\.catalogAuthorization, shopDeviceRegistrationService)
             .environmentObject(supabaseAuthViewModel)
             .environment(\.foregroundCloudWorkflowActivityCenter, foregroundActivityCenter)
             .task { storeBootstrap.startIfNeeded() }

@@ -166,7 +166,7 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     }
     // B2 diagnostic only: inclusive synchronous MainActor costs, frozen at the
     // unchanged real ProductRow render. Nested costs are not additive.
-    private static let observesCachedCatalogCosts = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
+    static let observesCachedCatalogCosts = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"] == "cache"
     private var cachedCatalogSynchronousCosts: [String: [String: UInt64]] = [:]
 
     static func beginCachedCatalogSynchronousCost() -> UInt64? {
@@ -394,11 +394,15 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
         guard shared.performance?.status == "OPEN" else { return }
         if let previous = shared.performance?.lastDisplayNS, ns >= previous {
             shared.performance?.displayIntervals += 1
-            shared.performance?.maxDisplayIntervalNS = max(shared.performance?.maxDisplayIntervalNS ?? 0, ns - previous)
+            // Read each maximum before beginning the exclusive write through the optional sample.
+            let interval = ns - previous
+            let longest = shared.performance?.maxDisplayIntervalNS ?? 0
+            shared.performance?.maxDisplayIntervalNS = max(longest, interval)
             if let entered = shared.performance?.marks.first(where: { $0.name == "cutoverEntered" })?.ns,
                let released = shared.performance?.marks.first(where: { $0.name == "cutoverReleased" })?.ns,
                previous <= released, ns >= entered {
-                shared.performance?.maxCutoverDisplayIntervalNS = max(shared.performance?.maxCutoverDisplayIntervalNS ?? 0, ns - previous)
+                let longestCutover = shared.performance?.maxCutoverDisplayIntervalNS ?? 0
+                shared.performance?.maxCutoverDisplayIntervalNS = max(longestCutover, interval)
             }
         }
         shared.performance?.lastDisplayNS = ns
@@ -417,7 +421,13 @@ nonisolated final class Task144RootObservation: @unchecked Sendable {
     }
     static func performanceSeal(status: String, reason: String) -> String {
         shared.lock.lock(); defer { shared.lock.unlock() }
-        guard shared.performance != nil else { return "{}" }
+        guard let sample = shared.performance else { return "{}" }
+        // Un secondo comando può ancora annullare il lavoro residuo.
+        // Conservare però l'esito della prima chiusura del campione.
+        guard sample.status == "OPEN" else {
+            guard let data = try? JSONEncoder().encode(sample) else { return "{}" }
+            return String(decoding: data, as: UTF8.self)
+        }
         if let phase = shared.performance?.phase {
             for (key, value) in Task145PerformanceResourceSnapshot.capture(prefix: "phase_" + phase + "_end_") { shared.performance?.resources[key] = value }
         }
@@ -648,14 +658,18 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }()
 
-    @Published private(set) var facts: Set<String> = []
-    @Published private(set) var cachedCatalogDiagnosticsReady = false
-    @Published private(set) var automaticReadback = ""
-    @Published private(set) var rootPresentationObservation = ""
+    // Le viste della fixture osservano l'intero oggetto. Un solo
+    // publisher esplicito evita la scansione riflessiva di tutti i campi
+    // alla prima iscrizione, mantenendo una notifica prima di ogni scrittura.
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var facts: Set<String> = [] { willSet { objectWillChange.send() } }
+    private(set) var cachedCatalogDiagnosticsReady = false { willSet { objectWillChange.send() } }
+    private(set) var automaticReadback = "" { willSet { objectWillChange.send() } }
+    private(set) var rootPresentationObservation = "" { willSet { objectWillChange.send() } }
     private var rootPresentationObservationOrdinal = 0
     private weak var rootPresentationRuntime: Task144ObservedAutomaticRuntime?
-    @Published private(set) var safeStoreFailureObservation = ""
-    @Published private(set) var authStorageObservation = ""
+    private(set) var safeStoreFailureObservation = "" { willSet { objectWillChange.send() } }
+    private(set) var authStorageObservation = "" { willSet { objectWillChange.send() } }
     let provesTransientAuthStorageFailure = ProcessInfo.processInfo.environment["TASK145_AUTH_STORAGE_UI"] == "cached-read-failure"
     private var t13AuthStorage: Task144ControlledAuthStorage?
     private var t13AuthProvider: SupabaseClientProvider?
@@ -665,7 +679,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private var t13ObservationOrdinal = 0
     private var t13CatalogEntries = 0
     let provesSafeStoreLoadFailure = ProcessInfo.processInfo.environment["TASK145_SAFE_STORE_FAILURE_UI"] == "malformed-manifest"
-    @Published private(set) var isPreparedForRoot = false
+    private(set) var isPreparedForRoot = false { willSet { objectWillChange.send() } }
     let authViewModel: SupabaseAuthViewModel
     let controller: SyncStoreGenerationController
     let shopContextStore: ShopContextStore
@@ -702,9 +716,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     private let shopFetcher: Task144ControlledShopFetcher
     private let session: URLSession
     private let emptyBootstrap: Bool
-    @Published private(set) var performanceExport = ""
-    @Published private(set) var performanceSeedManifest = ""
-    @Published private(set) var performanceWarmReady = false
+    private var emptyBootstrapCompleted = false
+    private var appliedEmptyShopContext: ShopContext?
+    private(set) var performanceExport = "" { willSet { objectWillChange.send() } }
+    private(set) var performanceSeedManifest = "" { willSet { objectWillChange.send() } }
+    private(set) var performanceWarmReady = false { willSet { objectWillChange.send() } }
     private var performanceInvocations: [UUID: any SyncAutomaticRuntimeProviding] = [:]
     private var performanceResults: [UUID: SyncAutomaticRunResult] = [:]
     private var performanceSummaries: [UUID: SyncRecoverySnapshotPullSummary] = [:]
@@ -747,6 +763,16 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
 
     private let independentDomainPhase = ProcessInfo.processInfo.environment["TASK146_B2_DOMAIN_UI"]
         .flatMap(IndependentDomainPhase.init(rawValue:))
+    private var releasedByDomainGesture = false
+    var hasIndependentDomainHold: Bool { independentDomainPhase?.heldDomain != nil }
+
+    func releaseHeldIndependentDomain() {
+        guard let phase = independentDomainPhase, phase.heldDomain != nil,
+              facts.contains("task146.b2.\(phase.rawValue).held"), !r23QualificationReleased else { return }
+        releasedByDomainGesture = true
+        releaseIndependentDomainHold()
+    }
+
     var independentDomainWorkbookURL: URL? {
         guard independentDomainPhase == .holdPrices else { return nil }
         return ownedLegacyStoreURL.deletingLastPathComponent().appendingPathComponent("independent-domain-workbook.html")
@@ -770,7 +796,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     let provesR23EditorConflict = ProcessInfo.processInfo.environment["TASK145_EDITOR_CONFLICT_PROBE"] == "1"
     let r23DraftReviewScenario = ProcessInfo.processInfo.environment["TASK145_DRAFT_REVIEW_UI"]
     var hasR23DraftReview: Bool { r23DraftReviewScenario != nil }
-    @Published private(set) var r23DraftLedger = ""
+    private(set) var r23DraftLedger = "" { willSet { objectWillChange.send() } }
     private var r23DraftPeerStep = 0
     private var r23DraftOperationInFlight = false
     private var r23DraftObservation = 0
@@ -1004,6 +1030,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         b2InitStage = "active-manifest-read"
         let existingManifest = (Task145PerformanceConfiguration.measures || t10Enabled || r4Enabled || saveBEnabled || restartScenario != nil || domain != nil || retryEnabled || seq6Scenario != nil || isolationScenario != nil || interruptionScenario != nil || independentDomainPhase != nil)
             ? try repository.activeManifest() : nil
+        // Il lancio misurato può solo riaprire l'archivio della preparazione.
+        // Non creare una nuova selezione o un nuovo vincolo se manca il manifesto.
+        if Task145PerformanceConfiguration.measures, existingManifest == nil {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
         b2InitStage = "phase-existing-manifest-and-memo"
         if let independentDomainPhase, independentDomainPhase != .seed {
             guard existingManifest != nil else { throw SyncStoreGenerationError.activationReadBackFailed }
@@ -1058,7 +1089,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 // Cached reopen is qualified by App's launch observer after
                 // the fixture builds its SDK session, just like normal adoption.
                 controller = try SyncStoreGenerationController(repository: repository,
-                    startInitialQualification: independentDomainPhase != .cache || existingManifest == nil)
+                    startInitialQualification: (independentDomainPhase != .cache && !Task145PerformanceConfiguration.measures) || existingManifest == nil)
             }
             catch {
                 if r4Enabled, let manifest = existingManifest {
@@ -1197,7 +1228,8 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             transport.performance?.onRecoveryHeld = { [weak self] in self?.facts.insert("task145.perf.actual-recovery-request-held") }
             // Seed is outside every measured process; never hold seed transport.
             transport.performance?.holdNextProducts = Task145PerformanceConfiguration.measures && Task145PerformanceConfiguration.recovery
-            if Task145PerformanceConfiguration.measures, controller.activeManifest != nil {
+            if Task145PerformanceConfiguration.measures, let manifest = controller.activeManifest {
+                performanceOpenedGeneration = manifest.generationID
                 if Task145PerformanceConfiguration.recovery {
                     guard let binding = AccountBindingStore().currentBinding,
                           AccountBindingStore().beginSameScopeRecovery(accountHash: binding.accountHash,
@@ -1205,6 +1237,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                             deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) else {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
+                    // Il registro è nato dopo l'inizializzazione dello stato.
+                    // La normale ammissione deve acquisire il tentativo prima della RPC.
+                    stateStore.reconcilePendingRecoveryJournal()
                 }
                 // Only the synthetic pre-gate is removed. Product root admission,
                 // persisted qualification, privacy and navigation are untouched.
@@ -1533,17 +1568,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         nextFacts.insert(typePrefix + (dynamicTypeSize == .accessibility5 ? "accessibility5" : "other"))
         nextFacts.insert(layoutPrefix + (usesAccessibilityStack ? "accessibility-stack" : "ordinary-fit"))
 
-        let changed = nextFacts != facts
-        let observes = Task146T19TabObservation.enabled
-        if observes {
-            let started = ProcessInfo.processInfo.systemUptime
-            var notifications = 0
-            let observer = objectWillChange.sink { _ in notifications += 1 }
-            if changed { facts = nextFacts }
-            observer.cancel()
-            Task146T19TabObservation.recordOptionsLayoutPublications(started: started,
-                count: notifications, changed: changed)
-        } else if changed {
+        if nextFacts != facts {
             facts = nextFacts
         }
     }
@@ -1556,6 +1581,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 ownerUserID: authViewModel.localMutationOwnerUserID) else { return }
         t13OriginalGeneration = service.authGeneration
         t13OriginalStorageDigest = storage.rawDigest()
+        shopFetcher.holdT13Discovery()
         storage.setReadFailure(true)
         // Genuine SDK SessionStorage.get catches this controlled read error.
         // No signedOut event or app session value is manufactured here.
@@ -1567,12 +1593,13 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
     func restoreAuthStorageRead() {
         guard provesTransientAuthStorageFailure, let storage = t13AuthStorage,
               storage.rawDigest() == t13OriginalStorageDigest else { return }
+        shopFetcher.holdT13Discovery()
         storage.setReadFailure(false)
         authViewModel.refreshCurrentSessionSnapshot()
         observeAuthStorageBoundary()
     }
 
-    func observeAuthStorageBoundary() {
+    func observeAuthStorageBoundary(releaseDiscovery: Bool = false) {
         guard provesTransientAuthStorageFailure, let storage = t13AuthStorage,
               let provider = t13AuthProvider, let service = t13AuthService,
               let generation = t13OriginalGeneration else { return }
@@ -1608,6 +1635,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     ownerUserID: localOwner) { _ in writerEntered = true }
             } catch { writerDenied = true }
         }
+        // Prima si fotografa la richiesta sospesa, poi il gesto esplicito libera la risposta.
+        let discovery = shopFetcher.t13Observation
+        if releaseDiscovery { shopFetcher.releaseT13Discovery() }
         t13ObservationOrdinal += 1
         let values: [String: Any] = [
             "namespace": namespace.uuidString.lowercased(), "observation": t13ObservationOrdinal,
@@ -1620,6 +1650,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             "hasLocalOwner": localOwner == owner, "localCapability": admitted,
             "freshSavedProduct": freshSavedProduct, "freshPendingIntent": freshPendingIntent,
             "readFailure": readFailure, "writerEnteredAfterLogout": writerEntered, "writerDeniedAfterLogout": writerDenied,
+            "discovery": discovery,
             "catalogEntries": t13CatalogEntries, "authHTTPEntries": Task144ControlledNetworkBlocker.t13RequestCount
         ]
         authStorageObservation = (try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]).base64EncodedString()) ?? "invalid"
@@ -1657,8 +1688,27 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         try control.note("c3-preparation-boundary", ["stage": stage])
     }
 
+    fileprivate var t18ReleaseReady: Bool {
+        preparesT18Action && facts.contains("task145.seq6.ready")
+    }
+
+    fileprivate var preparesT18Action: Bool {
+        observesT18TabTransitions && seq6Control?.state.scenario == .membershipRefusal
+    }
+
+    private func recordT18ActionPreparation(_ phase: String) {
+        guard preparesT18Action else { return }
+        NSLog("TASK146_T18_ACTION phase.%@ uptime_ns.%llu", phase, DispatchTime.now().uptimeNanoseconds)
+    }
+
+    private var performanceOpenedGeneration: UUID?
+    private var performanceRootBootstrapReady = false
+
     func prepareIfNeeded() {
         guard !hasPreparationStarted else { return }
+        // Un archivio già qualificato può precedere la scoperta del negozio.
+        // Il primo bootstrap valido avvia la preparazione in entrambi gli ordini.
+        if Task145PerformanceConfiguration.measures, !performanceRootBootstrapReady { return }
         let cacheManifest = independentDomainPhase == .cache ? controller.activeManifest : nil
         let cacheContainer = controller.modelContainer
         let cacheMemoWasPresent = independentDomainPhase == .cache
@@ -1672,6 +1722,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             ? "task144.controlled.content-size.accessibility-xxxl"
             : "task144.controlled.content-size.other")
         hasPreparationStarted = true
+        recordT18ActionPreparation("start")
         if observesT18OSOffline {
             // No scheduler and no state publication: this listener observes the real OS path only.
             let observer = AutomaticSyncNetworkReachabilityObserver { [weak self] _ in
@@ -1741,9 +1792,20 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     Task144RootObservation.recordCachedCatalogPhase("auth-wait-ready")
                     NSLog("TASK146_B2_COST39 phase.auth-wait-ready uptime_ns.%llu", DispatchTime.now().uptimeNanoseconds)
                 }
-                if independentDomainPhase != .cache {
+                // In riapertura T20 la radice ordinaria è già montata e
+                // richiede la stessa scoperta. La preparazione verifica il
+                // negozio autorizzato nel riscontro del catalogo qualificato.
+                if independentDomainPhase != .cache && !Task145PerformanceConfiguration.measures {
                     await shopContextStore.refresh(ownerUserID: owner)
                     guard shopContextStore.context.syncAllowed else { throw URLError(.timedOut) }
+                }
+                if Task145PerformanceConfiguration.measures {
+                    guard let generation = performanceOpenedGeneration,
+                          generation == controller.activeManifest?.generationID,
+                          controller.modelContainer === cacheContainer,
+                          shopContextStore.context.syncAllowed, shopContextStore.context.selectedShop?.shopID == shop else {
+                        throw SyncStoreGenerationError.activationReadBackFailed
+                    }
                 }
                 if independentDomainPhase == .cache {
                     guard let cacheManifest, controller.activeManifest == cacheManifest,
@@ -1819,6 +1881,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                             }
                             facts.insert("task146.b2.memo.\(hits > 0 ? "hit" : "miss")")
                         } else {
+                            // La cancellazione sblocca comunque la continuazione per la
+                            // pulizia, ma non costituisce una pressione riuscita.
+                            if independentDomainPhase.heldDomain != nil, !releasedByDomainGesture {
+                                throw SyncStoreGenerationError.activationReadBackFailed
+                            }
                             // The next process must reopen the baseline we just
                             // qualified, not an unfinished automatic recovery.
                             // This technical completion does not gate the root or
@@ -1891,6 +1958,20 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                         facts.insert("task144.controlled.reopen-terminal.not-run")
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
+                    if Task145PerformanceConfiguration.measures {
+                        guard let expected = Int(Task145PerformanceConfiguration.environment["TASK145_PERF_EXPECTED_PRICE_ROWS"] ?? ""),
+                              (40_000...40_010).contains(expected),
+                              controller.modelContainer === cacheContainer else {
+                            throw SyncStoreGenerationError.activationReadBackFailed
+                        }
+                        try verifyPerformanceCounts(in: ModelContext(cacheContainer), prices: expected)
+                        performanceExpectedPrices = expected
+                        Task144RootObservation.performanceMetadata(["reopenedProducts": "20000",
+                            "reopenedPrices": String(expected)])
+                        // Il riscontro ordinario richiede un solo prodotto e zero
+                        // prezzi. Il catalogo T20 ha un riscontro distinto.
+                        return
+                    }
                     if observesT18OSOffline {
                         // Reopen the already persisted body; no recovery or transport release.
                         guard !AccountBindingStore().hasPendingReplacementJournal,
@@ -1915,10 +1996,15 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                         // root after its normal startup has already replayed A.
                         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
                         restartControl?.qualifiedReopen = try encoder.encode(restartControl!.state)
+                        // A terminal ledger was already checked above. A second
+                        // scan at root mount cannot witness the new wake. Only
+                        // the current runtime callback can qualify it again.
+                        let terminalSetup = isT19TerminalSetup
+                        if terminalSetup { refreshAutomaticObservation() }
                         transport.release()
                         hasStarted = true
                         isPreparedForRoot = true
-                        startRestartObservation()
+                        if !terminalSetup { startRestartObservation() }
                         return
                     }
                     if let domainControl {
@@ -1977,13 +2063,16 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 if !emptyBootstrap {
                     setupStage = .initialRecovery
                     try noteC3Preparation("initial-recovery-entry")
+                    recordT18ActionPreparation("recovery")
                     _ = try await recoveryService().recoverFromRemoteSnapshot(ownerUserID: owner)
                     try noteC3Preparation("initial-recovery-return")
+                    recordT18ActionPreparation("recovered")
                     setupStage = .postInitialScope
                     guard await controller.awaitLocalBodyQualification() else {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
                     try noteC3Preparation("local-qualification-return")
+                    recordT18ActionPreparation("qualified")
                 }
                 if independentDomainPhase == .seed {
                     let context = ModelContext(controller.modelContainer)
@@ -2099,6 +2188,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                     stateStore.reconcilePendingRecoveryJournal()
                     hasStarted = true
                 }
+                // Il primo valore è già presente quando la radice entra nella gerarchia.
+                // SwiftUI può accorpare le notifiche se il valore finale è identico.
+                if emptyBootstrap { appliedEmptyShopContext = shopContextStore.context }
                 try prepareHistoryFeedbackLocalSuccess()
                 // The initial controlled snapshot seeds the isolated persisted fixture only.
                 // The ordinary coordinator must derive offline from its own OS input.
@@ -2115,9 +2207,26 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }
 
-    /// Called after the real root has completed its ordinary shop refresh and
-    /// bootstrap. This fixture never manually submits or drains a business run.
-    func startIfNeeded() {
+    func rootBootstrapCompleted(generation: UUID?) {
+        if Task145PerformanceConfiguration.measures {
+            guard !Task.isCancelled, let generation, generation == performanceOpenedGeneration,
+                  generation == controller.activeManifest?.generationID else { return }
+            performanceRootBootstrapReady = true
+            prepareIfNeeded()
+            return
+        }
+        if emptyBootstrap { emptyBootstrapCompleted = true }
+        startIfNeeded()
+    }
+
+    /// Solo dopo la revoca sincrona dell'autorizzazione precedente nella radice.
+    func rootAppliedShopContext(_ context: ShopContext) {
+        guard emptyBootstrap, !hasStarted else { return }
+        appliedEmptyShopContext = context
+        if emptyBootstrapCompleted { startIfNeeded() }
+    }
+
+    private func startIfNeeded() {
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-root-startup
         if scopeSwitchControl != nil {
             guard isPreparedForRoot, !hasStarted else { return }
@@ -2126,6 +2235,12 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
 // TASK145_SCOPE_SWITCH_INSERT_END C-root-startup
         guard isPreparedForRoot, !hasStarted else { return }
+        // Il refresh può terminare prima di onChange. Se la radice ha osservato
+        // il blocco intermedio, la notifica finale deve precedere la prima lease.
+        if emptyBootstrap {
+            guard emptyBootstrapCompleted, shopContextStore.context.syncAllowed,
+                  appliedEmptyShopContext == shopContextStore.context else { return }
+        }
         // This ordering proof starts fresh recovery only after the old
         // heartbeat has crossed the real shop-change lease invalidation.
         guard !provesShopCallbackOrder || callbackHeartbeatEntered else { return }
@@ -3202,7 +3317,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             self?.recordAutomaticReadback(action: action, result: result, presentationID: lease?.presentationID, invocationID: invocationID)
         }
 // TASK145_T19_INSERT_BEGIN runtime-observer
-        observed.t19Begin = { [weak self] action, source in self?.t19Control?.begin(action: Self.actionKind(action), source: source.rawValue) }
+        observed.t19Begin = { [weak self] action, source in
+            guard let self else { return }
+            if self.isT19TerminalSetup {
+                NSLog("T19 restart wake source=%@ current=%d uptime=%.6f", source.rawValue,
+                      lease?.presentationID == self.controller.presentationID, ProcessInfo.processInfo.systemUptime)
+            }
+            self.t19Control?.begin(action: Self.actionKind(action), source: source.rawValue)
+        }
         observed.t19Observe = { [weak self] action, source, result in self?.t19Observe(action: action, source: source, result: result) }
 
 // TASK145_T19_INSERT_END runtime-observer
@@ -3304,12 +3426,13 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 facts.insert("task145.save-b.terminal-reopened-no-resend")
             } catch { recordSetupFailure(error, stage: .automaticTerminal) }
         }
+        var signalTerminalSetup = false
         if restartControl != nil, facts.contains("task145.restart.terminal-reopen-qualified"),
            presentationID == controller.presentationID, result.errorCode == nil,
            result.status == .success || result.status == .noWork {
             do {
                 guard try restartReadback() else { throw SyncStoreGenerationError.activationReadBackFailed }
-                facts.insert("task145.restart.terminal-reopened-no-resend")
+                signalTerminalSetup = facts.insert("task145.restart.terminal-reopened-no-resend").inserted && isT19TerminalSetup
             } catch { recordSetupFailure(error, stage: .automaticTerminal) }
         }
         if domainControl != nil, facts.contains("task145.domain.terminal-reopen-qualified"),
@@ -3324,6 +3447,15 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             automaticCompletionObservations.append(lastAutomaticResult + ".http-entries.\(catalogRemote.attemptCount)")
         }
         refreshAutomaticObservation()
+        if signalTerminalSetup {
+            // Wake the runner only after publishing the verified readback.
+            // This signal carries no result and never initiates sync.
+            let name = "com.niwcyber.t19.restart.\(namespace.uuidString.lowercased())"
+            NSLog("T19 restart callback status=%@ readback=verified uptime=%.6f",
+                  result.status.rawValue, ProcessInfo.processInfo.systemUptime)
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(name as CFString), nil, nil, true)
+        }
     }
 
 // TASK145_T14_INSERT_BEGIN passive-runtime-values
@@ -3960,6 +4092,48 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
     }
 
+    private var performanceExpectedPrices: Int?
+
+    private func verifyPerformancePrice(in context: ModelContext, product: Product,
+                                        receipt: LocalProductSaveReceipt) throws {
+        let changes = receipt.intents.filter { $0.entityKindRaw == LocalPendingChangeEntityKind.productPrice.rawValue }
+        guard Task145PerformanceConfiguration.environment["TASK145_PERF_VARIANT"] == "price" else {
+            guard changes.isEmpty else { throw SyncStoreGenerationError.activationReadBackFailed }
+            return
+        }
+        guard changes.count == 1, let token = changes.first, let amount = product.retailPrice,
+              product.remoteID == Task145PerformanceConfiguration.targetID else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        // Gli importi delle modifiche T20 sono univoci e distinti dal seme.
+        // Il secondo riscontro deve rivelare anche un eventuale duplicato.
+        var request = FetchDescriptor<ProductPrice>(predicate: #Predicate { $0.price == amount })
+        request.fetchLimit = 2
+        let found = try context.fetch(request)
+        guard found.count == 1, let price = found.first, price.type == .retail,
+              price.product?.persistentModelID == product.persistentModelID,
+              LocalPendingChangeLogicalKey.productPrice(productRemoteID: product.remoteID,
+                  productBarcode: product.barcode, type: price.type, effectiveAt: price.effectiveAt) == token.logicalKey,
+              LocalPendingChangeLogicalKey.productPriceFingerprintHash(price) == token.intendedFingerprintHash else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+    }
+
+    private func verifyPerformanceCounts(in context: ModelContext, prices: Int) throws {
+        guard let manifest = controller.activeManifest, controller.modelContainer === context.container,
+              authViewModel.isSignedIn, authViewModel.localMutationOwnerUserID == owner,
+              shopContextStore.context.syncAllowed, shopContextStore.context.selectedShop?.shopID == shop,
+              manifest.shopID == shop, manifest.accountHash == AccountBindingStore.accountHash(for: owner),
+              Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container, ownerUserID: owner),
+              try context.fetchCount(FetchDescriptor<Product>()) == 20_000,
+              try context.fetchCount(FetchDescriptor<ProductPrice>()) == prices,
+              try context.fetchCount(FetchDescriptor<Supplier>()) == 2,
+              try context.fetchCount(FetchDescriptor<ProductCategory>()) == 2,
+              try context.fetchCount(FetchDescriptor<HistoryEntry>()) == 0 else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+    }
+
     // TASK145_PERF controls run AFTER the timed path. No test-control poll in Save.
     func exportPerformanceSample(failed: Bool = false) {
         var failure: String? = failed ? "first_functional_gate_failed" : nil
@@ -3994,6 +4168,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                       let scope = try? Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner, allowsPendingSameScopeRecovery: true) else {
                     throw SyncStoreGenerationError.activationReadBackFailed
                 }
+                if variant == "price", !observed.receipt.intents.contains(where: {
+                    $0.entityKindRaw == LocalPendingChangeEntityKind.productPrice.rawValue
+                }) { throw SyncStoreGenerationError.activationReadBackFailed }
                 let ids = observed.receipt.intents.map(\.changeID)
                 var intents = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) }); intents.fetchLimit = 6
                 let pending = try context.fetch(intents)
@@ -4009,6 +4186,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }
                 }
+                guard let previousPrices = performanceExpectedPrices else {
+                    throw SyncStoreGenerationError.activationReadBackFailed
+                }
+                let afterSave = previousPrices + (variant == "price" ? 1 : 0)
+                try verifyPerformanceCounts(in: context, prices: afterSave)
+                try verifyPerformancePrice(in: context, product: rows[0], receipt: observed.receipt)
+                performanceExpectedPrices = afterSave
+                Task144RootObservation.performanceMetadata(["savedProducts": "20000", "savedPrices": String(afterSave)])
                 Task144RootObservation.performanceMetadata(["saveIntentIDs": ids.sorted().joined(separator: ","),
                     "saveTokenFingerprints": observed.receipt.intents.map(\.eventFingerprint).joined(separator: ","),
                     "saveVariant": variant, "savedRetailPrice": String(rows[0].retailPrice ?? -1),
@@ -4032,38 +4217,121 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             await finishPerformanceObservation(initialFailure: failure)
         }
     }
+    private func verifyPerformanceSavedBody() throws {
+        let context = ModelContext(controller.modelContainer), remoteID = Task145PerformanceConfiguration.targetID
+        var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID }); request.fetchLimit = 2
+        let rows = try context.fetch(request)
+        guard let prices = performanceExpectedPrices else { throw SyncStoreGenerationError.activationReadBackFailed }
+        try verifyPerformanceCounts(in: context, prices: prices)
+        guard rows.count == 1, let saved = performanceSaveReceipt,
+              saved.sampleID == Task144RootObservation.performanceSampleID(),
+              saved.receipt.matches(controller.activeManifest), saved.receipt.matches(rows[0]) else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        try verifyPerformancePrice(in: context, product: rows[0], receipt: saved.receipt)
+    }
+
+    // Al termine del recupero il nuovo host può avviare un invio ordinario.
+    // Una pausa fra i due runtime non conferma gli intenti trasferiti. Leggere
+    // solo le conferme esatte su disco, senza avviare o anticipare la sync.
+    private func performanceSaveAcknowledged() throws -> Bool {
+        guard let saved = performanceSaveReceipt,
+              saved.sampleID == Task144RootObservation.performanceSampleID(),
+              saved.receipt.matches(controller.activeManifest),
+              saved.receipt.remoteID == Task145PerformanceConfiguration.targetID else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        let ids = saved.receipt.intents.map(\.changeID)
+        guard !ids.isEmpty, ids.count <= 5, Set(ids).count == ids.count else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        let context = ModelContext(controller.modelContainer)
+        var request = FetchDescriptor<LocalPendingChange>(predicate: #Predicate { ids.contains($0.changeID) })
+        request.fetchLimit = 6
+        let changes = try context.fetch(request)
+        guard changes.count == ids.count, Set(changes.map(\.changeID)) == Set(ids) else {
+            throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        return saved.receipt.isCloudConfirmed(by: changes)
+    }
+
     private func finishPerformanceObservation(initialFailure: String?) async {
         var failure = initialFailure
+        var lastCheckedResults: Int?
         let start = DispatchTime.now().uptimeNanoseconds
         var cancellationAt: UInt64?
+        func recordTerminationFailure(_ reason: String) {
+            if failure == nil { failure = reason }
+            else if failure != reason {
+                Task144RootObservation.performanceMetadata(["terminationFailure": reason])
+            }
+        }
         if failure == nil { transport.performance?.release() }
         while true {
-            let now = DispatchTime.now().uptimeNanoseconds
             let flight = await AutomaticSyncSingleFlight.processShared.isRunning
+            // Il rilascio del trasporto o un avanzamento durevole possono
+            // avvenire durante la sospensione o su un altro esecutore.
+            let now = DispatchTime.now().uptimeNanoseconds
             let remote = transport.performance
             let request = remote?.activeRequest
             if failure == nil, let request, now > request.requestDeadlineNS { failure = "request_deadline_exceeded" }
             if failure == nil, request == nil, performanceHasActiveInvocation || flight {
                 let segmentStart = max(start, max(remote?.lastRequestTerminalNS ?? start,
                     Task144RootObservation.performanceLastDurableProgressNS() ?? start))
-                if now - segmentStart > 10_000_000_000 { failure = "local_no_durable_progress_10s" }
+                if now > segmentStart, now - segmentStart > 10_000_000_000 { failure = "local_no_durable_progress_10s" }
             }
             if failure != nil, cancellationAt == nil {
                 cancellationAt = now
+                Task144RootObservation.performanceMetadata(["cancellationRequestedNS": String(now)])
                 transport.performance?.cancelPending()
                 performanceCancelInvocations()
                 Task144RootObservation.performanceMark("cancellationRequested", facts: failure!)
             }
-            if let terminal = remote?.lastFailedRequestTerminalNS, terminal >= start,
+            if let terminal = remote?.lastFailedRequestTerminalNS, terminal >= start, now > terminal,
                now - terminal > 1_000_000_000, performanceHasActiveInvocation || flight {
-                failure = "owner_not_released_1s_after_failed_transport_terminal"
+                recordTerminationFailure("owner_not_released_1s_after_failed_transport_terminal")
             }
             if let request, now > request.requestDeadlineNS + 5_000_000_000 {
-                failure = "stalled_cancellation_request_alive_after_deadline_plus5s"; break
+                recordTerminationFailure("stalled_cancellation_request_alive_after_deadline_plus5s"); break
             }
-            if !performanceHasActiveInvocation && !flight && request == nil { break }
+            if !performanceHasActiveInvocation && !flight && request == nil {
+                guard failure == nil, Task145PerformanceConfiguration.recovery,
+                      !performanceObservationCapacityExceeded,
+                      performanceResults.values.allSatisfy({ result in
+                          [.success, .noWork, .busy].contains(result.status)
+                              && result.errorCode == nil && result.blockReason == nil
+                      }) else { break }
+                let boundary = max(start, max(remote?.lastRequestTerminalNS ?? start,
+                    Task144RootObservation.performanceLastDurableProgressNS() ?? start))
+                guard now <= boundary || now - boundary <= 10_000_000_000 else {
+                    failure = "local_no_durable_progress_10s"
+                    break
+                }
+                if lastCheckedResults != performanceResults.count {
+                    guard performanceRecoveryFinalizationIsCurrent() else {
+                        failure = "exact_success_finalization_journal_scope_body_not_qualified"
+                        break
+                    }
+                    do { try verifyPerformanceSavedBody() }
+                    catch {
+                        failure = "saved_body_not_preserved_after_actual_cutover"
+                        break
+                    }
+                    do {
+                        if try performanceSaveAcknowledged() {
+                            Task144RootObservation.performanceMark("postCutoverSaveAcknowledged",
+                                facts: "fresh-current-generation;all-exact-save-intents-acknowledged")
+                            break
+                        }
+                    } catch {
+                        failure = "post_cutover_intent_readback_failed"
+                        break
+                    }
+                    lastCheckedResults = performanceResults.count
+                }
+            }
             if let cancellationAt, now - cancellationAt > 5_000_000_000 {
-                failure = "stalled_owner_after_cancellation_5s"; break
+                recordTerminationFailure("stalled_owner_after_cancellation_5s"); break
             }
             // A live request before its deadline is WAITING. Neither request
             // count, polling nor phase labels can advance durable progress.
@@ -4077,6 +4345,9 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             "terminalActiveRequest": String(transport.performance?.activeRequest != nil),
             "actualLastInvocationTerminalNS": releaseNS.map(String.init) ?? "NOT_OBSERVED",
             "persistedJournalPhase": AccountBindingStore().pendingRecoveryJournal?.phase.rawValue ?? "none"])
+        if failure == nil, sharedFlight || performanceHasActiveInvocation || transport.performance?.activeRequest != nil {
+            failure = "runtime_restarted_before_final_observation"
+        }
         if failure == nil, performanceObservationCapacityExceeded { failure = "invocation_observation_capacity_exceeded" }
         if failure == nil, !Task145PerformanceConfiguration.offline {
             // A stopped runtime can have failed; inspect every exact completed invocation.
@@ -4092,14 +4363,7 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
         if failure == nil, Task145PerformanceConfiguration.recovery {
             do {
-                let context = ModelContext(controller.modelContainer), remoteID = Task145PerformanceConfiguration.targetID
-                var request = FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID }); request.fetchLimit = 2
-                let rows = try context.fetch(request)
-                guard rows.count == 1, let saved = performanceSaveReceipt,
-                      saved.sampleID == Task144RootObservation.performanceSampleID(),
-                      saved.receipt.matches(controller.activeManifest), saved.receipt.matches(rows[0]) else {
-                    throw SyncStoreGenerationError.activationReadBackFailed
-                }
+                try verifyPerformanceSavedBody()
                 Task144RootObservation.performanceMark("postCutoverSavedBodyVerified", facts: "fresh-current-generation;actual-save-body-preserved;no-ACK-inference")
             } catch { failure = "saved_body_not_preserved_after_actual_cutover" }
         }
@@ -4107,15 +4371,71 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
             Task144RootObservation.performanceMark("runtimeReleased", facts: "all-exact-invocations-terminated;shared-flight-idle;no-active-request")
             try? await Task.sleep(for: .milliseconds(200)) // observe actual frame spanning cutover, outside UI latency windows
         }
+        if failure == nil {
+            let active = await AutomaticSyncSingleFlight.processShared.isRunning
+            Task144RootObservation.performanceMetadata([
+                "terminalActiveInvocations": String(performanceInvocations.count),
+                "terminalSharedFlight": String(active),
+                "terminalActiveRequest": String(transport.performance?.activeRequest != nil),
+                "actualLastInvocationTerminalNS": performanceLastAllInvocationsFinishedNS.map(String.init) ?? "NOT_OBSERVED",
+                "persistedJournalPhase": AccountBindingStore().pendingRecoveryJournal?.phase.rawValue ?? "none"])
+            if active || performanceHasActiveInvocation || transport.performance?.activeRequest != nil {
+                failure = "runtime_restarted_during_final_observation"
+            } else if performanceObservationCapacityExceeded {
+                failure = "invocation_observation_capacity_exceeded"
+            } else if !Task145PerformanceConfiguration.offline, performanceResults.values.contains(where: {
+                ![SyncAutomaticRunStatus.success, .noWork, .busy].contains($0.status)
+                    || $0.errorCode != nil || $0.blockReason != nil
+            }) {
+                failure = "actual_invocation_outcome_not_successful"
+            } else if Task145PerformanceConfiguration.recovery {
+                do {
+                    guard performanceRecoveryFinalizationIsCurrent(), try performanceSaveAcknowledged() else {
+                        throw SyncStoreGenerationError.activationReadBackFailed
+                    }
+                    try verifyPerformanceSavedBody()
+                } catch { failure = "post_cutover_confirmation_not_current" }
+            }
+        }
         performanceExport = Task144RootObservation.performanceSeal(status: failure == nil ? "PASS" : "FAIL", reason: failure ?? "")
     }
     func armPerformanceWarm() {
         guard Task145PerformanceConfiguration.measures, !performanceFinishInProgress,
-              !performanceHasActiveInvocation, transport.performance?.activeRequest == nil else { return }
+              !performanceWarmReady, !performanceExport.isEmpty else { return }
+        let previous = Task144RootObservation.performanceSampleID()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        Task { [weak self] in
+            // Dopo il cambio archivio il nuovo host può inviare le modifiche
+            // in attesa. Restiamo nel budget originale di warm-ready.
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                let running = await AutomaticSyncSingleFlight.processShared.isRunning
+                guard let self, !Task.isCancelled, ContinuousClock.now < deadline,
+                      Task144RootObservation.performanceSampleID() == previous,
+                      !performanceFinishInProgress, !performanceWarmReady, !performanceExport.isEmpty else { return }
+                if !running, !performanceHasActiveInvocation, transport.performance?.activeRequest == nil {
+                    completePerformanceWarmArm()
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+    }
+
+    private func completePerformanceWarmArm() {
+        guard !performanceObservationCapacityExceeded,
+              performanceResults.values.allSatisfy({ result in
+                  if Task145PerformanceConfiguration.offline, result.status == .failed {
+                      return result.blockReason == nil && result.failure?.category == .network
+                          && result.failure?.urlErrorCode == URLError.notConnectedToInternet.rawValue
+                  }
+                  return [SyncAutomaticRunStatus.success, .noWork, .busy].contains(result.status)
+                      && result.errorCode == nil && result.blockReason == nil
+              }) else { return }
         if Task145PerformanceConfiguration.recovery, !performanceRecoveryFinalizationIsCurrent() { return }
         performanceWarmRecoveryPending = Task145PerformanceConfiguration.recovery
         performanceWarmActivationPending = true
         performanceObservationCapacityExceeded = false
+        performanceLastAllInvocationsFinishedNS = nil
         performanceResults.removeAll(keepingCapacity: true); performanceSummaries.removeAll(keepingCapacity: true)
         performanceSaveReceipt = nil; performanceExport = ""
         facts.remove("task145.perf.actual-recovery-request-held")
@@ -4127,6 +4447,18 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
               Task144RootObservation.performanceSampleID().hasSuffix("-warm") else { return }
         performanceWarmActivationPending = false
         performanceWarmReady = false
+        // Esiti, riepiloghi e istante terminale vengono azzerati insieme
+        // al riarmo. Un'attività intervenuta prima del nuovo T0 invalida
+        // il campione, anche se al ritorno è già terminata.
+        guard !performanceObservationCapacityExceeded, !performanceHasActiveInvocation,
+              performanceResults.isEmpty, performanceSummaries.isEmpty,
+              performanceLastAllInvocationsFinishedNS == nil, transport.performance?.activeRequest == nil else {
+            performanceExport = Task144RootObservation.performanceSeal(
+                status: "FAIL", reason: "runtime_restarted_before_warm_activation")
+            // Avviare la cancellazione anche se il pulsante di errore non è raggiungibile.
+            exportPerformanceSample(failed: true)
+            return
+        }
         transport.performance?.armBusinessHold()
         if let checkpoint = transport.performance?.checkpointValue {
             Task144RootObservation.performanceMetadata(["datasetCheckpointDigest": checkpoint.checkpointDigest,
@@ -4141,8 +4473,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
                 storeIdentity: binding.storeIdentity, reason: "TASK145_PERF_NEXT_WARM_REQUEST",
                 deviceIdentityHash: DeviceInstallIDStore.identityHash(for: device)) else {
             performanceExport = Task144RootObservation.performanceSeal(status: "FAIL", reason: "warm_recovery_admission_setup_failed")
+            // Avviare la cancellazione anche se il pulsante di errore non è raggiungibile.
+            exportPerformanceSample(failed: true)
             return
         }
+        stateStore.reconcilePendingRecoveryJournal()
         transport.performance?.holdNextProducts = true
     }
 
@@ -4893,6 +5228,14 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         if !control.state.scenario.isSafety { transport.release() }
         try control.note("qualified-initial-body", body)
         facts.insert("task145.seq6.ready")
+        recordT18ActionPreparation("ready")
+        if preparesT18Action {
+            // Solo un avviso al test dopo la verifica del corpo e del registro.
+            // La prova resta la presenza del testo nella gerarchia nativa.
+            let name = "com.niwcyber.t18.action.\(namespace.uuidString.lowercased())"
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(name as CFString), nil, nil, true)
+        }
         if !control.state.scenario.isSafety { startSeq6Observation() }
         refreshAutomaticObservation()
     }
@@ -5439,6 +5782,11 @@ final class Task144LocalAvailabilityRootFixture: ObservableObject {
         }
         try Task126OwnerStoreGate.revalidateAutomaticScope(scope)
         return bytes
+    }
+
+    private var isT19TerminalSetup: Bool {
+        t19Control?.mode == "cycles" && t19Control?.collecting == false
+            && facts.contains("task145.restart.terminal-reopen-qualified")
     }
 
     private func startRestartObservation() {
@@ -6626,6 +6974,150 @@ private struct Task145HistoryFeedbackHost: View {
     }
 }
 
+/// Solo nei due avvii B2 con un dominio sospeso. UIKit mantiene lo stesso
+/// riconoscitore durante gli aggiornamenti di SwiftUI e misura la pressione
+/// continua. Il rilascio richiede il segnale reale di sospensione.
+private struct Task146DomainReleaseControl: UIViewRepresentable {
+    let fixture: Task144LocalAvailabilityRootFixture
+    let identifier: String
+
+    final class Control: UIButton {
+        weak var fixture: Task144LocalAvailabilityRootFixture?
+
+        @objc func pressed(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let fixture else { return }
+            Task144ControlGestureObservation.record("perform-entry", control: accessibilityIdentifier ?? "")
+            fixture.releaseHeldIndependentDomain()
+            Task144ControlGestureObservation.record("returned", control: accessibilityIdentifier ?? "")
+        }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let control = Control(frame: .zero)
+        control.setTitle("Release controlled transport", for: .normal)
+        control.titleLabel?.font = .preferredFont(forTextStyle: .caption2)
+        control.setTitleColor(.label, for: .normal)
+        control.accessibilityIdentifier = identifier
+        control.accessibilityTraits = .button
+        let gesture = UILongPressGestureRecognizer(target: control, action: #selector(Control.pressed(_:)))
+        gesture.minimumPressDuration = 1
+        control.addGestureRecognizer(gesture)
+        return control
+    }
+
+    func updateUIView(_ control: Control, context: Context) {
+        control.fixture = fixture
+        control.accessibilityValue = fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender()
+    }
+}
+
+/// Solo il produttore T18 action. Le notifiche di SwiftUI possono arrivare
+/// ravvicinate sotto carico. Conta il tempo dello stesso contatto UIKit,
+/// dalla pressione al rilascio, senza dedurlo dalla richiesta di XCTest.
+private struct T18ReleaseContact {
+    private let origin: CGPoint
+    private let start: TimeInterval
+    private var last: TimeInterval
+
+    init?(_ point: CGPoint, at timestamp: TimeInterval, in bounds: CGRect) {
+        guard timestamp.isFinite, bounds.contains(point) else { return nil }
+        origin = point
+        start = timestamp
+        last = timestamp
+    }
+
+    mutating func track(_ point: CGPoint, at timestamp: TimeInterval, in bounds: CGRect) -> Bool {
+        guard timestamp.isFinite, timestamp >= last, bounds.contains(point),
+              hypot(point.x - origin.x, point.y - origin.y) <= 10 else { return false }
+        last = timestamp
+        return true
+    }
+
+    var duration: TimeInterval { last - start }
+    var heldForOneSecond: Bool { duration >= 1 }
+}
+
+private struct T18ReleaseInput: UIViewRepresentable {
+    let fixture: Task144LocalAvailabilityRootFixture
+    let identifier: String
+
+    final class Control: UIControl {
+        weak var fixture: Task144LocalAvailabilityRootFixture? {
+            didSet { if fixture !== oldValue { resetContact() } }
+        }
+        private weak var finger: UITouch?
+        private var contact: T18ReleaseContact?
+
+        private func resetContact() {
+            finger = nil
+            contact = nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            resetContact()
+        }
+
+        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            resetContact()
+            guard touch.phase == .began, window != nil,
+                  fixture?.t18ReleaseReady == true,
+                  let start = T18ReleaseContact(touch.location(in: self), at: touch.timestamp, in: bounds)
+            else { return false }
+            finger = touch
+            contact = start
+            return true
+        }
+
+        private func track(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard touch === finger, let window, fixture?.t18ReleaseReady == true else { return false }
+            func accepts(_ sample: UITouch) -> Bool {
+                window.hitTest(sample.location(in: window), with: event) === self
+                    && contact?.track(sample.location(in: self), at: sample.timestamp, in: bounds) == true
+            }
+            for sample in event?.coalescedTouches(for: touch) ?? [] {
+                guard accepts(sample) else { return false }
+            }
+            return accepts(touch)
+        }
+
+        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+            guard track(touch, with: event) else { resetContact(); return false }
+            return true
+        }
+
+        override func cancelTracking(with event: UIEvent?) {
+            resetContact()
+            super.cancelTracking(with: event)
+        }
+
+        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+            defer { resetContact() }
+            guard let touch, touch.phase == .ended, let fixture,
+                  track(touch, with: event), let contact else { return }
+            Task144ControlGestureObservation.record("contact.seconds.\(contact.duration)",
+                control: accessibilityIdentifier ?? "")
+            guard contact.heldForOneSecond else { return }
+            Task144ControlGestureObservation.record("perform-entry", control: accessibilityIdentifier ?? "")
+            fixture.release()
+        }
+    }
+
+    func makeUIView(context: Context) -> Control {
+        let control = Control(frame: .zero)
+        control.isAccessibilityElement = true
+        control.accessibilityLabel = "Release controlled transport"
+        control.accessibilityTraits = .button
+        control.accessibilityIdentifier = identifier
+        return control
+    }
+
+    func updateUIView(_ control: Control, context: Context) {
+        control.fixture = fixture
+        control.accessibilityValue = fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender()
+    }
+}
+
 private struct Task144ControlledRootControls: View {
     @ObservedObject var fixture: Task144LocalAvailabilityRootFixture
     let controlPrefix: String
@@ -6681,7 +7173,8 @@ private struct Task144ControlledRootControls: View {
             }
             if ProcessInfo.processInfo.environment["TASK145_T14_OBSERVATION"] == "1"
                 || ["cycles", "repeated-material"].contains(ProcessInfo.processInfo.environment["TASK145_T19_UI"] ?? "")
-                || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" {
+                || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1"
+                || Task145PerformanceConfiguration.measures {
                 // Long witnesses append real facts. Keep their eager public
                 // markers within one fixed band instead of shrinking the app
                 // viewport as the passive ledger grows. Controls stay outside.
@@ -6694,7 +7187,7 @@ private struct Task144ControlledRootControls: View {
                         }
                     }
                 }
-                .frame(height: ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" ? 32 : 96)
+                .frame(height: Task145PerformanceConfiguration.measures || ProcessInfo.processInfo.environment["TASK146_C3_COMPACT_FACT_BAND"] == "1" ? 32 : 96)
             } else {
                 ForEach(displayedFacts, id: \.self) { fact in
                     Text(fact).font(.system(size: 8)).accessibilityIdentifier(fact)
@@ -6726,7 +7219,7 @@ private struct Task144ControlledRootControls: View {
                         .accessibilityIdentifier("task145.t13.storage-restore")
                     Text("Observe SDK and local scope")
                         .padding(8).contentShape(Rectangle())
-                        .onLongPressGesture(minimumDuration: 1) { fixture.observeAuthStorageBoundary() }
+                        .onLongPressGesture(minimumDuration: 1) { fixture.observeAuthStorageBoundary(releaseDiscovery: true) }
                         .accessibilityAddTraits(.isButton)
                         .accessibilityIdentifier("task145.t13.observe")
                     Text("SDK local access observation")
@@ -6805,20 +7298,32 @@ private struct Task144ControlledRootControls: View {
                     }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("\(controlPrefix).state-update")
-                Text("Release controlled transport")
-                    .padding(8).contentShape(Rectangle())
-                    .onLongPressGesture(minimumDuration: 1) {
-                        Task144ControlGestureObservation.record("perform-entry", control: "\(controlPrefix).release")
-                        fixture.release()
-                        Task144ControlGestureObservation.record(
-                            "returned.fact-present.\(fixture.facts.contains("task144.controlled.released"))",
-                            control: "\(controlPrefix).release")
-                    } onPressingChanged: { pressing in
-                        Task144ControlGestureObservation.record("pressing.\(pressing)", control: "\(controlPrefix).release")
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityValue(fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender())
-                    .accessibilityIdentifier("\(controlPrefix).release")
+                if fixture.hasIndependentDomainHold {
+                    Task146DomainReleaseControl(fixture: fixture, identifier: "\(controlPrefix).release")
+                        .frame(height: 44)
+                } else if fixture.preparesT18Action {
+                    Text("Release controlled transport")
+                        .padding(8)
+                        .accessibilityHidden(true)
+                        .overlay {
+                            T18ReleaseInput(fixture: fixture, identifier: "\(controlPrefix).release")
+                        }
+                } else {
+                    Text("Release controlled transport")
+                        .padding(8).contentShape(Rectangle())
+                        .onLongPressGesture(minimumDuration: 1) {
+                            Task144ControlGestureObservation.record("perform-entry", control: "\(controlPrefix).release")
+                            fixture.release()
+                            Task144ControlGestureObservation.record(
+                                "returned.fact-present.\(fixture.facts.contains("task144.controlled.released"))",
+                                control: "\(controlPrefix).release")
+                        } onPressingChanged: { pressing in
+                            Task144ControlGestureObservation.record("pressing.\(pressing)", control: "\(controlPrefix).release")
+                        }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityValue(fixture.automaticReadback + Task144RootObservation.snapshotAtRealRender())
+                        .accessibilityIdentifier("\(controlPrefix).release")
+                }
             }.font(.caption2)
         }.padding(2).background(.ultraThinMaterial)
             // Observation controls must not consume the product's viewport
@@ -6922,7 +7427,7 @@ private final class Task144NativeNameReadbackView: UIView {
         result["accessibilityActivationPointInScreen"] = String(describing: activation)
         result["isFirstResponder"] = field.isFirstResponder
         result["isEnabled"] = field.isEnabled
-        if fixture.hasR23DraftReview {
+        if fixture.hasR23DraftReview || Task145PerformanceConfiguration.measures {
             if let text = field.text, text.utf8.count <= 256 { result["draft"] = text }
             if let range = field.selectedTextRange {
                 let start = field.offset(from: field.beginningOfDocument, to: range.start)
@@ -7270,6 +7775,19 @@ extension View {
 
 @MainActor
 private final class Task144ControlledShopFetcher: LinkedShopFetching {
+    // Solo T13 arma il contatore dopo la preparazione e il bootstrap iniziale.
+    private var t13Transition = 0
+    private var t13Entries = 0
+    private var t13Returns = 0
+    private var t13Released = 0
+
+    func holdT13Discovery() { t13Transition += 1 }
+    func releaseT13Discovery() { t13Released = t13Transition }
+    var t13Observation: [String: Int] {
+        ["transition": t13Transition, "entries": t13Entries, "returned": t13Returns,
+         "released": t13Released]
+    }
+
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-fetcher-property
     var scopeSwitchControl: Task145ScopeSwitchControl?
 // TASK145_SCOPE_SWITCH_INSERT_END C-fetcher-property
@@ -7278,6 +7796,16 @@ private final class Task144ControlledShopFetcher: LinkedShopFetching {
     let shop: LinkedShop
     init(shop: LinkedShop) { self.shop = shop }
     func fetchLinkedShops() async throws -> [LinkedShop] {
+        if t13Transition > 0 {
+            let transition = t13Transition
+            t13Entries += 1
+            let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+            while t13Released < transition {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            t13Returns += 1
+        }
 // TASK145_SCOPE_SWITCH_INSERT_BEGIN C-membership-provider
         if let scopeSwitchControl { return try await scopeSwitchControl.fetchLinkedShops() }
 // TASK145_SCOPE_SWITCH_INSERT_END C-membership-provider
@@ -7635,6 +8163,49 @@ private final class Task145R4ReviewControl {
     }
 }
 
+nonisolated struct Task145PerformanceServerLedger: Codable, Sendable {
+    let current: RemoteInventoryProductRow
+    var events: [RemoteSyncEventRow]
+    var eventClientIDs: [String: RemoteSyncEventRow]
+    let extraPrices: [RemoteInventoryProductPriceRow]
+
+    private var catalogMaxID: Int64 { events.filter { $0.domain == "catalog" }.map(\.id).max() ?? 41 }
+    private var pricesMaxID: Int64 { events.filter { $0.domain == "prices" }.map(\.id).max() ?? 41 }
+
+    func validateEvents(against checkpoint: ShopSyncRecoveryCheckpoint) throws {
+        guard checkpoint.maxEventID == Int64(41 + events.count),
+              checkpoint.syncEvents.domainMaxIds.catalog == String(catalogMaxID),
+              checkpoint.syncEvents.domainMaxIds.prices == String(pricesMaxID),
+              events.count == eventClientIDs.count,
+              events.enumerated().allSatisfy({ index, row in
+                  row.id == Int64(42 + index) && row.shopID == current.shopID && row.ownerUserID == current.ownerUserID
+                      && (row.domain == "catalog" || row.domain == "prices")
+              }),
+              eventClientIDs.allSatisfy({ key, row in
+                  row.clientEventKey == ShopSyncRecoveryCanonical.sha256(key) && events.contains(row)
+              }) else { throw ShopSyncRecoveryContractError.invalidCheckpoint }
+    }
+
+    func replay(_ key: String, against checkpoint: ShopSyncRecoveryCheckpoint) throws -> RemoteSyncEventRow? {
+        try validateEvents(against: checkpoint)
+        return eventClientIDs[key]
+    }
+
+    @MainActor
+    func publish(using transport: Task145LargeUITransport) async throws {
+        let bytes = try JSONEncoder().encode(self)
+        let file = transport.directory.appendingPathComponent("controlled-server-ledger.json")
+        // Il registro dei riscontri diventa visibile solo dopo il checkpoint.
+        // Se la scrittura fallisce, il confronto al riavvio rifiuta il disallineamento.
+        try await transport.recordServerProduct(current, extraPrices: extraPrices,
+            eventMaxID: Int64(41 + events.count), catalogMaxID: catalogMaxID, pricesMaxID: pricesMaxID)
+        try validateEvents(against: transport.checkpointValue)
+        try await Task.detached(priority: .utility) {
+            try bytes.write(to: file, options: .atomic)
+        }.value
+    }
+}
+
 @MainActor
 private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWriting, SyncAutomaticProductPriceRemoteWriting, SyncEventRecording,
     SyncAutomaticIncrementalRemote, ShopScopedIncrementalRPCAuthorizing,
@@ -7686,44 +8257,36 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
 
 // TASK145_T19_INSERT_END transport-script
     private var eventClientIDs: [String: RemoteSyncEventRow] = [:]
-    private var performanceDirectory: URL?
     private var performanceTransport: Task145LargeUITransport?
     private var performanceSuppliers: [RemoteInventorySupplierRow] = []
     private var performanceCategories: [RemoteInventoryCategoryRow] = []
     private var performancePrices: [RemoteInventoryProductPriceRow] = []
-    private nonisolated struct PerformanceServerLedger: Codable, Sendable {
-        let current: RemoteInventoryProductRow
-        let events: [RemoteSyncEventRow]
-        let eventClientIDs: [String: RemoteSyncEventRow]
-        let extraPrices: [RemoteInventoryProductPriceRow]
-    }
     func configurePerformanceServer(directory: URL, transport: Task145LargeUITransport) throws {
-        performanceDirectory = directory; performanceTransport = transport
+        performanceTransport = transport
         performanceSuppliers = try JSONDecoder().decode([RemoteInventorySupplierRow].self, from: Data(contentsOf: directory.appendingPathComponent("suppliers.json")))
         performanceCategories = try JSONDecoder().decode([RemoteInventoryCategoryRow].self, from: Data(contentsOf: directory.appendingPathComponent("categories.json")))
         let file = directory.appendingPathComponent("controlled-server-ledger.json")
         if FileManager.default.fileExists(atPath: file.path) {
-            let ledger = try JSONDecoder().decode(PerformanceServerLedger.self, from: Data(contentsOf: file))
+            let ledger = try JSONDecoder().decode(Task145PerformanceServerLedger.self, from: Data(contentsOf: file))
             guard ledger.current.id == current.id, ledger.current.ownerUserID == current.ownerUserID,
                   ledger.current.shopID == current.shopID else { throw Fault.unexpectedCall }
+            try ledger.validateEvents(against: transport.checkpointValue)
             current = ledger.current; events = ledger.events; eventClientIDs = ledger.eventClientIDs
             eventCount = events.count; performancePrices = ledger.extraPrices
         } else {
             guard Task145PerformanceConfiguration.mode == "seed" else { throw Fault.unexpectedCall }
-            let ledger = PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
+            let ledger = Task145PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
             try JSONEncoder().encode(ledger).write(to: file, options: .withoutOverwriting)
         }
     }
+    private var performanceLedger: Task145PerformanceServerLedger {
+        Task145PerformanceServerLedger(current: current, events: events,
+            eventClientIDs: eventClientIDs, extraPrices: performancePrices)
+    }
     private func persistPerformanceServer() async throws {
-        guard let performanceDirectory else { return }
-        let ledger = PerformanceServerLedger(current: current, events: events, eventClientIDs: eventClientIDs, extraPrices: performancePrices)
-        let bytes = try JSONEncoder().encode(ledger)
-        try await Task.detached(priority: .utility) {
-            try bytes.write(to: performanceDirectory.appendingPathComponent("controlled-server-ledger.json"), options: .atomic)
-        }.value
-        try await performanceTransport?.recordServerProduct(current, extraPrices: performancePrices, eventMaxID: Int64(41 + events.count),
-            catalogMaxID: events.filter { $0.domain == "catalog" }.map(\.id).max() ?? 41,
-            pricesMaxID: events.filter { $0.domain == "prices" }.map(\.id).max() ?? 41)
+        guard let performanceTransport else { throw Fault.unexpectedCall }
+        try performanceLedger.validateEvents(against: performanceTransport.checkpointValue)
+        try await performanceLedger.publish(using: performanceTransport)
     }
     private let allowsRelatedSave: Bool
     private let saveBControl: Task145SaveBControl?
@@ -8387,10 +8950,14 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
             eventRequests.append(request)
             eventRequestObservations.append("key.\(LocalPendingChangeLogicalKey.privacyHash(request.clientEventID)).replayed.\(eventClientIDs[request.clientEventID] != nil)")
         }
-        if let event = eventClientIDs[request.clientEventID] { performanceSucceeded = true; return .recorded(event) }
-        guard events.count < (Task145PerformanceConfiguration.enabled ? 128 : (allowsRelatedSave ? 3 : 1)) else { throw Fault.unexpectedCall }
-        eventCount += 1
-        let payload: [String: Any] = ["id": String(41 + eventCount), "owner_user_id": current.ownerUserID.uuidString,
+        guard let performanceTransport else { throw Fault.unexpectedCall }
+        if let event = try performanceLedger.replay(request.clientEventID, against: performanceTransport.checkpointValue) {
+            performanceSucceeded = true
+            return .recorded(event)
+        }
+        guard events.count < 128 else { throw Fault.unexpectedCall }
+        let nextEventCount = events.count + 1
+        let payload: [String: Any] = ["id": String(41 + nextEventCount), "owner_user_id": current.ownerUserID.uuidString,
             "shop_id": current.shopID!.uuidString, "domain": request.domain, "event_type": request.eventType,
             "source": request.source ?? "ios", "source_device_key": ShopSyncRecoveryCanonical.sha256(device),
             "client_event_key": ShopSyncRecoveryCanonical.sha256(request.clientEventID), "changed_count": request.changedCount,
@@ -8399,9 +8966,14 @@ private final class Task144ControlledCatalogRemote: SyncAutomaticCatalogRemoteWr
             "requires_full_recovery": false, "created_at": "2026-07-21T12:01:00Z"]
         let recorded = try JSONDecoder().decode(RemoteSyncEventRow.self,
             from: JSONSerialization.data(withJSONObject: payload))
-        events.append(recorded); eventClientIDs[request.clientEventID] = recorded
-        try await persistPerformanceServer()
-        try performanceTransport?.validateRequestDeadline()
+        var updated = performanceLedger
+        updated.events.append(recorded)
+        updated.eventClientIDs[request.clientEventID] = recorded
+        try await updated.publish(using: performanceTransport)
+        events = updated.events
+        eventClientIDs = updated.eventClientIDs
+        eventCount = nextEventCount
+        try performanceTransport.validateRequestDeadline()
         performanceSucceeded = true
         return .recorded(recorded)
     }

@@ -106,6 +106,9 @@ final class AutomaticSyncRuntimeFacade: SyncAutomaticRuntimeProviding {
     private var cancellationGeneration = UUID()
 
     #if DEBUG
+    /// Join the existing cancellation chain without entering account replacement.
+    var cancellationTailForTesting: Task<Void, Never>? { cancellationTail }
+
     var cancellationLifecycleObservationForTesting: AutomaticSyncCancellationLifecycleObservation? {
         didSet { cancellationLifecycleObservationForTesting?.bindEngine(engine) }
     }

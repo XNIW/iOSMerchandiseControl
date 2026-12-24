@@ -1707,6 +1707,23 @@ final class SyncOrchestrator: ObservableObject {
 
     private func completeForegroundTask(invocationID: UUID, runDeferred: Bool = true) {
         guard foregroundInvocationID == invocationID else { return }
+        if runDeferred, Task.isCancelled, !isStopped, !isAccountStoreReplacementInProgress,
+           currentScenePhase == .active, didReachInteractiveUI, hasDeferredForegroundCheck,
+           deferredForegroundSource == .rootForeground
+                || deferredForegroundSource == .networkReconnect || deferredForegroundSource == .releaseCard,
+           stateStore.state.phase == .recoveryRequired, storeGenerationController?.activeManifest != nil,
+           stateStore.pendingRecoveryJournal?.mode == .sameScopeRecovery {
+            // cancelForegroundCheck ha scartato gli intenti precedenti. Il nuovo
+            // intento non può acquisire il perimetro nel task annullato. Manteniamo
+            // occupato lo stesso posto fino alla chiusura, ancora revocabile, e
+            // lasciamo alla normale ammissione tutti i controlli sulla richiesta.
+            foregroundTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.completeForegroundTask(invocationID: invocationID,
+                    runDeferred: self.currentScenePhase == .active && !self.isAccountStoreReplacementInProgress)
+            }
+            return
+        }
         backgroundScheduler.schedule(reason: .foregroundCompletion)
         stateStore.abandonPresentationInvocation(invocationID)
         foregroundTask = nil

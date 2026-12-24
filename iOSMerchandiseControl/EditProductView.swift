@@ -1095,6 +1095,23 @@ struct EditProductView: View {
         self.pendingImageURL = nil
     }
 
+    static func hasBarcodeConflict(_ barcode: String, excluding target: Product, in context: ModelContext) throws -> Bool {
+        // Il valore del modulo è già validato. La regola strict può togliere
+        // spazi esterni, quindi la sola uguaglianza SQL perderebbe i duplicati
+        // storici. Ogni candidato deve superare il confronto scalare originale.
+        var request = FetchDescriptor<Product>()
+        if !barcode.isEmpty, barcode.utf8.allSatisfy({ (32...126).contains($0) }) {
+            request.predicate = #Predicate { $0.barcode.contains(barcode) }
+        }
+        let key = ProductImportCore.strictIdentityKey(barcode)
+        return try context.fetch(request).contains { product in
+            guard product.persistentModelID != target.persistentModelID else { return false }
+            let candidate = CatalogTextPolicy.strict(product.barcode, required: true,
+                maximumUTF16Length: CatalogTextField.barcode.maximumUTF16Length).value
+            return candidate.map(ProductImportCore.strictIdentityKey) == key
+        }
+    }
+
     private func save() {
         #if DEBUG
         PilotCommitTrace.b6SourceMutationBegin(categories: ["create", "update", "price"])
@@ -1215,23 +1232,7 @@ struct EditProductView: View {
                     userChangedFields = Self.createChangedFields
                     operation = .create
                 }
-                let hasBarcodeConflict = try freshContext.fetch(
-                    FetchDescriptor<Product>()
-                ).contains(where: {
-                    let canonicalBarcode = CatalogTextPolicy.strict(
-                        $0.barcode,
-                        required: true,
-                        maximumUTF16Length:
-                            CatalogTextField.barcode.maximumUTF16Length
-                    ).value
-                    return $0.persistentModelID != target.persistentModelID
-                        && canonicalBarcode.map(
-                            ProductImportCore.strictIdentityKey
-                        ) == ProductImportCore.strictIdentityKey(
-                            formDraft.barcode
-                        )
-                })
-                guard !hasBarcodeConflict else {
+                guard try !Self.hasBarcodeConflict(formDraft.barcode, excluding: target, in: freshContext) else {
                     throw Task126OwnerStoreGateError.localRemoteConflictRequiresReview
                 }
 

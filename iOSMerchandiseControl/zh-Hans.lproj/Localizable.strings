@@ -753,6 +753,10 @@
 "database.row.supplier" = "供应商：%@";
 "database.row.category" = "分类：%@";
 "database.no_file_to_share" = "没有可分享的文件。";
+"catalog.scan.create" = "创建商品";
+"catalog.scan.offline" = "离线副本中没有此条码。是否添加并在重新联网后同步？";
+"catalog.scan.verify" = "此条码需要联网验证。";
+"catalog.scan.failed" = "无法读取商品目录。请重试。";
 "database.scanner_title" = "商品扫描器";
 "database.export.title" = "导出商品";
 "database.export.message" = "选择要作为 Excel 文件共享的内容。";
@@ -1992,3 +1996,9 @@
 "pos.notice.notFound" = "该销售不可用。";
 "pos.notice.repositioned" = "位置已更新：该记录不在本次重新加载的列表上限内。";
 "pos.notice.cacheLimit" = "已达到列表内存上限。请选择较短期间。";
+"catalog.partial" = "部分目录 · 只读";
+"catalog.unavailable" = "请连接网络以更新目录";
+"catalog.denied" = "无权访问。请检查账户和权限。";
+"catalog.verifying" = "正在在线验证";
+"catalog.no_match" = "未找到匹配的商品";
+"catalog.updated" = "更新时间";

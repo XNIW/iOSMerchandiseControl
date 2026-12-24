@@ -102,6 +102,14 @@ struct CatalogRemoteSupabaseAdapter: SyncAutomaticCatalogRemoteWriting {
     }
 
     func updateProduct(id: UUID, payload: SyncAutomaticProductUpdatePayload) async throws -> RemoteInventoryProductRow {
+        // Only the existing tombstone command uses this route. Never degrade
+        // a product edit to an unconditional PATCH, even through an old seal.
+        guard let deletedAt = payload.deletedAt, SyncCatalogConditionalVersion.isValidTimestamp(deletedAt),
+              payload == SyncAutomaticProductUpdatePayload(barcode: nil, itemNumber: nil, productName: nil,
+                secondProductName: nil, purchasePrice: nil, retailPrice: nil, supplierID: nil,
+                categoryID: nil, stockQuantity: nil, deletedAt: deletedAt) else {
+            throw SupabaseTransportClientError.schemaDrift(message: "Product edit requires a version.")
+        }
         _ = try Task126OwnerStoreGate.requireCurrentAutomaticScope()
         let row: RemoteInventoryProductRow = try await query.updateRow(
             payload,
@@ -147,7 +155,7 @@ struct CatalogRemoteSupabaseAdapter: SyncAutomaticCatalogRemoteWriting {
     }
 }
 
-extension CatalogRemoteSupabaseAdapter: SyncAutomaticCatalogIncrementalReading {
+extension CatalogRemoteSupabaseAdapter: SyncVersionedCatalogRemote {
     func fetchCatalogByIDs(
         supplierIDs: Set<UUID>,
         categoryIDs: Set<UUID>,

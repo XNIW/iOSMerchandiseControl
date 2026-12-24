@@ -138,12 +138,45 @@ final class LocalRootPresentationState: ObservableObject {
         var selectedTab: Int?
         var databaseSection = "products"
         var barcodeFilter = ""
+        var exactBarcode: Data?
         var namedEntityFilter = ""
         var storefrontFilter = "all"
-        var productScrollAnchor: String?
+        var productScrollAnchor: Data?
         var editor: EditorDraft?
         var savedProduct: LocalProductSaveReceipt?
         var catalogConflictReviewRequest: CatalogConflictReviewRequest?
+    }
+
+    /// Only a query and a scroll target cross the first activation. No rows,
+    /// continuation tokens, permission decisions or model references survive.
+    struct CatalogPosition {
+        let owner: UUID
+        let shop: UUID
+        let deviceHash: String
+        let filter: String
+        let anchor: Data?
+        let exact: Data?
+        let stillCurrent: @MainActor () -> Bool
+    }
+
+    private var pendingPosition: CatalogPosition?
+
+    func rememberCatalogPosition(_ position: CatalogPosition?, presentationID: String?) {
+        guard let presentationID, presentationID == self.presentationID, scope == nil else { return }
+        pendingPosition = position
+    }
+
+    func resumeCatalog(presentationID: String) -> Values? {
+        guard self.presentationID == presentationID, localAccessAdmitted,
+              let scope, let position = pendingPosition else { return nil }
+        pendingPosition = nil
+        guard scope.shopID == position.shop, scope.deviceIdentityHash == position.deviceHash,
+              scope.accountHash == AccountBindingStore.accountHash(for: position.owner),
+              position.stillCurrent() else { return nil }
+        values.barcodeFilter = position.filter
+        values.productScrollAnchor = position.anchor
+        values.exactBarcode = position.exact
+        return values
     }
 
     private struct Scope: Equatable {

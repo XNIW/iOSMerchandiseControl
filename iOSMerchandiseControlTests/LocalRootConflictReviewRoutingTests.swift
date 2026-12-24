@@ -3,6 +3,34 @@ import XCTest
 
 @MainActor
 final class LocalRootConflictReviewRoutingTests: XCTestCase {
+    func testFirstCatalogPositionSurvivesOnlyOneMatchingActivation() async throws {
+        for mismatch in ["none", "user", "shop", "device", "generation"] {
+            let state = LocalRootPresentationState()
+            let owner = UUID(), target = manifest(owner: owner)
+            let anchor = Data("000041".utf8)
+            state.advanceStoreGeneration(presentationID: "preview")
+            XCTAssertNil(state.admit(manifest: nil, ownerUserID: owner,
+                                     presentationID: "preview", localAccessPermitted: false))
+            state.rememberCatalogPosition(.init(owner: mismatch == "user" ? UUID() : owner,
+                shop: mismatch == "shop" ? UUID() : target.shopID,
+                deviceHash: mismatch == "device" ? "other" : target.deviceIdentityHash,
+                filter: "000041", anchor: anchor, exact: anchor,
+                stillCurrent: { mismatch != "generation" }), presentationID: "preview")
+            state.advanceStoreGeneration(presentationID: "local")
+            state.rememberCatalogPosition(nil, presentationID: "preview")
+            XCTAssertNil(state.resumeCatalog(presentationID: "local"))
+            _ = state.admit(manifest: target, ownerUserID: owner,
+                            presentationID: "local", localAccessPermitted: true)
+            let value = state.resumeCatalog(presentationID: "local")
+            if mismatch == "none" {
+                XCTAssertEqual(value?.barcodeFilter, "000041")
+                XCTAssertEqual(value?.productScrollAnchor, anchor)
+                XCTAssertEqual(value?.exactBarcode, anchor)
+            } else { XCTAssertNil(value) }
+            XCTAssertNil(state.resumeCatalog(presentationID: "local"))
+        }
+    }
+
     func testUnqualifiedOrStaleRootCannotRequestConflictReview() async {
         let state = LocalRootPresentationState()
         state.advanceStoreGeneration(presentationID: "A")
