@@ -122,7 +122,7 @@ final class Task139ProductImageAddendumTests: XCTestCase {
         // La pagina che ospita la miniatura può essere ancora in memoria
         // mentre si consultano fornitori e categorie.
         let root = try sourceSlice(source, from: "                databaseContent\n",
-                                   through: ".onChange(of: barcodeFilter)")
+                                   through: ".onChange(of: catalogSearch)")
         XCTAssertTrue(root.contains("ModelContext.didSave"))
         XCTAssertTrue(root.contains("Self.savedCatalogContainer"))
         let pages = try sourceSlice(source, from: "private var productsContent: some View",

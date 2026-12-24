@@ -1859,8 +1859,15 @@ struct DatabaseView: View {
     @State private var catalogPage: DisplayedPage?
     @State private var catalogReadError: PageRequest?
 
+    // A read proof may be withdrawn and published again for the same store,
+    // owner and lease. Resume a pending filter only on the new qualification.
+    struct CatalogPageScope: Equatable {
+        let access: CatalogLocalReader.Scope
+        let qualification: Int
+    }
+
     private struct PageRequest: Equatable {
-        let scope: CatalogLocalReader.Scope
+        let scope: CatalogPageScope
         let filter: CatalogWindow.Filter
         let revision: UInt64
         let window: CatalogWindow
@@ -1880,7 +1887,21 @@ struct DatabaseView: View {
     @State private var savedProductReceipt: LocalProductSaveReceipt?
     @State private var savedProductReadback: LocalProductSaveReadback?
     @State private var selectedDatabaseSection: DatabaseSection = .products
-    @State private var barcodeFilter: String = ""
+    struct CatalogSearch: Equatable {
+        let text: String
+        let exact: Data?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.text.utf8.elementsEqual(rhs.text.utf8) && lhs.exact == rhs.exact
+        }
+
+        func scanned(_ code: String) -> Self {
+            Self(text: code, exact: exact.map { _ in Data(code.utf8) })
+        }
+    }
+
+    @State private var catalogSearch = CatalogSearch(text: "", exact: nil)
+    private var barcodeFilter: String { catalogSearch.text }
     @State private var namedEntityFilter: String = ""
     @State private var storefrontFilter: StorefrontListFilter = .all
     @State private var showAddSheet = false
@@ -1894,10 +1915,8 @@ struct DatabaseView: View {
     @State private var mountedPresentationID: String?
     @State private var editorRestorationAttemptedPresentationID: String?
     @State private var productScrollAnchor: Data?
-    @State private var restoringBarcodeFilter: String?
     @State private var restoringStorefrontFilter: StorefrontListFilter?
     @State private var restoredAnchor: Data?
-    @State private var exactPreviewCode: Data?
     
     @State private var cameraScan: CatalogLocalReader.Scan?
     private var showScanner: Bool { cameraScan != nil }
@@ -3671,7 +3690,9 @@ struct DatabaseView: View {
                         Task144RootObservation.performanceMark("searchBroadInputComplete", facts: "actual-binding-complete;broad-fixed-prefix")
                     }
                     #endif
-                    barcodeFilter = newValue
+                    if !barcodeFilter.utf8.elementsEqual(newValue.utf8) {
+                        setCatalogSearch(.init(text: newValue, exact: nil))
+                    }
                 } else {
                     namedEntityFilter = newValue
                 }
@@ -3775,10 +3796,18 @@ struct DatabaseView: View {
         .background(Color(.systemGroupedBackground))
     }
 
+    // Keep the search and its cursor reset in the same mutation. A reset
+    // in onChange used to cancel a second task for each character.
+    private func setCatalogSearch(_ value: CatalogSearch, restoring: Bool = false) {
+        guard catalogSearch != value else { return }
+        invalidateCatalog(reset: !restoring)
+        catalogSearch = value
+    }
+
     private func clearActiveSearch() {
         switch selectedDatabaseSection {
         case .products:
-            barcodeFilter = ""
+            setCatalogSearch(.init(text: "", exact: nil))
         case .suppliers, .categories:
             namedEntityFilter = ""
         }
@@ -3823,7 +3852,7 @@ struct DatabaseView: View {
             Text(L("database.empty.filtered_body"))
         } actions: {
                 Button {
-                    barcodeFilter = ""
+                    setCatalogSearch(.init(text: "", exact: nil))
                     storefrontFilter = .all
                 } label: {
                 Label(L("database.search.clear"), systemImage: "xmark.circle")
@@ -3858,8 +3887,10 @@ struct DatabaseView: View {
         case .conflict: storefrontAuthoringStore.conflictedProductIDs
         default: storefrontAuthoringStore.filteredProductIDs
         }
-        return PageRequest(scope: .init(context, owner: currentPendingOwnerUserID),
-                           filter: .init(barcodeFilter, allowed: allowed, exact: exactPreviewCode),
+        let scope = CatalogPageScope(access: .init(context, owner: currentPendingOwnerUserID),
+                                     qualification: generationController.localBodyQualificationRevision)
+        return PageRequest(scope: scope,
+                           filter: .init(barcodeFilter, allowed: allowed, exact: catalogSearch.exact),
                            revision: catalogRevision, window: catalogWindow,
                            presentation: generationController.presentationID)
     }
@@ -3911,6 +3942,7 @@ struct DatabaseView: View {
     }
 
     private func updateCatalog(_ request: PageRequest) async {
+        guard request != catalogReadError else { return }
         let prior = catalogPage
         let restore = prior == nil || prior?.request.revision != request.revision
             || prior?.request.scope != request.scope
@@ -3920,11 +3952,19 @@ struct DatabaseView: View {
         func current() -> Bool {
             guard !Task.isCancelled && isCurrentModelGeneration else { return false }
             // Anche una revoca avvenuta prima della notifica della vista annulla la pubblicazione.
-            if request.scope != pageRequest.scope {
-                if request.revision == catalogRevision { invalidateCatalog(reset: false) }
+            let latest = pageRequest
+            if request.scope != latest.scope {
+                if request.revision == latest.revision { invalidateCatalog(reset: false) }
                 return false
             }
-            return request == pageRequest && localReadIsAllowed(.catalog)
+            guard request == latest else { return false }
+            guard localReadIsAllowed(.catalog) else {
+                // A denied read has finished. Never leave a spinner waiting
+                // for a task that already returned or publish its old rows.
+                catalogReadError = request
+                return false
+            }
+            return true
         }
         do {
             if request.filter.exact == nil && !request.filter.term.isEmpty && prior?.request.filter.term != request.filter.term {
@@ -4347,13 +4387,10 @@ struct DatabaseView: View {
                 .accessibilityHidden(true)
             }
         }
-        .onChange(of: barcodeFilter) { _, value in
-            if restoringBarcodeFilter != value { exactPreviewCode = nil }
-            invalidateCatalog(reset: restoringBarcodeFilter != value)
-            restoringBarcodeFilter = nil
+        .onChange(of: catalogSearch) { _, value in
             localPresentation?.update(presentationID: mountedPresentationID) {
-                $0.barcodeFilter = value
-                $0.exactBarcode = exactPreviewCode
+                $0.barcodeFilter = value.text
+                $0.exactBarcode = value.exact
             }
         }
         .onChange(of: namedEntityFilter) { _, value in
@@ -4791,7 +4828,6 @@ struct DatabaseView: View {
         ) else { return }
         if editorPresentationID == nil {
             let values = localPresentation?.resumeCatalog(presentationID: generationController.presentationID) ?? values
-            exactPreviewCode = values.exactBarcode
             // A fully admitted root with an empty draft has no editor to attach.
             // If admission was deferred, a later retained draft can still attach.
             if values.editor == nil {
@@ -4803,10 +4839,9 @@ struct DatabaseView: View {
                 String(describing: $0) == values.databaseSection
             } ?? .products
             let filter = StorefrontListFilter(rawValue: values.storefrontFilter) ?? .all
-            if barcodeFilter != values.barcodeFilter { restoringBarcodeFilter = values.barcodeFilter }
             if storefrontFilter != filter { restoringStorefrontFilter = filter }
             restoredAnchor = values.productScrollAnchor
-            barcodeFilter = values.barcodeFilter
+            setCatalogSearch(.init(text: values.barcodeFilter, exact: values.exactBarcode), restoring: true)
             namedEntityFilter = values.namedEntityFilter
             storefrontFilter = filter
             productScrollAnchor = values.productScrollAnchor
@@ -4957,8 +4992,8 @@ struct DatabaseView: View {
         resolvedStorefrontScope(auth: supabaseAuthViewModel, shopContext: shopContextStore)
     }
 
-    private var storefrontFilterTaskID: String {
-        "\(storefrontScope?.cacheNamespace ?? "none").\(storefrontFilter.rawValue).\(barcodeFilter)"
+    private var storefrontFilterTaskID: Data {
+        Data("\(storefrontScope?.cacheNamespace ?? "none").\(storefrontFilter.rawValue).\(barcodeFilter)".utf8)
     }
 
     private func dismissProductPresentationsForImageScopeChange() {
@@ -4993,7 +5028,7 @@ struct DatabaseView: View {
                 && localReadIsAllowed(.catalog)
         }
         guard !cleaned.isEmpty, current() else { return }
-        barcodeFilter = cleaned
+        setCatalogSearch(catalogSearch.scanned(cleaned))
         func notify(_ key: String, canCreate: Bool = false) {
             scanNotice = .init(scan: scan, code: cleaned, message: key, canCreate: canCreate)
         }

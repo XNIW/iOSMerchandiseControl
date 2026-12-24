@@ -646,9 +646,23 @@ final class CatalogTextIntegrationTests: XCTestCase {
             "Æ", "ß", "あ", "Ａ", "😀", "𠀀", "☕", "𐐀", "٣", "９", "ε", "Ω", "ö", "ø",
             "Č", "🧾", "가", "５", "e\u{301}"
         ]
+        let restored = DatabaseView.CatalogSearch(text: "é", exact: Data("é".utf8))
+        let scanned = restored.scanned("e\u{301}")
+        XCTAssertNotEqual(restored, scanned)
+        XCTAssertEqual(scanned.exact, Data("e\u{301}".utf8))
+        XCTAssertEqual(Data(scanned.text.utf8), scanned.exact)
+        let typed = DatabaseView.CatalogSearch(text: "é", exact: nil)
+        XCTAssertNotEqual(typed, restored)
+        XCTAssertNotEqual(typed, typed.scanned("e\u{301}"))
+        XCTAssertNil(typed.scanned("e\u{301}").exact)
         let expected = codes.map { Data($0.utf8) }.sorted { $0.lexicographicallyPrecedes($1) }
         for code in codes { context.insert(Product(barcode: code, productName: "Sonda 619")) }
         try context.save()
+        for search in [restored, scanned] {
+            let item = try XCTUnwrap(CatalogLocalReader.exact(search.text, in: context))
+            let filtered = try CatalogWindow().search(in: context, filter: .init(search.text, exact: search.exact))
+            XCTAssertEqual(filtered.codes.map { Data($0.utf8) }, [item.databaseRowID])
+        }
         for text in ["", "619", "Sonda"] {
             var result: [Data] = []
             for offset in stride(from: 0, to: expected.count, by: CatalogWindow.step) {
@@ -686,6 +700,13 @@ final class CatalogTextIntegrationTests: XCTestCase {
     }
 
     private func assertNumericSearch(in context: ModelContext) throws {
+        let owner = UUID()
+        let access = CatalogLocalReader.Scope(context, owner: owner)
+        let pageScope = DatabaseView.CatalogPageScope(access: access, qualification: 3)
+        XCTAssertEqual(pageScope, .init(access: access, qualification: 3))
+        XCTAssertNotEqual(pageScope, .init(access: access, qualification: 4),
+                          "A new body proof must restart the same filter even if its lease is unchanged")
+        XCTAssertNotEqual(pageScope, .init(access: .init(context, owner: UUID()), qualification: 3))
         let supplier = Supplier(name: "Terra 876")
         let category = ProductCategory(name: "茶具 765")
         context.insert(supplier)
