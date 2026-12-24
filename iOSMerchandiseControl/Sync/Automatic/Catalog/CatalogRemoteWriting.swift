@@ -13,6 +13,11 @@ protocol SyncAutomaticCatalogRemoteWriting: Sendable {
     ) async throws -> [RemoteInventoryProductRow]
 }
 
+/// The reader must return the very version consumed by the conditional
+/// writer. An independent pull feed alone gives no such guarantee (e.g.
+/// the controlled transport replaying historical immutable envelopes).
+protocol SyncVersionedCatalogRemote: SyncAutomaticCatalogRemoteWriting, SyncAutomaticCatalogIncrementalReading {}
+
 extension SyncAutomaticCatalogRemoteWriting {
     func updateProductConditionally(
         id: UUID, payload: SyncAutomaticProductUpdatePayload,

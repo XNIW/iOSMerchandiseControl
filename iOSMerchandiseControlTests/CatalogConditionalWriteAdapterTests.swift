@@ -156,6 +156,13 @@ final class CatalogConditionalWriteAdapterTests: XCTestCase {
         let adapter = CatalogRemoteSupabaseAdapter(remote: fixture.transport, conditionalScope: {
             try Task126OwnerStoreGate.requireCurrentAutomaticScope(defaults: scopeDefaults.value)
         })
+        let versioned: any SyncVersionedCatalogRemote = adapter
+        do {
+            _ = try await versioned.updateProduct(id: fixture.row().id,
+                payload: CatalogConflictProductValues(row: fixture.row()).updatePayload)
+            XCTFail("An ordinary edit cannot bypass the conditional endpoint")
+        } catch SupabaseTransportClientError.schemaDrift { }
+        XCTAssertTrue(fixture.recorder.requests.isEmpty)
         fixture.recorder.response = try JSONEncoder().encode([fixture.row()])
         fixture.recorder.businessResponseHook = {
             scopeDefaults.value.set("different-account", forKey: "mobile.shopContext.activeAccountHash.v1")

@@ -85,7 +85,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
             for changeID in preparation.changeIDs {
                 let prepared: PreparedCatalogMutation?
                 do {
-                    let reader = remote as? any SyncAutomaticCatalogIncrementalReading
+                    let reader = remote as? any SyncVersionedCatalogRemote
                     func prepare(_ observed: ObservedProduct? = nil) throws -> PreparedCatalogMutation? {
                         try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope,
                             defaults: defaults) { context in

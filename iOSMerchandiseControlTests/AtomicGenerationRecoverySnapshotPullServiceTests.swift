@@ -3596,11 +3596,12 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
             ownerUserID: fixture.ownerUserID, defaults: fixture.defaults) { context in
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             let accumulator = LocalPendingChangeAccumulator(context: context,
                 ownerUserID: fixture.ownerUserID, storeIdentity: original.storeIdentity)
             let change = try XCTUnwrap(accumulator.recordProductChange(product: product, operation: .update,
-                origin: .manualCatalogSave, changedFields: ["stockQuantity"]))
+                origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline))
             let history = HistoryEntry(id: "ACK_SCOPE_PENDING", timestamp: Date(timeIntervalSince1970: 1_784_635_200),
                 data: [["Item", "Quantity"], ["Independent pending history", "1"]], uid: UUID())
             context.insert(history)
@@ -11179,10 +11180,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: proof.fixture.ownerUserID, defaults: proof.fixture.defaults) { context in
             let id = proof.productID
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == id })).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             try LocalPendingChangeAccumulator(context: context, ownerUserID: proof.fixture.ownerUserID,
                 storeIdentity: proof.scope.storeIdentity).recordProductChange(
-                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"])
+                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline)
             try context.save()
         }
         proof.stateStore.updatePhase(.pushing)
@@ -11190,6 +11192,8 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             remote: proof.remote, defaults: proof.fixture.defaults).pushPendingCatalog(ownerUserID: proof.fixture.ownerUserID)
         XCTAssertEqual(pushed.productUpdates, 1)
         XCTAssertEqual(proof.remote.catalogPushCallCount, 1)
+        let readsAfterPush = proof.remote.catalogFetchCallCount
+        XCTAssertEqual(readsAfterPush, 1, "The edit must check exactly one remote version before the PATCH")
         let beforeRegistration = ModelContext(proof.fixture.controller.modelContainer)
         XCTAssertEqual(try beforeRegistration.fetch(FetchDescriptor<LocalPendingChange>()).first?.status, .acknowledged)
         let eventsBefore = try beforeRegistration.fetch(FetchDescriptor<SyncEventOutboxEntry>()).filter { $0.domain == "catalog" }
@@ -11216,7 +11220,7 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertNotNil(selfResult.continuationReceipt)
         XCTAssertFalse(selfResult.verifiedConvergence)
         XCTAssertEqual(ordinaryWatermark(fixture: proof.fixture), 42)
-        XCTAssertEqual(proof.remote.catalogFetchCallCount, 0, "Self ACK must never targeted-fetch its already applied row")
+        XCTAssertEqual(proof.remote.catalogFetchCallCount - readsAfterPush, 0, "Self ACK must never targeted-fetch its already applied row")
         proof.stateStore.recordRunResult(selfResult)
         XCTAssertEqual(proof.stateStore.state.phase, .idle)
         proof.remote.replace(event: try ordinaryContinuationEvent(fixture: proof.fixture, productID: proof.productID, id: 43),
@@ -11251,10 +11255,11 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: proof.fixture.ownerUserID, defaults: proof.fixture.defaults) { context in
             let id = proof.productID
             let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == id })).first)
+            let baseline = LocalPendingChangeLogicalKey.productFingerprintHash(product)
             product.stockQuantity = 1
             try LocalPendingChangeAccumulator(context: context, ownerUserID: proof.fixture.ownerUserID,
                 storeIdentity: proof.scope.storeIdentity).recordProductChange(
-                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"])
+                    product: product, operation: .update, origin: .manualCatalogSave, changedFields: ["stockQuantity"], baselineFingerprintHash: baseline)
             try context.save()
         }
         let pushed = try await CatalogPushService(modelContainer: proof.fixture.controller.modelContainer,
@@ -15720,7 +15725,7 @@ nonisolated private final class RI08ContinuationTiming: @unchecked Sendable {
 @MainActor
 private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemote,
     ShopScopedIncrementalRPCAuthorizing, ShopScopedIncrementalFencePersisting,
-    ShopDeviceAuthorizationChecking, SyncAutomaticCatalogRemoteWriting, SyncEventRecording, ShopScopedReconciliationRemoteCountFetching, @unchecked Sendable {
+    ShopDeviceAuthorizationChecking, SyncVersionedCatalogRemote, SyncEventRecording, ShopScopedReconciliationRemoteCountFetching, @unchecked Sendable {
     nonisolated let usesServerAuthorizedShopScope = true
     private let ownerUserID: UUID
     private let shopID: UUID
@@ -15781,22 +15786,34 @@ private final class RI08OrdinaryIncrementalRemote: SyncAutomaticIncrementalRemot
         throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
     }
     func updateProduct(id: UUID, payload: SyncAutomaticProductUpdatePayload) async throws -> RemoteInventoryProductRow {
+        throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
+    }
+    func updateProductConditionally(id: UUID, payload: SyncAutomaticProductUpdatePayload,
+        expectedVersion: SyncCatalogConditionalVersion, changedFields: [String]) async throws -> [RemoteInventoryProductRow] {
+        try expectedVersion.validate()
+        _ = try SyncCatalogConditionalProductWirePayload(payload: payload, changedFields: changedFields)
         _ = try verifiedScope()
         guard let product, product.id == id, payload.stockQuantity == expectedUpdateStockQuantity else {
             throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
         }
+        guard product.ownerUserID == ownerUserID, product.shopID == shopID,
+              changedFields == ["stockQuantity"] else {
+            throw ShopSyncRecoveryContractError.invalidPage(domain: .products)
+        }
         catalogPushCallCount += 1
+        guard product.updatedAt == expectedVersion.expectedUpdatedAt,
+              product.deletedAt == expectedVersion.expectedDeletedAt else { return [] }
         if let catalogRejectionBeforeCommit { throw SyncCatalogWriteRejectedWithoutCommit(sqlstate: catalogRejectionBeforeCommit) }
         let row = RemoteInventoryProductRow(id: id, ownerUserID: ownerUserID, shopID: shopID,
-            barcode: payload.barcode ?? product.barcode, itemNumber: payload.itemNumber ?? product.itemNumber,
-            productName: payload.productName ?? product.productName,
+            barcode: product.barcode, itemNumber: product.itemNumber,
+            productName: product.productName,
             secondProductName: product.secondProductName, purchasePrice: product.purchasePrice,
             retailPrice: product.retailPrice, supplierID: product.supplierID, categoryID: product.categoryID,
             stockQuantity: payload.stockQuantity, updatedAt: catalogResponseUpdatedAt, deletedAt: nil)
         self.product = row
         try beforeCatalogResponse?()
         if let catalogFailureAfterCommit { throw catalogFailureAfterCommit }
-        return row
+        return [row]
     }
     func record(_ request: SyncEventRecordRequest) async throws -> SyncEventRecordResult {
         _ = try verifiedScope()

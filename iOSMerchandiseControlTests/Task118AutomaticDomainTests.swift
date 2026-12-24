@@ -2716,6 +2716,27 @@ final class Task118AutomaticDomainTests: XCTestCase {
     // R23: real writer services with controlled remote outcomes. These are
     // integration tests of durable client behavior, not backend acceptance.
     @MainActor
+    func testFreshEditWithoutBaselineKeepsIntentAndDoesNotIssueAProductWrite() async throws {
+        let owner = UUID()
+        let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+        defer { fixture.cleanup() }
+        let container = try makeContainer()
+        let remote = VersionedCatalogRemote(ownerUserID: owner, shopID: fixture.shopID)
+        let seed = try insertR23CatalogChange(container: container, fixture: fixture, owner: owner, remote: remote,
+            includeBaseline: false)
+        let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+        let first = try await service.pushPendingCatalog(ownerUserID: owner)
+        XCTAssertEqual(first.productUpdates, 0)
+        XCTAssertTrue(remote.conditionalRequests.isEmpty)
+        XCTAssertEqual(remote.persistedProductRow(id: seed.row.id)?.productName, seed.row.productName)
+        let context = ModelContext(container)
+        let pending = try XCTUnwrap(context.fetch(FetchDescriptor<LocalPendingChange>()).first { $0.changeID == seed.changeID })
+        XCTAssertEqual(pending.status, .staleBaseline)
+        XCTAssertNil(pending.lastAttemptAt)
+        XCTAssertEqual(try fetchProduct(barcode: seed.row.barcode, context: context)?.productName, "Saved A")
+    }
+
+    @MainActor
     func testFreshEditUsesRawVersionAndKeepsBothValuesOnFirstConditionalMiss() async throws {
         let owner = UUID()
         let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
@@ -3165,7 +3186,7 @@ final class Task118AutomaticDomainTests: XCTestCase {
 
     @MainActor
     private func insertR23CatalogChange(container: ModelContainer, fixture: Task118AutomaticScopeFixture,
-        owner: UUID, remote: Task118CatalogRemote) throws -> (changeID: String, row: RemoteInventoryProductRow) {
+        owner: UUID, remote: Task118CatalogRemote, includeBaseline: Bool = true) throws -> (changeID: String, row: RemoteInventoryProductRow) {
         let row = RemoteInventoryProductRow(id: UUID(), ownerUserID: owner, shopID: fixture.shopID,
             barcode: "R23-WRITER", itemNumber: "Remote item", productName: "Remote R", secondProductName: nil,
             purchasePrice: 10, retailPrice: 20, supplierID: nil, categoryID: nil, stockQuantity: nil,
@@ -3180,7 +3201,7 @@ final class Task118AutomaticDomainTests: XCTestCase {
             product.productName = "Saved A"
             let change = try XCTUnwrap(LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
                 storeIdentity: fixture.storeIdentity).recordProductChange(product: product, operation: .update,
-                    origin: .manualCatalogSave, changedFields: ["productName"], baselineFingerprintHash: base))
+                    origin: .manualCatalogSave, changedFields: ["productName"], baselineFingerprintHash: includeBaseline ? base : nil))
             try context.save()
             return change.changeID
         }
@@ -3420,7 +3441,7 @@ private enum Task118CatalogRemoteError: Error {
 }
 
 @MainActor
-private final class VersionedCatalogRemote: Task118CatalogRemote, SyncAutomaticCatalogIncrementalReading {
+private final class VersionedCatalogRemote: Task118CatalogRemote, SyncVersionedCatalogRemote {
     var hidden = Set<UUID>()
     var changeBeforeDispatch = false
     func fetchCatalogByIDs(supplierIDs: Set<UUID>, categoryIDs: Set<UUID>, productIDs: Set<UUID>) async throws
