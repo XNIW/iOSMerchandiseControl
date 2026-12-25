@@ -3908,15 +3908,6 @@ struct DatabaseView: View {
         }
     }
 
-    // Keep a single List across the transition from the initial @Query
-    // to the paged reader so SwiftUI retains the visible row identities.
-    private func displayedProducts(_ request: PageRequest) -> DisplayedPage? {
-        if request.filter.unrestricted && request.window == CatalogWindow() { return firstPage(request) }
-        guard let page = catalogPage, page.hasOnlyActiveRows, page.request.filter == request.filter,
-              page.request.presentation == request.presentation, page.request.scope == request.scope else { return nil }
-        return page
-    }
-
     @ViewBuilder
     private var productsContent: some View {
         let request = pageRequest
@@ -3930,6 +3921,15 @@ struct DatabaseView: View {
             }
         }
         .task(id: request) { await updateCatalog(request) }
+    }
+
+    // Keep a single List across the transition from the initial @Query
+    // to the paged reader so SwiftUI retains the visible row identities.
+    private func displayedProducts(_ request: PageRequest) -> DisplayedPage? {
+        if request.filter.unrestricted && request.window == CatalogWindow() { return firstPage(request) }
+        guard let page = catalogPage, page.hasOnlyActiveRows, page.request.filter == request.filter,
+              page.request.presentation == request.presentation, page.request.scope == request.scope else { return nil }
+        return page
     }
 
     nonisolated private static func savedCatalogContainer(_ note: Notification) -> ObjectIdentifier? {
