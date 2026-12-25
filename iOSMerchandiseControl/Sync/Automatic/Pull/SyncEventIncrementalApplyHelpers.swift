@@ -90,9 +90,15 @@ nonisolated struct IncrementalLocalCatalogIdentityIndex {
             guard products.count <= ShopSyncRecoveryLimits.maximumRows(for: .products) else {
                 throw ShopSyncRecoveryContractError.resourceBudgetExceeded(domain: .products)
             }
+            // One membership check per object. Scanning each growing supplier and
+            // category bucket here made a shared relationship quadratic. Distinct
+            // models with the same logical key must still be indexed for review.
+            var seen = Set<ObjectIdentifier>()
+            seen.reserveCapacity(products.count)
             for (index, product) in products.enumerated() {
                 if index.isMultiple(of: 64) { try Task.checkCancellation() }
-                addProduct(product)
+                guard seen.insert(ObjectIdentifier(product)).inserted else { continue }
+                addProduct(product, initialLoad: true)
             }
         }
     }
@@ -229,21 +235,21 @@ nonisolated struct IncrementalLocalCatalogIdentityIndex {
         }
     }
 
-    private mutating func addProduct(_ product: Product) {
+    private mutating func addProduct(_ product: Product, initialLoad: Bool = false) {
         if let remoteID = product.remoteID,
-           productsByRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
+           initialLoad || productsByRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
             productsByRemoteID[remoteID, default: []].append(product)
         }
         if let key = SupabasePullPreviewNormalizer.normalizedBarcode(product.barcode),
-           productsByCanonicalBarcode[key]?.contains(where: { $0 === product }) != true {
+           initialLoad || productsByCanonicalBarcode[key]?.contains(where: { $0 === product }) != true {
             productsByCanonicalBarcode[key, default: []].append(product)
         }
         if let remoteID = product.supplier?.remoteID,
-           productsBySupplierRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
+           initialLoad || productsBySupplierRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
             productsBySupplierRemoteID[remoteID, default: []].append(product)
         }
         if let remoteID = product.category?.remoteID,
-           productsByCategoryRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
+           initialLoad || productsByCategoryRemoteID[remoteID]?.contains(where: { $0 === product }) != true {
             productsByCategoryRemoteID[remoteID, default: []].append(product)
         }
     }

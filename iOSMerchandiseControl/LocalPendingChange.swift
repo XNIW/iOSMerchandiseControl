@@ -456,7 +456,7 @@ nonisolated final class LocalPendingChangeAccumulator {
             barcode: product.barcode
         )
         let intendedHash = intendedFingerprintHash ?? LocalPendingChangeLogicalKey.productFingerprintHash(product)
-        return try recordChange(
+        let change = try recordChange(
             entityKind: .product,
             operation: operation,
             origin: origin,
@@ -466,6 +466,12 @@ nonisolated final class LocalPendingChangeAccumulator {
             intendedFingerprintHash: intendedHash,
             entityRemoteID: product.remoteID
         )
+        if operation == .delete {
+            // The product itself goes away in this transaction. Retain the
+            // displayed revision as a local check, never as the wire value.
+            change?.baseRemoteUpdatedAt = product.remoteUpdatedAt
+        }
+        return change
     }
 
     @discardableResult

@@ -2121,6 +2121,41 @@ final class Task118AutomaticDomainTests: XCTestCase {
         let repeatedUpdatedProductIDs = remote.updatedProductIDs()
         XCTAssertEqual(repeatedUpdatedProductIDs, [remoteID])
         XCTAssertNil(try fetchProduct(barcode: "TASK135_DELETE_REMOTE", context: ModelContext(container)))
+        try await checkVersionedProductArchive()
+    }
+
+    @MainActor
+    private func checkVersionedProductArchive() async throws {
+        for newer in [true, false] {
+            let owner = UUID()
+            let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+            defer { fixture.cleanup() }
+            let container = try makeContainer()
+            let context = ModelContext(container)
+            let remote = VersionedCatalogRemote(ownerUserID: owner, shopID: fixture.shopID)
+            let id = UUID(), version = "2026-10-23T12:00:00.123456Z"
+            let product = Product(barcode: "00001230000", remoteID: id, productName: "Original")
+            product.remoteUpdatedAt = try XCTUnwrap(SupabaseRemoteDateParser.parse(version))
+            context.insert(product)
+            remote.seedProduct(RemoteInventoryProductRow(id: id, ownerUserID: owner, shopID: fixture.shopID,
+                barcode: product.barcode, itemNumber: nil, productName: newer ? "Peer" : "Original",
+                secondProductName: nil, purchasePrice: nil, retailPrice: nil, supplierID: nil, categoryID: nil,
+                stockQuantity: nil, updatedAt: newer ? "2026-10-23T12:00:04.000001Z" : version, deletedAt: nil))
+            let accumulator = LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+                storeIdentity: fixture.storeIdentity)
+            try accumulator.recordProductChange(product: product, operation: .delete,
+                origin: .manualCatalogSave, changedFields: ["tombstone"],
+                baselineFingerprintHash: LocalPendingChangeLogicalKey.productFingerprintHash(product))
+            context.delete(product)
+            try context.save()
+            let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+            let pushed = try await service.pushPendingCatalog(ownerUserID: owner)
+            XCTAssertTrue(remote.productUpdatePayloads().isEmpty)
+            XCTAssertEqual(pushed.productUpdates, newer ? 0 : 1)
+            let pending = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<LocalPendingChange>()).first)
+            XCTAssertEqual(pending.status, newer ? .staleBaseline : .acknowledged)
+            XCTAssertEqual(remote.persistedProductRow(id: id)?.deletedAt == nil, newer)
+        }
     }
 
     @MainActor
@@ -3484,6 +3519,18 @@ private class Task118CatalogRemote: SyncAutomaticCatalogRemoteWriting {
     private(set) var conditionalRequests: [ConditionalRequest] = []
     private(set) var conditionalReturnCounts: [Int] = []
 
+    func archiveProductConditionally(id: UUID, deletedAt: String, expectedVersion: SyncCatalogConditionalVersion)
+        async throws -> [RemoteInventoryProductRow] {
+        guard let old = persistedProductRow(id: id), old.updatedAt == expectedVersion.expectedUpdatedAt,
+              old.deletedAt == nil else { return [] }
+        let row = RemoteInventoryProductRow(id: id, ownerUserID: old.ownerUserID, shopID: old.shopID,
+            barcode: old.barcode, itemNumber: old.itemNumber, productName: old.productName,
+            secondProductName: old.secondProductName, purchasePrice: old.purchasePrice, retailPrice: old.retailPrice,
+            supplierID: old.supplierID, categoryID: old.categoryID, stockQuantity: old.stockQuantity,
+            updatedAt: "2026-10-23T12:00:04.000002Z", deletedAt: deletedAt)
+        seedProduct(row)
+        return [row]
+    }
     func seedProduct(_ row: RemoteInventoryProductRow) { persistedProductRows[row.id] = row }
 
 

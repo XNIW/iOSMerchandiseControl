@@ -45,6 +45,11 @@ nonisolated enum LocalPendingBusinessAttemptStore {
     /// Only a new, versioned preparation can prove there was no earlier HTTP
     /// dispatch. A legacy count of zero is not such proof. Persisting in-flight
     /// before HTTP makes a crash conservative at every subsequent invocation.
+    /// The replay was rejected, but an earlier dispatch could have committed.
+    /// Preserve the immutable seal and require reconciliation before sending it again.
+    struct ReplayRequiresReconciliation: Error {}
+    private static let rejectedReplay = "catalog_replay_requires_reconciliation"
+
     static func beginCatalogDispatch(pending: LocalPendingChangeCASToken, context: ModelContext,
                                      scope: Task126VerifiedOwnerStoreScope) throws -> CatalogDispatchWitness {
         guard let sealed = try entry(changeID: pending.changeID, context: context) else {
@@ -58,6 +63,10 @@ nonisolated enum LocalPendingBusinessAttemptStore {
         guard rows.count == 1, let row = rows.first, pending.matches(row), header.pending == pending,
               try !LocalCatalogConflictResolutionStore.resolvedChangeIDs(context: context).contains(id) else {
             throw SyncStoreGenerationError.activationReadBackFailed
+        }
+        if sealed.lastErrorKindRaw == "catalog_outcome_unconfirmed_v1",
+           sealed.lastErrorCode == rejectedReplay {
+            throw ReplayRequiresReconciliation()
         }
         let hadPriorUnknown = sealed.lastErrorKindRaw != "catalog_prepared_not_dispatched_v2" || sealed.attemptCount != 0
         guard sealed.attemptCount >= 0, sealed.attemptCount < Int.max else { throw SyncStoreGenerationError.activationReadBackFailed }
@@ -110,7 +119,12 @@ nonisolated enum LocalPendingBusinessAttemptStore {
             throw SyncStoreGenerationError.activationReadBackFailed
         }
         guard !dispatch.hadPriorUnknown else {
-            try recordUnconfirmed(pending: pending, context: context, scope: scope)
+            // This witness describes only the current attempt. It cannot authorize
+            // superseding the unresolved original or dispatching it in a loop.
+            sealed.lastErrorCode = rejectedReplay
+            sealed.lastErrorKindRaw = "catalog_outcome_unconfirmed_v1"
+            sealed.lastErrorMessageSanitized = nil
+            try Task126OwnerStoreGate.saveTrackedLocalChangesWithLeaseHeld(context)
             return false
         }
         let proof = RejectedWithoutCommitProof(schemaVersion: 1, sqlstate: rejection.sqlstate,
@@ -140,12 +154,12 @@ nonisolated enum LocalPendingBusinessAttemptStore {
     }
 
     static func recordUnconfirmed(pending: LocalPendingChangeCASToken, context: ModelContext,
-                                  scope: Task126VerifiedOwnerStoreScope) throws {
+                                  scope: Task126VerifiedOwnerStoreScope, requiresReconciliation: Bool = false) throws {
         guard let sealed = try entry(changeID: pending.changeID, context: context) else {
             throw SyncStoreGenerationError.activationReadBackFailed
         }
         _ = try validate(sealed, kind: "catalog", scope: scope)
-        sealed.lastErrorCode = "catalog_unconfirmed"
+        sealed.lastErrorCode = requiresReconciliation ? rejectedReplay : "catalog_unconfirmed"
         sealed.lastErrorKindRaw = "catalog_outcome_unconfirmed_v1"
         sealed.lastErrorMessageSanitized = nil
         try Task126OwnerStoreGate.saveTrackedLocalChangesWithLeaseHeld(context)

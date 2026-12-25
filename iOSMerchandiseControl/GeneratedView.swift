@@ -74,6 +74,24 @@ private struct GeneratedSummaryMetricTile: View {
     }
 }
 
+extension HistoryEntryJSONDecodeSnapshot {
+    /// Compare only persisted values. The empty manual grid gets an in-memory
+    /// header and edit buffers before the first row is written.
+    func permitsGridSave(over current: HistoryEntryJSONDecodeSnapshot,
+                         changedFields: [String], remoteDeleted: Bool) -> Bool {
+        guard !hasAnyFault, !current.hasAnyFault else { return false }
+        var remoteChangedFields: [String] = []
+        if current.dataGrid != dataGrid { remoteChangedFields.append("data") }
+        if current.editableGrid != editableGrid { remoteChangedFields.append("editable") }
+        if current.completeFlags != completeFlags { remoteChangedFields.append("complete") }
+        return Task126ConflictResolver.resolve(
+            localChangedFields: changedFields,
+            remoteChangedFields: remoteChangedFields,
+            remoteDeleted: remoteDeleted
+        ) == .autoMerge
+    }
+}
+
 /// Schermata di editing inventario (equivalente base di GeneratedScreen su Android).
 /// - Mostra la griglia salvata in HistoryEntry.data
 /// - Permette di:
@@ -110,6 +128,8 @@ struct GeneratedView: View {
     @State private var data: [[String]] = []
     @State private var editable: [[String]] = []
     @State private var complete: [Bool] = []
+    // Keep the storage baseline separate from the normalized grid used by Undo.
+    @State private var persistedGrid: HistoryEntryJSONDecodeSnapshot?
     @State private var originalData: [[String]] = []
     @State private var originalEditable: [[String]] = []
     @State private var originalComplete: [Bool] = []
@@ -390,6 +410,7 @@ struct GeneratedView: View {
                 Button(L("common.done")) {
                     Task { @MainActor in
                         flushAutosaveNow()
+                        guard !hasUnsavedChanges else { return }
                         if let onDone { onDone() } else { dismiss() }
                     }
                 }
@@ -1318,6 +1339,8 @@ struct GeneratedView: View {
 
     /// Copia i dati dalla HistoryEntry solo la prima volta usando lo snapshot gia' decodificato.
     private func initializeFromEntryIfNeeded(snapshot: HistoryEntryJSONDecodeSnapshot) {
+        if persistedGrid == nil { persistedGrid = snapshot }
+
         // DATA
         if data.isEmpty {
             if entry.isManualEntry && snapshot.dataGrid.isEmpty && !snapshot.hasDataFault {
@@ -2297,7 +2320,7 @@ struct GeneratedView: View {
         let entryID = entry.persistentModelID
 
         do {
-            try Task126OwnerStoreGate.withLocalMutationFence(
+            let saved = try Task126OwnerStoreGate.withLocalMutationFence(
                 modelContainer: context.container,
                 ownerUserID: currentPendingOwnerUserID
             ) { freshContext in
@@ -2306,15 +2329,11 @@ struct GeneratedView: View {
                     id: entryID,
                     in: freshContext
                 )
-                var remoteChangedFields: [String] = []
-                if freshEntry.data != originalData { remoteChangedFields.append("data") }
-                if freshEntry.editable != originalEditable { remoteChangedFields.append("editable") }
-                if freshEntry.complete != originalComplete { remoteChangedFields.append("complete") }
-                guard Task126ConflictResolver.resolve(
-                    localChangedFields: changedFields,
-                    remoteChangedFields: remoteChangedFields,
+                guard let persistedGrid, persistedGrid.permitsGridSave(
+                    over: freshEntry.evaluateJSONDecodeSnapshot(),
+                    changedFields: changedFields,
                     remoteDeleted: freshEntry.remoteDeletedAt != nil
-                ) == .autoMerge else {
+                ) else {
                     throw Task126OwnerStoreGateError.localRemoteConflictRequiresReview
                 }
                 let previousHistoryFingerprint = HistorySessionPayloadCodec.fingerprintHash(
@@ -2342,7 +2361,9 @@ struct GeneratedView: View {
                     )
                 }
                 try freshContext.save()
+                return freshEntry.evaluateJSONDecodeSnapshot()
             }
+            persistedGrid = saved
         } catch {
             saveError = error.localizedDescription
         }

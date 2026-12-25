@@ -571,6 +571,34 @@ final class CatalogTextIntegrationTests: XCTestCase {
         } catch CatalogPreview.Issue.denied {}
     }
 
+    func testNewerScanWinsBeforeThePreviousLookupCanPublish() throws {
+        try checkCatalogInMemoryAndOnDisk { context in
+            context.insert(Product(barcode: "000001"))
+            context.insert(Product(barcode: "000041"))
+            try context.save()
+            let scope = CatalogLocalReader.Scope(context, owner: nil)
+            let first = CatalogLocalReader.Scan(scope: scope)
+            let second = CatalogLocalReader.Scan(scope: scope)
+            var active = first.id
+            var displayed: String?
+            var checks = 0
+
+            // At A's post-fetch check, deliver B while A's result is still pending.
+            let late = CatalogLocalReader.lookup("000001", in: context, scan: first, current: {
+                checks += 1
+                if checks == 2 {
+                    active = second.id
+                    let newer = CatalogLocalReader.lookup("000041", in: context, scan: second,
+                        current: { active == second.id }, canWrite: { true })
+                    if case let .found(product) = newer { displayed = product.barcode }
+                }
+                return active == first.id
+            }, canWrite: { true })
+            guard case .superseded = late else { return XCTFail("La prima lettura è stata superata") }
+            XCTAssertEqual(displayed, "000041")
+        }
+    }
+
     func testNumericSearchPreservesAllFieldsOrderingAndDeletionIdentity() throws {
         try checkCatalogInMemoryAndOnDisk(assertNumericSearch)
     }

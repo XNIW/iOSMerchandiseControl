@@ -62,6 +62,35 @@ final class SyncEventIncrementalDomainApplyServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testSharedProductIndexRetainsAmbiguityAndReindexDoesNotDuplicateRelationships() throws {
+        let container = try SyncStoreSchema.makeInMemoryContainer()
+        let context = ModelContext(container)
+        let remoteID = UUID(), supplierID = UUID(), categoryID = UUID()
+        let supplier = Supplier(name: "Common", remoteID: supplierID)
+        let category = ProductCategory(name: "Common", remoteID: categoryID)
+        context.insert(supplier)
+        context.insert(category)
+        let first = Product(barcode: "000012", remoteID: remoteID, supplier: supplier, category: category)
+        let second = Product(barcode: "000013", remoteID: remoteID, supplier: supplier, category: category)
+        context.insert(first)
+        context.insert(second)
+        try context.save()
+        var index = try IncrementalLocalCatalogIdentityIndex(
+            context: context, includeSuppliers: false, includeCategories: false, includeProducts: true
+        )
+        XCTAssertEqual(index.products(remoteID: remoteID).count, 2)
+        XCTAssertTrue(index.products(canonicalBarcode: "000012").first === first)
+        XCTAssertTrue(index.products(canonicalBarcode: "000013").first === second)
+        index.reindexProduct(first, previousRemoteID: remoteID, previousBarcode: first.barcode)
+        XCTAssertEqual(index.products(remoteID: remoteID).count, 2)
+        XCTAssertEqual(index.products(canonicalBarcode: "000012").count, 1)
+        XCTAssertEqual(try index.detachProducts(supplierRemoteID: supplierID), 2)
+        XCTAssertEqual(try index.detachProducts(categoryRemoteID: categoryID), 2)
+        XCTAssertNil(first.supplier)
+        XCTAssertNil(second.category)
+    }
+
+    @MainActor
     func testV6FenceAdvancesWithWatermarkAcrossServiceRelaunch() async throws {
         let owner = UUID(uuidString: "33333333-3333-4333-8333-333333333342")!
         let suiteName = "SyncEventV6FenceAdvance-\(UUID().uuidString)"

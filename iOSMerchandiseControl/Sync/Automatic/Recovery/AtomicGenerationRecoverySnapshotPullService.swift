@@ -549,6 +549,18 @@ actor AtomicGenerationRecoverySnapshotPullService: SyncRecoverySnapshotPullProvi
                     ledger: persistedLedger,
                     state: state
                 )
+                // A live page can only advance past its cursor. When a resumed
+                // catalog grew behind it, the first price may reference a valid
+                // product never seen in this stage. Reject that incomplete stage
+                // before reading prices. Only the existing bounded retry may
+                // start over, with fresh admission and all publication checks.
+                if attempt < admittedAttempts,
+                   (progress?.domains[ShopSyncRecoveryDomain.products.rawValue]?.processed ?? 0) > 0,
+                   Self.isMonotonicAdvance(freshAdmission, from: checkpointA),
+                   freshAdmission.catalog.products.activeCount > checkpointA.catalog.products.activeCount,
+                   state.productModelIDs.count < freshAdmission.catalog.products.activeCount {
+                    throw ShopSyncRecoveryContractError.checkpointChanged
+                }
                 state.supplierModelIDs.removeAll(keepingCapacity: false)
                 state.categoryModelIDs.removeAll(keepingCapacity: false)
                 #if DEBUG

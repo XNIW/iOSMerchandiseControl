@@ -180,6 +180,7 @@ struct SupabaseRemoteQueryExecutor: Sendable {
     func updateProductConditionally(
         _ payload: some Encodable, columns: String, id: UUID, ownerUserID: UUID, shopID: UUID,
         expectedVersion: SyncCatalogConditionalVersion,
+        archiving: Bool = false,
         beforeDispatch: @Sendable () throws -> Void = {}
     ) async throws -> [RemoteInventoryProductRow] {
         try expectedVersion.validate()
@@ -207,7 +208,7 @@ struct SupabaseRemoteQueryExecutor: Sendable {
                 row.id == id && row.ownerUserID == ownerUserID && row.shopID == shopID
                     && SyncCatalogConditionalVersion.isValidTimestamp(row.updatedAt)
                     && (row.deletedAt.map(SyncCatalogConditionalVersion.isValidTimestamp) ?? true)
-                    && (row.deletedAt == nil) == (expectedVersion.expectedDeletedAt == nil)
+                    && (row.deletedAt != nil) == (archiving || expectedVersion.expectedDeletedAt != nil)
             }) else {
                 throw SupabaseTransportClientError.schemaDrift(message: "Unqualified conditional catalog response.")
             }

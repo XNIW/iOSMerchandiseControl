@@ -163,19 +163,34 @@ final class CatalogPushService: SyncCatalogPushProviding {
                         try Task126OwnerStoreGate.saveTrackedLocalChangesWithLeaseHeld(context)
                     }
                 case .remote(let call):
-                    let dispatch = try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
-                        try LocalPendingBusinessAttemptStore.beginCatalogDispatch(pending: mutation.pending, context: $0, scope: scope)
+                    let dispatch: LocalPendingBusinessAttemptStore.CatalogDispatchWitness
+                    do {
+                        dispatch = try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
+                            try LocalPendingBusinessAttemptStore.beginCatalogDispatch(pending: mutation.pending, context: $0, scope: scope)
+                        }
+                    } catch is LocalPendingBusinessAttemptStore.ReplayRequiresReconciliation {
+                        result.plan?.blockers.append("unconfirmedCatalogHistory:\(changeID)")
+                        continue
                     }
                     let readBack: CatalogReadBack
                     do {
                         readBack = try await Self.execute(call, remote: remote, scope: scope, defaults: defaults)
                     } catch let rejection as SyncCatalogWriteRejectedWithoutCommit {
-                        try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
-                            _ = try LocalPendingBusinessAttemptStore.recordRejectedWithoutCommit(rejection,
+                        let proven = try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
+                            try LocalPendingBusinessAttemptStore.recordRejectedWithoutCommit(rejection,
                                 pending: mutation.pending, dispatch: dispatch, context: $0, scope: scope)
                         }
-                        result.plan?.blockers.append("catalogConflictRequiresReview:\(changeID)")
+                        result.plan?.blockers.append(proven ? "catalogConflictRequiresReview:\(changeID)"
+                            : "unconfirmedCatalogHistory:\(changeID)")
                         continue
+                    } catch CatalogPushError.conditionalWriteUnconfirmed {
+                        // This seal can no longer match. The earlier outcome is
+                        // still unknown and unrelated work must be able to proceed.
+                        try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
+                            try LocalPendingBusinessAttemptStore.recordUnconfirmed(pending: mutation.pending,
+                                context: $0, scope: scope, requiresReconciliation: true)
+                        }
+                        throw CatalogPushError.conditionalWriteUnconfirmed
                     } catch {
                         try Self.withFreshScopedContext(modelContainer: modelContainer, scope: scope, defaults: defaults) {
                             try LocalPendingBusinessAttemptStore.recordUnconfirmed(pending: mutation.pending, context: $0, scope: scope)
@@ -291,6 +306,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
         case createProduct(SyncAutomaticProductCreatePayload)
         case updateProduct(UUID, SyncAutomaticProductUpdatePayload)
         case conditionalProductV2(ConditionalProductCall)
+        case versionedProductArchive(UUID, String, SyncCatalogConditionalVersion)
         case versionedProductEdit(ConditionalProductCall)
     }
 
@@ -499,7 +515,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
             change: change, kind: "catalog", context: context, scope: scope) {
             // Do not turn an older, possibly committed unconditional request
             // into a new PATCH against a later version, or rebuild its seal.
-            if checksVersion, case .updateProduct = stored.call, !stored.isTombstone {
+            if checksVersion, case .updateProduct = stored.call {
                 throw CatalogPushError.priorUnsealedOutcomeUnconfirmed
             }
             if let field = try isolatedReference(in: stored, change: change,
@@ -525,6 +541,25 @@ final class CatalogPushService: SyncCatalogPushProviding {
         guard let fresh = try prepareFreshMutation(changeID: changeID, context: context,
             ownerUserID: ownerUserID, scope: scope) else { return nil }
         guard case .remote(var call) = fresh.action else { return fresh }
+        if checksVersion, case .updateProduct(let id, let payload) = call, fresh.isTombstone {
+            guard let observed else { throw ProductVersionLookup(pending: fresh.pending, id: id) }
+            let row = observed.row
+            guard change.operation == .delete, row.id == id, row.deletedAt == nil,
+                  let deletedAt = payload.deletedAt,
+                  let base = change.baseRemoteUpdatedAt,
+                  let timestamp = SupabaseRemoteDateParser.parse(row.updatedAt),
+                  abs(base.timeIntervalSince(timestamp)) < 0.000001,
+                  CatalogConflictProductValues(row: row).fingerprint == change.baselineFingerprintHash else {
+                change.status = .staleBaseline
+                change.updatedAt = Date()
+                try Task126OwnerStoreGate.saveTrackedLocalChangesWithLeaseHeld(context)
+                return PreparedCatalogMutation(pending: LocalPendingChangeCASToken(change), entity: fresh.entity,
+                    businessFingerprint: fresh.businessFingerprint, action: .requiresReview,
+                    isCreate: false, isTombstone: true)
+            }
+            call = .versionedProductArchive(id, deletedAt,
+                SyncCatalogConditionalVersion(expectedUpdatedAt: row.updatedAt, expectedDeletedAt: nil))
+        }
         if checksVersion, case .updateProduct(let id, _) = call, !fresh.isTombstone {
             guard let observed else { throw ProductVersionLookup(pending: fresh.pending, id: id) }
             guard observed.row.id == id, let product = try findProduct(for: change, context: context),
@@ -870,6 +905,13 @@ final class CatalogPushService: SyncCatalogPushProviding {
             }
             guard row.id == id else { throw CatalogPushError.responseMismatch }
             readBack = .product(row)
+        case .versionedProductArchive(let id, let deletedAt, let version):
+            let rows = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                try await remote.archiveProductConditionally(id: id, deletedAt: deletedAt, expectedVersion: version)
+            }
+            guard !rows.isEmpty else { throw CatalogPushError.conditionalWriteUnconfirmed }
+            guard rows.count == 1, let row = rows.first, row.id == id else { throw CatalogPushError.responseMismatch }
+            readBack = .product(row)
         case .conditionalProductV2(let request), .versionedProductEdit(let request):
             guard request.schemaVersion == 2, request.ownerUserID == scope.ownerUserID,
                   request.shopID == scope.shopID else { throw CatalogPushError.responseMismatch }
@@ -971,6 +1013,11 @@ final class CatalogPushService: SyncCatalogPushProviding {
                     || equal(row.stockQuantity, payload.stockQuantity))
                 && (payload.deletedAt == nil
                     || SupabaseRemoteDateParser.parse(row.deletedAt) != nil)
+        case (.product(let row), .versionedProductArchive(let id, let deletedAt, _)):
+            guard row.id == id, SupabaseRemoteDateParser.parse(row.updatedAt) != nil,
+                  let expected = SupabaseRemoteDateParser.parse(deletedAt),
+                  let actual = SupabaseRemoteDateParser.parse(row.deletedAt) else { return false }
+            return actual == expected
         case (.product(let row), .conditionalProductV2(let request)),
              (.product(let row), .versionedProductEdit(let request)):
             guard row.id == request.id, row.ownerUserID == request.ownerUserID, row.shopID == request.shopID,

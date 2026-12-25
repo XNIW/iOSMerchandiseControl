@@ -347,6 +347,12 @@ final class LocalCatalogConflictResolutionTests: XCTestCase {
                 context: context, scope: fixture.scope))
         }
         try fixture.reopen()
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: fixture.container,
+            ownerUserID: fixture.scope.ownerUserID) { context in
+            XCTAssertThrowsError(try LocalPendingBusinessAttemptStore.beginCatalogDispatch(
+                pending: review.pending, context: context, scope: fixture.scope),
+                "A rejected replay cannot settle the prior outcome or dispatch the same seal indefinitely")
+        }
         XCTAssertThrowsError(try fixture.resolve(review, choice: .adoptRemote)) {
             XCTAssertEqual($0 as? CatalogConflictResolutionError, .reconciliationRequired)
         }

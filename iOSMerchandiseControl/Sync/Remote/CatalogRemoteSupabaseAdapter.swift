@@ -102,23 +102,23 @@ struct CatalogRemoteSupabaseAdapter: SyncAutomaticCatalogRemoteWriting {
     }
 
     func updateProduct(id: UUID, payload: SyncAutomaticProductUpdatePayload) async throws -> RemoteInventoryProductRow {
-        // Only the existing tombstone command uses this route. Never degrade
-        // a product edit to an unconditional PATCH, even through an old seal.
-        guard let deletedAt = payload.deletedAt, SyncCatalogConditionalVersion.isValidTimestamp(deletedAt),
-              payload == SyncAutomaticProductUpdatePayload(barcode: nil, itemNumber: nil, productName: nil,
-                secondProductName: nil, purchasePrice: nil, retailPrice: nil, supplierID: nil,
-                categoryID: nil, stockQuantity: nil, deletedAt: deletedAt) else {
-            throw SupabaseTransportClientError.schemaDrift(message: "Product edit requires a version.")
+        throw SupabaseTransportClientError.schemaDrift(message: "Product writes require a version.")
+    }
+
+    func archiveProductConditionally(id: UUID, deletedAt: String, expectedVersion: SyncCatalogConditionalVersion)
+        async throws -> [RemoteInventoryProductRow] {
+        let scope = try conditionalScope()
+        guard expectedVersion.expectedDeletedAt == nil, SyncCatalogConditionalVersion.isValidTimestamp(deletedAt) else {
+            throw SupabaseTransportClientError.schemaDrift(message: "Invalid product archive.")
         }
-        _ = try Task126OwnerStoreGate.requireCurrentAutomaticScope()
-        let row: RemoteInventoryProductRow = try await query.updateRow(
-            payload,
-            table: "inventory_products",
-            columns: Self.productColumns,
-            id: id,
-            preserveCatalogWriteRejection: true
-        )
-        return row
+        let rows = try await query.updateProductConditionally(
+            ["deleted_at": deletedAt], columns: Self.productColumns, id: id,
+            ownerUserID: scope.ownerUserID, shopID: scope.shopID,
+            expectedVersion: expectedVersion, archiving: true, beforeDispatch: {
+                guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+            })
+        guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+        return rows
     }
 
     func updateProductConditionally(

@@ -8882,6 +8882,60 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(try read.fetchCount(FetchDescriptor<ProductPrice>()), 2)
         XCTAssertEqual(final.controller.activeManifest?.localVerification.prices, checkpoint.prices)
     }
+    func testResumingAfterInsertionBehindTheProductCursorRestagesBeforeLoadingPrices() async throws {
+        let fixture = try makeFixture()
+        func product(_ number: Int) -> RemoteInventoryProductRow {
+            RemoteInventoryProductRow(
+                id: UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", number))!,
+                ownerUserID: fixture.ownerUserID, shopID: fixture.shopID,
+                barcode: String(format: "%06d", number), itemNumber: nil,
+                productName: "Product \(number)", secondProductName: nil, purchasePrice: nil,
+                retailPrice: nil, supplierID: nil, categoryID: nil, stockQuantity: nil,
+                updatedAt: "2026-07-21T12:00:00.000000Z", deletedAt: nil
+            )
+        }
+        let oldRows = [product(2), product(4)]
+        let original = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "before-insert", products: oldRows, prices: [])
+        let timeout = AutomaticSyncFailure.classify(URLError(.timedOut))
+        let first = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+            checkpoints: [original], productRows: oldRows, pageInterception: { page in
+                if page.domain == ShopSyncRecoveryDomain.products.rawValue, page.afterID != nil {
+                    throw timeout
+                }
+            })
+        do {
+            _ = try await makeService(fixture: fixture, transport: first, maximumAttempts: 1, pageLimit: 1)
+                .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+            XCTFail("The first invocation must stop after the first product")
+        } catch {
+            XCTAssertEqual(error as? AutomaticSyncFailure, timeout)
+        }
+        let stage = try XCTUnwrap(AccountBindingStore(defaults: fixture.defaults).pendingRecoveryJournal?.generationID)
+        XCTAssertNil(fixture.controller.activeManifest)
+        let resumed = try reopenFixture(fixture)
+        let currentRows = [product(1), oldRows[0], product(3), oldRows[1]]
+        let price = RemoteInventoryProductPriceRow(
+            id: UUID(), ownerUserID: fixture.ownerUserID, shopID: fixture.shopID,
+            productID: currentRows[0].id, type: "RETAIL", price: 1200, priceCanonical: "1200",
+            effectiveAt: "2026-07-21 12:00:00", source: "fixture", note: nil,
+            createdAt: "2026-07-21 12:00:00", updatedAt: "2026-07-21T12:01:00.000000Z")
+        let current = try makeCatalogPriceCheckpoint(fixture: resumed, maxEventID: 43,
+            seed: "after-insert", products: currentRows, prices: [price])
+        let second = AtomicRecoveryTestTransport(ownerUserID: fixture.ownerUserID,
+            checkpoints: Array(repeating: current, count: 4), productRows: currentRows, priceRows: [price])
+        let result = try await makeService(fixture: resumed, transport: second, pageLimit: 1)
+            .recoverFromRemoteSnapshot(ownerUserID: resumed.ownerUserID)
+        XCTAssertTrue(result.completedRecoveryJournal)
+        XCTAssertNotEqual(result.activatedGenerationID, stage)
+        XCTAssertEqual(second.pageCursors(domain: .prices), [nil])
+        let reopened = try reopenFixture(resumed)
+        let read = ModelContext(reopened.controller.modelContainer)
+        XCTAssertEqual(Set(try read.fetch(FetchDescriptor<Product>()).compactMap(\.remoteID)), Set(currentRows.map(\.id)))
+        XCTAssertEqual(try read.fetch(FetchDescriptor<ProductPrice>()).compactMap(\.remoteID), [price.id])
+        XCTAssertNil(AccountBindingStore(defaults: reopened.defaults).pendingRecoveryJournal)
+    }
+
     func testCommittedPricePrefixResumesSameGenerationAfterTypedTimeoutThroughRealAdapterAndReopen() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
