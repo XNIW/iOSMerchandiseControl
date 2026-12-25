@@ -311,7 +311,10 @@ struct InventoryHomeView: View {
         NavigationStack {
             List(shopContextStore.context.linkedShops) { shop in
                 Button {
-                    shopContextStore.selectShop(shop.shopID)
+                    let auth = supabaseAuthViewModel
+                    shopContextStore.selectShopFromPicker(shop.shopID, ownerUserID: auth.localMutationOwnerUserID) {
+                        [weak auth] owner in auth?.localMutationOwnerUserID == owner
+                    }
                     showShopPicker = false
                 } label: {
                     HStack(spacing: 12) {

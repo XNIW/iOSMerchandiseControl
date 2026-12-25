@@ -689,13 +689,14 @@ final class ShopContextStore: ObservableObject {
         await refresh(ownerUserID: ownerUserID, retryAdmission: nil)
     }
 
-    private func refresh(ownerUserID: UUID?, retryAdmission: (@MainActor () -> Bool)?) async {
+    private func refresh(ownerUserID: UUID?, retryAdmission: (@MainActor () -> Bool)?,
+                         pickerShop: UUID? = nil, pickerIsCurrent: (@MainActor () -> Bool)? = nil) async {
         let previousRetry = transientDiscoveryRetry
         transientDiscoveryRetry = nil
         refreshGeneration &+= 1
         let expectedGeneration = refreshGeneration
         resolvingMembership = true
-        requestedShopID = nil
+        requestedShopID = pickerShop
         if let previousRetry, retryAdmission != nil {
             inFlightDiscoveryRetry = InFlightDiscoveryRetry(scope: previousRetry, generation: expectedGeneration)
         } else {
@@ -750,6 +751,10 @@ final class ShopContextStore: ObservableObject {
         do {
             let linkedShops = try await fetcher.fetchLinkedShops()
             guard refreshGeneration == expectedGeneration else { return }
+            guard pickerIsCurrent?() != false else {
+                context = .blocked(accountHash: accountHash, message: nil)
+                return
+            }
             if let retryAdmission, !retryAdmission() || !originalRetryScopeIsCurrent() {
                 keepRetryUnresolved()
                 return
@@ -800,6 +805,10 @@ final class ShopContextStore: ObservableObject {
             context = resolution.context
         } catch {
             guard refreshGeneration == expectedGeneration else { return }
+            guard pickerIsCurrent?() != false else {
+                context = .blocked(accountHash: accountHash, message: nil)
+                return
+            }
             if let retryAdmission, !retryAdmission() || !originalRetryScopeIsCurrent() {
                 keepRetryUnresolved()
                 return
@@ -891,6 +900,47 @@ final class ShopContextStore: ObservableObject {
             return statusCode == 403
         default:
             return false
+        }
+    }
+
+    /// An explicit switch must not depend on a suspended refresh for the old
+    /// shop. Keep the current resolution closed and require fresh membership.
+    /// A tap has no authority of its own to grant access to the new shop.
+    @discardableResult
+    func selectShopFromPicker(_ shopID: UUID, ownerUserID: UUID?,
+                              ownerIsCurrent: @escaping @MainActor (UUID) -> Bool) -> Task<Void, Never>? {
+        guard let ownerUserID, ownerIsCurrent(ownerUserID),
+              let hash = context.accountHash, AccountBindingStore.accountHash(for: ownerUserID) == hash,
+              context.linkedShops.contains(where: { $0.shopID == shopID && $0.isValidSelection }) else { return nil }
+        guard resolvingMembership else {
+            selectShop(shopID)
+            return nil
+        }
+        guard requestedShopID != shopID else { return nil }
+        // Retire the old reply synchronously, including the interval before
+        // the picker task reaches its first instruction on the main actor.
+        refreshGeneration &+= 1
+        requestedShopID = shopID
+        let generation = refreshGeneration
+        let stamp = selectedStore.readSelectionStamp(accountHash: hash)
+        let revision = selectedStore.localAuthorizationRevision
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self, !Task.isCancelled, ownerIsCurrent(ownerUserID) else { return false }
+            return self.context.accountHash == hash
+                && self.selectedStore.readSelectionStamp(accountHash: hash) == stamp
+                && self.selectedStore.localAuthorizationRevision == revision
+        }
+        return Task { @MainActor [weak self] in
+            guard let self, self.refreshGeneration == generation, self.resolvingMembership,
+                  self.requestedShopID == shopID else { return }
+            guard isCurrent() else {
+                self.resolvingMembership = false
+                self.requestedShopID = nil
+                self.context = .blocked(accountHash: hash, message: nil)
+                return
+            }
+            await self.refresh(ownerUserID: ownerUserID, retryAdmission: nil,
+                               pickerShop: shopID, pickerIsCurrent: isCurrent)
         }
     }
 

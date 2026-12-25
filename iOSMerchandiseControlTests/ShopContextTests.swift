@@ -726,6 +726,85 @@ final class ShopContextTests: XCTestCase {
     }
 
     @MainActor
+    func testPickerRevalidatesBWhileAIsSuspendedAndRejectsLateA() async throws {
+        try await exerciseSuspendedPicker(.accept)
+    }
+
+    @MainActor
+    func testPickerRefusalClearsAccessDespiteLatePositiveRefresh() async throws {
+        try await exerciseSuspendedPicker(.deny)
+    }
+
+    @MainActor
+    func testPickerRequiresCurrentOwnerThroughReply() async throws {
+        try await exerciseSuspendedPicker(.retired)
+    }
+
+    @MainActor
+    func testPickerReturnToAInvalidatesSuspendedBAndOriginalA() async throws {
+        try await exerciseSuspendedPicker(.returnToA)
+    }
+
+    private enum PickerOutcome { case accept, deny, retired, returnToA }
+
+    @MainActor
+    private func exerciseSuspendedPicker(_ outcome: PickerOutcome) async throws {
+        let owner = UUID()
+        let hash = AccountBindingStore.accountHash(for: owner)
+        let a = linkedShop(id: UUID(), name: "Shop A")
+        let b = linkedShop(id: UUID(), name: "Shop B")
+        let defaults = makeDefaults()
+        let selected = SelectedShopStore(defaults: defaults)
+        XCTAssertTrue(selected.save(SelectedShop(linkedShop: a, selectedAt: Date()), accountHash: hash))
+        let fetcher = DeferredLinkedShopFetcher()
+        let store = ShopContextStore(fetcher: fetcher, selectedStore: selected,
+                                     accountBindingStore: AccountBindingStore(defaults: defaults))
+        let initial = Task { await store.refresh(ownerUserID: owner) }
+        try await fetcher.waitForCallCount(1)
+        fetcher.resume(call: 0, shops: [a, b])
+        await initial.value
+        let held = Task { await store.refresh(ownerUserID: owner) }
+        try await fetcher.waitForCallCount(2)
+        XCTAssertNil(store.selectShopFromPicker(b.shopID, ownerUserID: UUID()) { _ in true })
+        XCTAssertNil(store.selectShopFromPicker(UUID(), ownerUserID: owner) { $0 == owner })
+        @MainActor final class OwnerWitness { var id: UUID? }
+        let current = OwnerWitness()
+        current.id = owner
+        let accepts: @MainActor @Sendable (UUID) -> Bool = { $0 == current.id }
+        let switchB = try XCTUnwrap(store.selectShopFromPicker(b.shopID, ownerUserID: owner, ownerIsCurrent: accepts))
+        try await fetcher.waitForCallCount(3)
+        XCTAssertNil(store.selectShopFromPicker(b.shopID, ownerUserID: owner, ownerIsCurrent: accepts))
+        XCTAssertEqual(selected.selectedShopID(ownerUserID: owner), a.shopID)
+        XCTAssertFalse(selected.isResolutionReady(accountHash: hash))
+        XCTAssertFalse(store.context.syncAllowed)
+        if outcome == .returnToA {
+            let switchA = try XCTUnwrap(store.selectShopFromPicker(a.shopID, ownerUserID: owner, ownerIsCurrent: accepts))
+            try await fetcher.waitForCallCount(4)
+            fetcher.resume(call: 3, shops: [a, b])
+            await switchA.value
+        }
+        if outcome == .retired { current.id = nil }
+        if outcome == .deny {
+            fetcher.fail(call: 2, error: SupabaseTransportClientError.permissionDeniedOrRLS(
+                statusCode: 403, code: "42501", message: nil))
+        } else {
+            fetcher.resume(call: 2, shops: [a, b])
+        }
+        await switchB.value
+        let wanted = outcome == .accept ? b.shopID : outcome == .deny ? nil : a.shopID
+        let ready = outcome == .accept || outcome == .returnToA
+        XCTAssertEqual(selected.selectedShopID(ownerUserID: owner), wanted)
+        XCTAssertEqual(store.context.syncAllowed, ready)
+        fetcher.resume(call: 1, shops: [outcome == .returnToA ? b : a])
+        await held.value
+        XCTAssertEqual(selected.selectedShopID(ownerUserID: owner), wanted)
+        XCTAssertEqual(selected.isResolutionReady(accountHash: hash), ready)
+        XCTAssertEqual(store.context.syncAllowed, ready)
+        if !ready { XCTAssertTrue(store.context.linkedShops.isEmpty) }
+        XCTAssertEqual(fetcher.callCount, outcome == .returnToA ? 4 : 3)
+    }
+
+    @MainActor
     func testLateSameAccountRefreshCannotOverwriteNewerManualSelection() async throws {
         let ownerUserID = UUID()
         let accountHash = AccountBindingStore.accountHash(for: ownerUserID)
