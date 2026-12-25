@@ -350,6 +350,29 @@ private actor ShopSyncIncrementalFenceCache {
     }
 }
 
+/// Only a timer hint. Never advances a watermark, admits a local read,
+/// changes readiness, confirms a mutation or substitutes for a checkpoint.
+nonisolated struct ScopedEventSignal: Equatable, Sendable {
+    let scope: ShopSyncRecoveryScope
+    let domains: ShopSyncRecoveryDomainEventMaxIDs
+    let cursor: Int64
+
+    init?(_ page: ShopSyncEventPageEnvelope, shopID: UUID, scopeKey: String, cursor: Int64) throws {
+        guard cursor > 0, page.shopId == shopID, page.scope.key == scopeKey,
+              page.schemaVersion == "shop-sync-event-page-v1", page.pageLimit == 1,
+              page.rows.isEmpty, !page.hasMore, page.nextAfterId == nil,
+              page.asOfEventMaxId == String(cursor),
+              try ShopSyncRecoveryCanonical.eventID(page.scopeEventMaxId) == cursor else { return nil }
+        let domains = page.asOfDomainEventMaxIds
+        for maxID in [domains.catalog, domains.prices, domains.history] {
+            guard try ShopSyncRecoveryCanonical.eventID(maxID) <= cursor else { return nil }
+        }
+        self.scope = page.scope
+        self.domains = domains
+        self.cursor = cursor
+    }
+}
+
 nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
     private static let maximumEventPageResponseBytes = 4 * 1_024 * 1_024
     private static let maximumRowsByIDResponseBytes = 4 * 1_024 * 1_024
@@ -429,6 +452,34 @@ nonisolated struct ShopScopedIncrementalRPCClient: Sendable {
             try validateEvent(event, shopID: scope.shopID, recoveryScope: envelope.scope)
         }
         return envelope.rows
+    }
+
+    /// The foreground timer probes the authorized event head only when
+    /// the preceding real pass completed. Any doubt schedules a normal pass.
+    func signalIfQuiet(_ scope: Task126VerifiedOwnerStoreScope) async throws -> ScopedEventSignal? {
+        try Task.checkCancellation()
+        try validateLocal(ownerUserID: scope.ownerUserID, scope: scope)
+        let identity = WatermarkStore.Scope(ownerUserID: scope.ownerUserID, storeIdentity: scope.storeIdentity)
+        let store = WatermarkStore(defaults: defaultsBox.value)
+        let cursor = store.watermark(for: identity)
+        func key() -> String? {
+            ShopSyncRecoveryFenceStore(defaults: defaultsBox.value).scopeKey(
+                accountHash: scope.accountHash, storeIdentity: scope.storeIdentity,
+                deviceIdentityHash: scope.deviceIdentityHash, watermark: cursor)
+        }
+        guard let scopeKey = key() else { return nil }
+        let data = try await execute("shop_sync_event_page_v1",
+            parameters: ShopSyncEventPageParameters(
+                shopID: scope.shopID, deviceIdentifier: scope.deviceInstallID, afterID: String(cursor),
+                limit: 1, expectedScopeKey: scopeKey, expectedEventMaxID: String(cursor)),
+            ownerUserID: scope.ownerUserID, scope: scope)
+        try Task.checkCancellation()
+        guard data.count <= Self.maximumEventPageResponseBytes,
+              store.watermark(for: identity) == cursor, key() == scopeKey else { return nil }
+        let page = try JSONDecoder().decode(ShopSyncEventPageEnvelope.self, from: data)
+        try page.scope.validate(expectedShopID: scope.shopID,
+            expectedDeviceIdentifier: scope.deviceInstallID, expectedOwnerUserID: scope.ownerUserID)
+        return try ScopedEventSignal(page, shopID: scope.shopID, scopeKey: scopeKey, cursor: cursor)
     }
 
     func hasNoEvents(

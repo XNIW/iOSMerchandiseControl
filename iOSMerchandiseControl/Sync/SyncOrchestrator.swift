@@ -377,6 +377,7 @@ final class SyncOrchestrator: ObservableObject {
     }
 
     func handleLocalPendingChanges() {
+        syncEventSignalWatcher?.invalidateQuietPeriod()
         backgroundScheduler.schedule(reason: .localPendingWrite)
         // The notification can be synchronous inside the local writer lease.
         // Submit after its atomic save returns, before capturing sync authority.
@@ -461,6 +462,7 @@ final class SyncOrchestrator: ObservableObject {
         #if DEBUG
         observeT10ForegroundAdmission("entry", source: source)
         #endif
+        syncEventSignalWatcher?.invalidateQuietPeriod()
 // TASK145_C2_ADMISSION_BEGIN request.entry
 #if DEBUG
         Task144RootObservation.recordScopeReplacementPhase("request.entry")
@@ -1121,11 +1123,21 @@ final class SyncOrchestrator: ObservableObject {
                 completeForegroundTask(invocationID: invocationID, runDeferred: false)
                 return
             }
+            // The 30-second safety poll and explicit lifecycle/mutation
+            // triggers always perform the complete existing decision.
+            if let ownerScope, !hasPendingLocalChanges, !hasDeferredForegroundCheck,
+               !stateStore.recoveryJournalIsPending, result.localWorkReplan == nil,
+               result.errorCode == nil, result.failure == nil, result.blockReason == nil,
+               result.scheduledRetryAfter == nil,
+               result.status == .noWork || (result.status == .success && result.verifiedConvergence) {
+                syncEventSignalWatcher?.completedCleanPass(ownerScope)
+            }
             completeForegroundTask(invocationID: invocationID)
         }
     }
 
     func cancelForegroundCheck() {
+        syncEventSignalWatcher?.invalidateQuietPeriod()
         #if DEBUG
         Task144RootObservation.recordScopeReplacementPhase("cancel-foreground.deferred.\(hasDeferredForegroundCheck).task.\(foregroundTask != nil)")
         #endif
@@ -1361,6 +1373,9 @@ final class SyncOrchestrator: ObservableObject {
             ownerUserID: ownerUserID,
             selectedShopID: scope.shopID
         ) { [weak self] in
+            // Only this periodic signal is redundant during an active pass.
+            // Foreground, reconnect, mutation and the safety loop still defer.
+            guard self?.foregroundTask == nil else { return }
             self?.recordRuntimeDiagnostic("watcher.signalAt", Date().timeIntervalSince1970)
             if let provider = self?.decisionInputProvider {
                 Task {

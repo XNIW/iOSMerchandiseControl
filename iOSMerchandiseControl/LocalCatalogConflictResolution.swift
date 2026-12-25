@@ -366,7 +366,7 @@ nonisolated enum LocalCatalogConflictResolutionStore {
                   seal.entityIDsShape == decision.originalSealSHA256,
                   let body = decision.originalSealJSON, ShopSyncRecoveryCanonical.sha256(body) == seal.entityIDsShape,
                   proof.schemaVersion == 1, CatalogPushService.validRejection(proof.sqlstate, sealedBody: body),
-                  proof.dispatchJournalVersion == 2, proof.dispatchOrdinal == 1, !proof.hadPriorUnknown,
+                  proof.validDispatch,
                   seal.attemptCount == proof.dispatchOrdinal,
                   proof.pending == original, proof.sealSHA256 == seal.entityIDsShape,
                   proof.changeID == original.changeID, proof.idempotencyKey == original.idempotencyKey,
@@ -410,7 +410,7 @@ nonisolated enum LocalCatalogConflictResolutionStore {
                       priorSeal.entityIDsShape == predecessor.sealSHA256,
                       let body = predecessor.sealJSON, ShopSyncRecoveryCanonical.sha256(body) == priorSeal.entityIDsShape,
                       proof.schemaVersion == 1, CatalogPushService.validRejection(proof.sqlstate, sealedBody: body), proof.pending == token,
-                      proof.dispatchJournalVersion == 2, proof.dispatchOrdinal == 1, !proof.hadPriorUnknown,
+                      proof.validDispatch,
                       priorSeal.attemptCount == proof.dispatchOrdinal,
                       proof.sealSHA256 == priorSeal.entityIDsShape, proof.changeID == token.changeID,
                       proof.idempotencyKey == token.idempotencyKey,
@@ -497,6 +497,65 @@ final class CatalogConflictResolutionService {
     // Keep reference-only teardown nonisolated on older concurrency runtimes.
     nonisolated deinit {}
 
+    func additionalPrices(modelContainer: ModelContainer, ownerUserID: UUID, product: UUID,
+                          publish: ([AdditionalCatalogPrice]) -> Void) async throws {
+        // A qualified local generation is readable during an outage even
+        // when linked shops cannot yet be refreshed. Keep the network lease
+        // separate and require it before *every* remote access.
+        func localScope() throws -> (manifest: SyncStoreGenerationManifest, lease: UInt64) {
+            try Task.checkCancellation()
+            guard let read = Task126OwnerStoreGate.qualifiedLocalRead(.priceHistory,
+                modelContainer: modelContainer, ownerUserID: ownerUserID, defaults: defaults) else {
+                throw CatalogConflictResolutionError.generationChanged
+            }
+            return read
+        }
+        let read = try localScope()
+        let manifest = read.manifest
+        let hash = ShopSyncRecoveryCanonical.sha256([manifest.accountHash, manifest.shopID.uuidString,
+            manifest.deviceIdentityHash, manifest.storeIdentity.localStoreId, manifest.generationID.uuidString,
+            product.uuidString].joined(separator: "|"))
+        let cache = URL.cachesDirectory.appendingPathComponent("price-history-v1-" + hash)
+        let cached = await Task.detached(priority: .utility) {
+            var history = AdditionalCatalogHistory(shop: manifest.shopID, product: product)
+            do { try history.restore(cache) } catch { return [AdditionalCatalogPrice]() }
+            return history.rows
+        }.value
+        let current = try localScope()
+        guard current.lease == read.lease, current.manifest.generationID == manifest.generationID else {
+            throw CatalogConflictResolutionError.generationChanged
+        }
+        if !cached.isEmpty { publish(cached) }
+        guard let reader = remote as? CatalogRemoteSupabaseAdapter else { return }
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: ownerUserID,
+            defaults: defaults, allowsPendingSameScopeRecovery: true)
+        guard scope.leaseGeneration == read.lease, scope.accountHash == manifest.accountHash,
+              scope.shopID == manifest.shopID, scope.storeIdentity == manifest.storeIdentity,
+              scope.deviceIdentityHash == manifest.deviceIdentityHash else {
+            throw CatalogConflictResolutionError.generationChanged
+        }
+        func revalidate() throws {
+            try Task.checkCancellation()
+            try Task126OwnerStoreGate.withValidatedAutomaticScopeLease(scope, defaults: defaults) {
+                guard Task126OwnerStoreGate.activeManifestWithLeaseHeld(modelContainer)?.generationID == manifest.generationID
+                    else { throw CatalogConflictResolutionError.generationChanged }
+            }
+        }
+        var history = AdditionalCatalogHistory(shop: scope.shopID, product: product)
+        while true {
+            try revalidate()
+            let page = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                try await reader.additionalPrices(product: product, before: history.cursor)
+            }
+            try revalidate()
+            try history.append(page)
+            if page.count < AdditionalCatalogHistory.pageSize { break }
+        }
+        try revalidate()
+        publish(history.rows)
+        await Task.detached(priority: .utility) { [history] in try? history.store(cache) }.value
+    }
+
     func prepare(modelContainer: ModelContainer, ownerUserID: UUID, remoteID: UUID,
                  changeID: String? = nil) async throws -> PersistedCatalogConflictReview {
         let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: ownerUserID,
@@ -558,7 +617,8 @@ final class CatalogConflictResolutionService {
                     writerJournalSHA256: ShopSyncRecoveryCanonical.sha256(binding.hasPendingReplacementJournal ? "recovery-present" : "no-recovery-journal"))
                 return try LocalPendingChangeAccumulator.resolvePersistedCatalogConflict(context: context,
                     review: review, choice: choice, remote: currentRemote, ownerRelease: witness,
-                    writerJournalIsClear: !binding.hasPendingReplacementJournal)
+                    writerJournalIsClear: !binding.hasPendingReplacementJournal,
+                    usesProductReceipts: remote is any ReceiptedCatalogRemote)
             }
             let persisted = try Task126OwnerStoreGate.withValidatedAutomaticScopeLease(review.scope, defaults: defaults) {
                 try LocalCatalogConflictResolutionStore.receipt(decisionID: review.id, context: ModelContext(modelContainer))
@@ -662,7 +722,7 @@ extension LocalPendingChangeAccumulator {
     nonisolated static func resolvePersistedCatalogConflict(context: ModelContext,
         review: PersistedCatalogConflictReview, choice: PersistedCatalogConflictChoice,
         remote: CatalogConflictRemoteSnapshot, ownerRelease: LocalCatalogConflictResolutionStore.OwnerReleaseProof,
-        writerJournalIsClear: Bool) throws -> PersistedCatalogConflictOutcome {
+        writerJournalIsClear: Bool, usesProductReceipts: Bool = false) throws -> PersistedCatalogConflictOutcome {
         if let receipt = try LocalCatalogConflictResolutionStore.receipt(decisionID: review.id, context: context) {
             guard receipt.decision.original == review.pending, receipt.decision.choice == choice else {
                 throw CatalogConflictResolutionError.invalidDecision
@@ -755,17 +815,27 @@ extension LocalPendingChangeAccumulator {
                     entityRemoteID: remote.product.id, createdAt: now, updatedAt: now)
                 context.insert(change); successor = change
                 outcome = .successorPending(changeID: change.changeID)
-                let accumulator = LocalPendingChangeAccumulator(context: context, ownerUserID: review.scope.ownerUserID,
-                    storeIdentity: review.scope.storeIdentity, emitsNotifications: false)
-                for (field, type, value, previous) in [
-                    ("purchasePrice", PriceType.purchase, desired.purchasePrice, review.desired.purchasePrice),
-                    ("retailPrice", PriceType.retail, desired.retailPrice, review.desired.retailPrice)
-                ] where fields.contains(field) && value != previous {
-                    if let value {
-                        let price = ProductPrice(type: type, price: value, effectiveAt: now,
-                            source: "manual", note: nil, createdAt: now, product: product)
-                        context.insert(price)
-                        _ = try accumulator.recordProductPriceChange(price: price, origin: .productPriceSave)
+                if usesProductReceipts {
+                    // The original proposal remains in the decision. No independent
+                    // price may win a race against the successor's parent CAS.
+                    let sameProposal = (!fields.contains("purchasePrice") || desired.purchasePrice == review.desired.purchasePrice)
+                        && (!fields.contains("retailPrice") || desired.retailPrice == review.desired.retailPrice)
+                    if sameProposal && (fields.contains("purchasePrice") || fields.contains("retailPrice")) {
+                        change.priceEffectiveAt = review.pending.priceEffectiveAt ?? review.pending.updatedAt
+                    }
+                } else {
+                    let accumulator = LocalPendingChangeAccumulator(context: context, ownerUserID: review.scope.ownerUserID,
+                        storeIdentity: review.scope.storeIdentity, emitsNotifications: false)
+                    for (field, type, value, previous) in [
+                        ("purchasePrice", PriceType.purchase, desired.purchasePrice, review.desired.purchasePrice),
+                        ("retailPrice", PriceType.retail, desired.retailPrice, review.desired.retailPrice)
+                    ] where fields.contains(field) && value != previous {
+                        if let value {
+                            let price = ProductPrice(type: type, price: value, effectiveAt: now,
+                                source: "manual", note: nil, createdAt: now, product: product)
+                            context.insert(price)
+                            _ = try accumulator.recordProductPriceChange(price: price, origin: .productPriceSave)
+                        }
                     }
                 }
             } else { outcome = .adoptedRemote }

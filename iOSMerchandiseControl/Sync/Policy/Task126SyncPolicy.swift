@@ -643,10 +643,32 @@ nonisolated enum Task126OwnerStoreGate {
         defer { Task144RootObservation.finishCachedCatalogSynchronousCost("gate-read", startedAt: cachedCost) }
         #endif
         return leaseStore.withCurrentLease { generation in
-            guard permitsSameScopeLocalAuthorityWithLeaseHeld(
-                modelContainer: modelContainer, ownerUserID: ownerUserID, defaults: defaults) else { return false }
-            return leaseStore.hasCurrentLocalBodyProofWithLeaseHeld(modelContainer)
-                || leaseStore.hasCurrentLocalReadProofWithLeaseHeld(modelContainer, domain: domain, generation: generation)
+            permitsLocalReadWithLeaseHeld(domain, modelContainer: modelContainer,
+                ownerUserID: ownerUserID, defaults: defaults, generation: generation)
+        }
+    }
+
+    private static func permitsLocalReadWithLeaseHeld(
+        _ domain: Task126LocalReadDomain, modelContainer: ModelContainer,
+        ownerUserID: UUID?, defaults: UserDefaults, generation: UInt64
+    ) -> Bool {
+        guard permitsSameScopeLocalAuthorityWithLeaseHeld(
+            modelContainer: modelContainer, ownerUserID: ownerUserID, defaults: defaults) else { return false }
+        return leaseStore.hasCurrentLocalBodyProofWithLeaseHeld(modelContainer)
+            || leaseStore.hasCurrentLocalReadProofWithLeaseHeld(modelContainer, domain: domain, generation: generation)
+    }
+
+    /// The read-only witness is invalidated on a scope transition, including
+    /// returning to the same shop. It never grants network or write authority.
+    static func qualifiedLocalRead(
+        _ domain: Task126LocalReadDomain, modelContainer: ModelContainer,
+        ownerUserID: UUID?, defaults: UserDefaults = .standard
+    ) -> (manifest: SyncStoreGenerationManifest, lease: UInt64)? {
+        leaseStore.withCurrentLease { generation in
+            guard permitsLocalReadWithLeaseHeld(domain, modelContainer: modelContainer,
+                ownerUserID: ownerUserID, defaults: defaults, generation: generation),
+                let manifest = leaseStore.activeManifestWithLeaseHeld(modelContainer) else { return nil }
+            return (manifest, generation)
         }
     }
 

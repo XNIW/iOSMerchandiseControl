@@ -124,6 +124,26 @@ final class LocalCatalogConflictResolutionTests: XCTestCase {
         XCTAssertEqual(try fixture.receipts().first?.decision.remote.product.deletedAt, "2026-10-23T20:11:00.654321Z")
     }
 
+    func testReceiptedPriceSelectionKeepsProposalOnlyInDecisionAndSuccessor() throws {
+        let fixture = try Fixture(rejected: true)
+        let review = try fixture.review(remoteName: "Remote replacement")
+        var selected = review.desired
+        selected.purchasePrice = 37
+        let choice = PersistedCatalogConflictChoice.selectedFields(values: selected, fields: ["purchasePrice"])
+        let outcome = try fixture.resolve(review, choice: choice, usesProductReceipts: true)
+        guard case .successorPending(let successorID) = outcome else { return XCTFail("Missing successor") }
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.resolve(review, choice: choice, usesProductReceipts: true), outcome)
+        XCTAssertEqual(try fixture.receipts().count, 1)
+        XCTAssertEqual(try fixture.receipts().first?.decision.choice, choice)
+        XCTAssertEqual(try fixture.product().purchasePrice, 37)
+        XCTAssertEqual(try fixture.token(successorID).changedFieldsRaw, "purchaseprice")
+        XCTAssertTrue(try fixture.prices().isEmpty)
+        XCTAssertEqual(try fixture.snapshot().pendingProductPriceChangeCount, 0)
+        XCTAssertEqual(try fixture.snapshot().pendingCatalogChangeCount, 1)
+        XCTAssertEqual(try fixture.token(review.changeID), review.pending)
+    }
+
     func testRepeatedSelectedPriceDecisionCreatesOneSuccessorAndOneNewPrice() throws {
         let fixture = try Fixture(rejected: true)
         let review = try fixture.review(remoteName: "Remote replacement")
@@ -837,14 +857,16 @@ final class LocalCatalogConflictResolutionTests: XCTestCase {
         func resolve(_ review: PersistedCatalogConflictReview, choice: PersistedCatalogConflictChoice,
                      remote: CatalogConflictRemoteSnapshot? = nil,
                      writerJournalIsClear: Bool = true,
-                     ownerRelease: LocalCatalogConflictResolutionStore.OwnerReleaseProof? = nil) throws -> PersistedCatalogConflictOutcome {
+                     ownerRelease: LocalCatalogConflictResolutionStore.OwnerReleaseProof? = nil,
+                     usesProductReceipts: Bool = false) throws -> PersistedCatalogConflictOutcome {
             let proof = ownerRelease ?? LocalCatalogConflictResolutionStore.OwnerReleaseProof(invocationID: UUID(), processEpoch: UUID(),
                 scopeLeaseGeneration: scope.leaseGeneration, generationID: generationID,
                 writerJournalSHA256: ShopSyncRecoveryCanonical.sha256("no-recovery-journal"))
             return try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
                 ownerUserID: scope.ownerUserID) { context in
                 try LocalPendingChangeAccumulator.resolvePersistedCatalogConflict(context: context, review: review,
-                    choice: choice, remote: remote ?? review.snapshot, ownerRelease: proof, writerJournalIsClear: writerJournalIsClear)
+                    choice: choice, remote: remote ?? review.snapshot, ownerRelease: proof, writerJournalIsClear: writerJournalIsClear,
+                    usesProductReceipts: usesProductReceipts)
             }
         }
 

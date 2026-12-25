@@ -367,7 +367,7 @@ actor SupabaseManualPushRemoteClient: SupabaseManualPushRemoteGateway {
     }
 
     func updateProduct(id: UUID, payload: SupabaseManualPushProductUpdatePayload) async throws -> RemoteInventoryProductRow {
-        try await update(payload, table: Table.products, columns: Table.productColumns, id: id)
+        throw SupabaseTransportClientError.schemaDrift(message: "Product writes require a version.")
     }
 
     func verifyProduct(id: UUID, normalizedBarcode: String) async throws -> RemoteInventoryProductRow {
@@ -904,6 +904,14 @@ final class SupabaseManualPushService {
         self.init(remote: SupabaseManualPushRemoteClient(clientProvider: clientProvider))
     }
 
+    // Block the entire legacy batch before admission or any parent
+    // writes. The automatic path owns versioned product edits and archives.
+    func requiresVersionedWriter(_ plan: ManualPushPlan) -> Bool {
+        remote is SupabaseManualPushRemoteClient && plan.writeCandidates.contains {
+            $0.entityKind == .product && ($0.action == .dryRunUpdateCandidate || $0.action == .dryRunTombstoneCandidate)
+        }
+    }
+
     func execute(
         plan: ManualPushPlan,
         context: ModelContext,
@@ -911,7 +919,7 @@ final class SupabaseManualPushService {
         pendingExecution: ManualPendingCatalogExecution? = nil
     ) async -> SupabaseManualPushResult {
         guard plan.ownerUserID == ownerUserID,
-              plan.isSendable,
+              !requiresVersionedWriter(plan), plan.isSendable,
               !plan.hasBlockers else {
             return .blocked(message: "Plan is not safe to send.")
         }

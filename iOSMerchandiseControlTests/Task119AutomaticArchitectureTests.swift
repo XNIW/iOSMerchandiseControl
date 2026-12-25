@@ -1178,9 +1178,19 @@ final class Task119AutomaticArchitectureTests: XCTestCase {
         )
         let priceUpdate = String(priceAdapter[priceUpdateStart.lowerBound..<priceUpdateEnd.lowerBound])
 
-        XCTAssertTrue(priceUpdate.contains("ShopContextSelection.selectedShopID(ownerUserID: ownerUserID)"))
-        XCTAssertTrue(priceUpdate.contains(#"request = request.eq("shop_id", value: selectedShopID.uuidString)"#))
-        XCTAssertTrue(priceUpdate.contains("row.shopID == selectedShopID"))
+        // The old price mirror must issue no PATCH, even with a selected
+        // shop. Check the actual versioned writer for the same scope filters,
+        // full identity read-back, and both additional CAS preconditions.
+        XCTAssertFalse(priceUpdate.contains(#".from("inventory_products")"#))
+        XCTAssertTrue(priceUpdate.contains("Product writes require a version."))
+        let start = try XCTUnwrap(executor.range(of: "func updateProductConditionally"))
+        let end = try XCTUnwrap(executor.range(of: "return rows", range: start.upperBound..<executor.endIndex))
+        let cas = String(executor[start.lowerBound..<end.upperBound])
+        XCTAssertTrue(cas.contains("requireOwner() == ownerUserID"))
+        XCTAssertTrue(cas.contains(#".eq("shop_id", value: shopID.uuidString)"#))
+        XCTAssertTrue(cas.contains(#".eq("updated_at", value: expectedVersion.expectedUpdatedAt)"#))
+        XCTAssertTrue(cas.contains(#".is("deleted_at", value: nil)"#))
+        XCTAssertTrue(cas.contains("row.id == id && row.ownerUserID == ownerUserID && row.shopID == shopID"))
     }
 
     func testAutomaticCatalogCreatesUseDeterministicIDUpserts() throws {
@@ -1191,9 +1201,13 @@ final class Task119AutomaticArchitectureTests: XCTestCase {
             "iOSMerchandiseControl/Sync/Automatic/Catalog/CatalogPushService.swift"
         )
         XCTAssertEqual(
-            adapter.components(separatedBy: #".upsert(payloads, onConflict: "id")"#).count - 1,
+            adapter.components(separatedBy: #".upsert(payloads, onConflict: "id""#).count - 1,
             3
         )
+        let create = try XCTUnwrap(adapter.range(of: "func createProducts("))
+        let update = try XCTUnwrap(adapter.range(of: "func updateProduct(", range: create.upperBound..<adapter.endIndex))
+        let product = String(adapter[create.lowerBound..<update.lowerBound])
+        XCTAssertTrue(product.contains(#".upsert(payloads, onConflict: "id", ignoreDuplicates: true)"#))
         XCTAssertFalse(adapter.contains("query.insertRows("))
         XCTAssertTrue(service.contains("catalog-create-v1"))
         XCTAssertTrue(service.contains("token.idempotencyKey"))

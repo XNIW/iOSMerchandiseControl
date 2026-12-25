@@ -33,6 +33,14 @@ nonisolated enum LocalPendingBusinessAttemptStore {
         let dispatchOrdinal: Int
         let hadPriorUnknown: Bool
         let receivedAt: Date
+
+        var validDispatch: Bool {
+            guard dispatchJournalVersion == 2, dispatchOrdinal > 0 else { return false }
+            if dispatchOrdinal == 1 && !hadPriorUnknown { return true }
+            // Only a validated, durable stale receipt covers all deliveries
+            // of the same sealed operation. A zero-row PATCH never does.
+            return sqlstate == "catalog_receipt_stale_v1" && hadPriorUnknown && dispatchOrdinal > 1
+        }
     }
 
     struct CatalogDispatchWitness: Sendable {
@@ -93,7 +101,7 @@ nonisolated enum LocalPendingBusinessAttemptStore {
         let proof = try JSONDecoder().decode(RejectedWithoutCommitProof.self, from: data)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         guard try encoder.encode(proof) == data, proof.schemaVersion == 1,
-              proof.dispatchJournalVersion == 2, proof.dispatchOrdinal == 1, !proof.hadPriorUnknown,
+              proof.validDispatch,
               sealed.attemptCount == proof.dispatchOrdinal,
               CatalogPushService.validRejection(proof.sqlstate, sealedBody: sealed.metadataPayloadJSON), sealed.lastErrorCode == proof.sqlstate,
               proof.changeID == change.changeID, proof.idempotencyKey == change.idempotencyKey,
@@ -118,7 +126,7 @@ nonisolated enum LocalPendingBusinessAttemptStore {
               sealed.lastErrorKindRaw == "catalog_dispatch_in_flight_v2" else {
             throw SyncStoreGenerationError.activationReadBackFailed
         }
-        guard !dispatch.hadPriorUnknown else {
+        guard !dispatch.hadPriorUnknown || rejection.sqlstate == "catalog_receipt_stale_v1" else {
             // This witness describes only the current attempt. It cannot authorize
             // superseding the unresolved original or dispatching it in a loop.
             sealed.lastErrorCode = rejectedReplay

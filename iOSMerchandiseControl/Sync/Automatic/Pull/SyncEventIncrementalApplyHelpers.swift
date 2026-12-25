@@ -13,6 +13,7 @@ nonisolated struct IncrementalApplyProtectedRemoteIDs: Sendable {
     var history: Set<UUID> = []
     var logicalKeys: Set<String> = []
     var hasCappedImportMarker = false
+    var productChanges: [UUID: [String]] = [:]
 }
 
 nonisolated struct TargetedCatalogApplyResult: Sendable {
@@ -430,6 +431,7 @@ nonisolated func pendingRemoteIDs(
             protected.categories.insert(remoteID)
         case .product:
             protected.products.insert(remoteID)
+            protected.productChanges[remoteID, default: []].append(change.changeID)
         case .productPrice:
             protected.prices.insert(remoteID)
         case .historySession:

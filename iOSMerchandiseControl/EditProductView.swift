@@ -1300,7 +1300,11 @@ struct EditProductView: View {
 
                 let oldPurchase = baselineDraft?.purchasePrice
                 let oldRetail = baselineDraft?.retailPrice
-                let priceChanges = createPriceHistoryIfNeeded(
+                // A proposed change to an existing cloud product is already durable
+                // in the parent intent. Publishing a second independent child would
+                // apply the proposal even after the operator chose the remote price.
+                let priceChanges = target.remoteID != nil && operation == .update
+                    ? [] : createPriceHistoryIfNeeded(
                     for: target,
                     oldPurchase: oldPurchase,
                     newPurchase: userChangedFields.contains("purchasePrice") ? purchase : oldPurchase,

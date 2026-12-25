@@ -8,6 +8,9 @@ struct ProductPriceHistoryView: View {
     @Environment(\.localBusinessReadIsAllowed) private var localReadIsAllowed
     @Environment(\.localBusinessWriteIsAllowed) private var localWriteIsAllowed
 
+    @Environment(\.catalogConflictResolutionService) private var historyService
+    @State private var additional: [ProductPrice] = []
+
     let product: Product
     let pendingOwnerUserID: UUID?
     let onCurrentPriceUpdated: ((PriceType, Double) -> Void)?
@@ -40,7 +43,13 @@ struct ProductPriceHistoryView: View {
 
     /// Storico completo, ordinato dal più recente
     private var prices: [ProductPrice] {
-        displayedPrices ?? ProductPriceContract.sortedHistory(product.priceHistory)
+        let local = displayedPrices ?? ProductPriceContract.sortedHistory(product.priceHistory)
+        guard !additional.isEmpty else { return local }
+        // Stable sort preserves acceptance order for changes in the same
+        // second, ahead of the first (legacy) entry for that second.
+        return (additional + local).sorted {
+            floor($0.effectiveAt.timeIntervalSince1970) > floor($1.effectiveAt.timeIntervalSince1970)
+        }
     }
 
     private var purchasePrices: [ProductPrice] {
@@ -143,6 +152,23 @@ struct ProductPriceHistoryView: View {
         }
         .id("product-price-history-list-\(resolvedLanguageCode)")
         .onAppear { refreshDisplayedPrices() }
+        .task(id: product.remoteID) {
+            additional = []
+            guard let owner = pendingOwnerUserID, let id = product.remoteID else { return }
+            // Optional read-only supplement. Local series remain available
+            // immediately even on an offline device or a pre-migration backend.
+            try? await historyService?.additionalPrices(modelContainer: context.container, ownerUserID: owner,
+                product: id) { rows in
+                guard product.remoteID == id, localReadIsAllowed(.priceHistory) else { return }
+                additional = rows.compactMap { row in
+                    guard let effective = SupabaseRemoteDateParser.parse(row.effective_at),
+                          let accepted = SupabaseRemoteDateParser.parse(row.accepted_at) else { return nil }
+                    // Detached for display only. Never set the SwiftData inverse.
+                    return ProductPrice(remoteID: row.id, type: row.type == "PURCHASE" ? .purchase : .retail,
+                        price: row.price, effectiveAt: effective, source: "EDIT_PRODUCT", createdAt: accepted)
+                }
+            }
+        }
         .navigationTitle(L("product.history.title"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -380,15 +406,6 @@ struct ProductPriceHistoryView: View {
                     }
                     let baselineFingerprint = LocalPendingChangeLogicalKey
                         .productFingerprintHash(freshProduct)
-                    let history = ProductPrice(
-                        type: selectedType,
-                        price: value,
-                        effectiveAt: effectiveAt,
-                        source: "EDIT_PRODUCT",
-                        product: freshProduct
-                    )
-                    freshContext.insert(history)
-
                     let changedFields: [String]
                     switch selectedType {
                     case .purchase:
@@ -406,15 +423,32 @@ struct ProductPriceHistoryView: View {
                         ownerUserID: pendingOwnerUserID
                     )
                     if !changedFields.isEmpty {
-                        try accumulator.recordProductChange(
+                        let proposal = try accumulator.recordProductChange(
                             product: freshProduct,
                             operation: .update,
                             origin: .manualCatalogSave,
                             changedFields: changedFields,
                             baselineFingerprintHash: baselineFingerprint
                         )
+                        if freshProduct.remoteID != nil {
+                            guard let proposal else { throw Task126OwnerStoreGateError.localRemoteConflictRequiresReview }
+                            proposal.priceEffectiveAt = effectiveAt
+                        }
                     }
-                    try accumulator.recordProductPriceChange(price: history, origin: .productPriceSave)
+                    // An explicit history-only entry has its own intent. A changed
+                    // cloud price belongs exclusively to the conditional parent.
+                    if freshProduct.remoteID == nil || changedFields.isEmpty {
+                        let history = ProductPrice(
+                            type: selectedType,
+                            price: value,
+                            effectiveAt: effectiveAt,
+                            source: "EDIT_PRODUCT",
+                            product: freshProduct
+                        )
+                        freshContext.insert(history)
+
+                        try accumulator.recordProductPriceChange(price: history, origin: .productPriceSave)
+                    }
                     try freshContext.save()
                 }
                 onSaved(selectedType, value)

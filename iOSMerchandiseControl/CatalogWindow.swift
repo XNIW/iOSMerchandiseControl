@@ -9,6 +9,12 @@ nonisolated struct CatalogWindow: Equatable, Sendable {
     var offset = 0
     var limit = step
 
+    /// During deceleration List can skip the fifth row from the end or
+    /// display the last row first. Any row in that band is a valid hint.
+    static func approachesEnd<Row, ID: Equatable>(_ id: ID, in rows: [Row], by key: KeyPath<Row, ID>) -> Bool {
+        rows.count >= 5 && rows.suffix(5).contains { $0[keyPath: key] == id }
+    }
+
     mutating func forward() {
         if limit < Self.maximum { limit += Self.step } else { offset += Self.step }
     }

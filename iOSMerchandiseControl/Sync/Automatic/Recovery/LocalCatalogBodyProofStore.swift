@@ -347,10 +347,10 @@ nonisolated enum LocalCatalogBodyProofStore {
     }
 
     private static func priceBody(parent: UUID, type: String, price: Double, effectiveAt: Date,
-                                  createdAt: Date, sourceHash: String, noteHash: String) -> String {
+                                  createdAt: Date, sourceHash: String, noteHash: String,
+                                  format: (Date) -> String = ProductPriceEffectiveAtCanonicalizer.canonicalString(from:)) -> String {
         ShopSyncRecoveryCanonical.joined(parent.uuidString.lowercased(), type, String(price.bitPattern),
-            ProductPriceEffectiveAtCanonicalizer.canonicalString(from: effectiveAt),
-            ProductPriceEffectiveAtCanonicalizer.canonicalString(from: createdAt), sourceHash, noteHash)
+            format(effectiveAt), format(createdAt), sourceHash, noteHash)
     }
 
     private struct PhysicalPriceParent {
@@ -365,8 +365,9 @@ nonisolated enum LocalCatalogBodyProofStore {
     private static func physicalPriceParents(_ rows: [ProductPrice], context: ModelContext) throws
         -> [PersistentIdentifier: PhysicalPriceParent] {
         guard rows.count <= batchSize else { throw SyncStoreGenerationError.generationResourceBudgetExceeded }
-        let ids = Array(Set(rows.compactMap { $0.product?.persistentModelID }))
-        guard !ids.isEmpty else { return [:] }
+        let expected = Set(rows.compactMap { $0.product?.persistentModelID })
+        guard !expected.isEmpty else { return [:] }
+        let ids = Array(expected)
         var descriptor = FetchDescriptor<Product>(predicate: #Predicate { ids.contains($0.persistentModelID) })
         descriptor.fetchLimit = ids.count + 1
         descriptor.propertiesToFetch = [\Product.remoteID, \Product.remoteDeletedAt]
@@ -374,21 +375,22 @@ nonisolated enum LocalCatalogBodyProofStore {
         var values: [PersistentIdentifier: PhysicalPriceParent] = [:]
         for parent in parents {
             let id = parent.persistentModelID
-            guard values[id] == nil, ids.contains(id) else { throw SyncStoreGenerationError.activationReadBackFailed }
+            guard values[id] == nil, expected.contains(id) else { throw SyncStoreGenerationError.activationReadBackFailed }
             values[id] = PhysicalPriceParent(remoteID: parent.remoteID, deletedAt: parent.remoteDeletedAt)
         }
         guard values.count == ids.count else { throw SyncStoreGenerationError.activationReadBackFailed }
         return values
     }
 
-    private static func priceBody(_ row: ProductPrice, parents: [PersistentIdentifier: PhysicalPriceParent]) throws -> String {
+    private static func priceBody(_ row: ProductPrice, parents: [PersistentIdentifier: PhysicalPriceParent],
+                                  format: (Date) -> String, digest: (String) -> String) throws -> String {
         guard let physicalID = row.product?.persistentModelID, let parent = parents[physicalID],
               let parentID = parent.remoteID, parent.deletedAt == nil,
               row.price.isFinite, row.price >= 0 else { throw SyncStoreGenerationError.activationReadBackFailed }
         return priceBody(parent: parentID, type: row.type.rawValue, price: row.price,
             effectiveAt: row.effectiveAt, createdAt: row.createdAt,
-            sourceHash: ShopSyncRecoveryCanonical.sha256(row.source ?? ""),
-            noteHash: ShopSyncRecoveryCanonical.sha256(row.note ?? ""))
+            sourceHash: digest(row.source ?? ""),
+            noteHash: digest(row.note ?? ""), format: format)
     }
 
     private static func priceIntentMatches(_ row: ProductPrice, pending: [String: [LocalPendingChange]]) -> Bool {
@@ -618,6 +620,28 @@ nonisolated enum LocalCatalogBodyProofStore {
         pager.prepareRows = { rows in
             physicalParents = try physicalPriceParents(rows, context: context)
         }
+        // A bulk import often has identical dates on thousands of rows.
+        // Memoize only the canonical UTC rendering for the exact Date bits,
+        // bounded to this validation. Every relationship and row is still checked.
+        var renderedDates: [UInt64: String] = [:]
+        func renderDate(_ value: Date) -> String {
+            let key = value.timeIntervalSinceReferenceDate.bitPattern
+            if let rendered = renderedDates[key] { return rendered }
+            let rendered = ProductPriceEffectiveAtCanonicalizer.canonicalString(from: value)
+            if renderedDates.count < batchSize * 2 { renderedDates[key] = rendered }
+            return rendered
+        }
+        // A bulk import reuses the same source and empty note. Key the
+        // small per-pass cache on bytes (Swift equality normalizes Unicode).
+        var textDigests: [Data: String] = [:]
+        func digest(_ text: String) -> String {
+            guard text.utf8.count <= 128 else { return ShopSyncRecoveryCanonical.sha256(text) }
+            let bytes = Data(text.utf8)
+            if let cached = textDigests[bytes] { return cached }
+            let hash = ShopSyncRecoveryCanonical.sha256(text)
+            if textDigests.count < batchSize { textDigests[bytes] = hash }
+            return hash
+        }
         func validateExtra(_ row: ProductPrice) throws {
             // A new locally created product has no remote ID until its own
             // catalog ACK. Its exact scoped price intent is still usable.
@@ -628,7 +652,7 @@ nonisolated enum LocalCatalogBodyProofStore {
                 }
                 return
             }
-            let body = try priceBody(row, parents: physicalParents)
+            let body = try priceBody(row, parents: physicalParents, format: renderDate, digest: digest)
             guard row.remoteID.flatMap({ pager.overrides[$0]?.canonical }) == body else {
                 throw SyncStoreGenerationError.activationReadBackFailed
             }
@@ -692,7 +716,7 @@ nonisolated enum LocalCatalogBodyProofStore {
                 let price = NSDecimalNumber(decimal: amount).doubleValue
                 guard price.isFinite, price >= 0 else { throw SyncStoreGenerationError.activationReadBackFailed }
                 return (id, parent, priceBody(parent: parent, type: type, price: price, effectiveAt: effective,
-                    createdAt: created, sourceHash: parts[7], noteHash: parts[8]))
+                    createdAt: created, sourceHash: parts[7], noteHash: parts[8], format: renderDate))
             }
 // TASK145_PRICE_DETAIL_BEGIN inactive-start
 #if DEBUG
@@ -712,7 +736,7 @@ nonisolated enum LocalCatalogBodyProofStore {
                     try validateExtra(row); try pager.advance()
                 }
                 if let row = try pager.peek(), row.remoteID == id {
-                    let actual = try priceBody(row, parents: physicalParents)
+                    let actual = try priceBody(row, parents: physicalParents, format: renderDate, digest: digest)
                     guard !inactive.contains(parent),
                           actual == (pager.overrides[id]?.canonical ?? expected) || priceIntentMatches(row, pending: pending) else {
                         throw SyncStoreGenerationError.activationReadBackFailed
@@ -761,7 +785,7 @@ nonisolated enum LocalCatalogBodyProofStore {
                 if inactive.contains(parents[index]) {
                     guard current[proof.remoteID] == nil else { throw SyncStoreGenerationError.activationReadBackFailed }
                 } else {
-                    guard let row = current[proof.remoteID], try priceBody(row, parents: currentParents) == proof.canonical
+                    guard let row = current[proof.remoteID], try priceBody(row, parents: currentParents, format: renderDate, digest: digest) == proof.canonical
                             || priceIntentMatches(row, pending: pending) else {
                         throw SyncStoreGenerationError.activationReadBackFailed
                     }

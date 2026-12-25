@@ -60,41 +60,9 @@ struct ProductPriceManualPushRemoteSupabaseAdapter: SupabaseProductPriceManualPu
     }
 
     func updateProduct(id: UUID, payload: SupabaseManualPushProductUpdatePayload) async throws -> RemoteInventoryProductRow {
-        if let callback = ManualPendingAtomicDispatchContext.beforeDispatch {
-            return try await guardedProductUpdate(id: id, payload: payload, callback: callback)
-        }
-        let ownerUserID = try await query.requireOwner()
-        let client = await query.client()
-        do {
-            let selectedShopID = ShopContextSelection.selectedShopID(ownerUserID: ownerUserID)
-            var request = try client
-                .from("inventory_products")
-                .update(payload)
-                .eq("id", value: id.uuidString)
-                .eq("owner_user_id", value: ownerUserID.uuidString)
-            if let selectedShopID {
-                request = request.eq("shop_id", value: selectedShopID.uuidString)
-            }
-            let row: RemoteInventoryProductRow = try await request
-                .select(CatalogRemoteSupabaseAdapter.productColumns)
-                .single()
-                .execute()
-                .value
-            guard row.id == id, row.ownerUserID == ownerUserID, row.shopID == selectedShopID else {
-                throw SupabaseTransportClientError.schemaDrift(message: "Product update read-back mismatch.")
-            }
-            return row
-        } catch let error as SupabaseTransportClientError {
-            throw error
-        } catch let error as DecodingError {
-            throw await remote.mapDecodingError(error)
-        } catch let error as PostgrestError {
-            throw await remote.mapPostgrestError(error)
-        } catch let error as URLError {
-            throw await remote.networkError(error)
-        } catch {
-            throw SupabaseTransportClientError.unknown(message: String(describing: error))
-        }
+        // A price insert is not authority to replace the current product.
+        // Leave the original change to the versioned catalog writer.
+        throw SupabaseTransportClientError.schemaDrift(message: "Product writes require a version.")
     }
 
     private struct ManualAdmission {
@@ -175,27 +143,6 @@ struct ProductPriceManualPushRemoteSupabaseAdapter: SupabaseProductPriceManualPu
                 throw LocalPendingManualDispatchError.staleBatch
             }
             return rows
-        } catch let error as PostgrestError { throw await remote.mapPostgrestError(error) }
-        catch let error as DecodingError { throw await remote.mapDecodingError(error) }
-        catch let error as URLError { throw await remote.networkError(error) }
-        catch { throw error }
-    }
-
-    private func guardedProductUpdate(id: UUID, payload: SupabaseManualPushProductUpdatePayload,
-        callback: @escaping @MainActor @Sendable (URLRequest) throws -> Void
-    ) async throws -> RemoteInventoryProductRow {
-        let admission = try await manualAdmission(callback: callback)
-        do {
-            let row: RemoteInventoryProductRow = try await admission.client.from("inventory_products")
-                .update(payload).eq("id", value: id.uuidString)
-                .eq("owner_user_id", value: admission.scope.ownerUserID.uuidString)
-                .eq("shop_id", value: admission.scope.shopID.uuidString)
-                .select(CatalogRemoteSupabaseAdapter.productColumns).single().execute().value
-            try await validate(admission)
-            guard row.id == id, row.ownerUserID == admission.scope.ownerUserID, row.shopID == admission.scope.shopID else {
-                throw LocalPendingManualDispatchError.staleBatch
-            }
-            return row
         } catch let error as PostgrestError { throw await remote.mapPostgrestError(error) }
         catch let error as DecodingError { throw await remote.mapDecodingError(error) }
         catch let error as URLError { throw await remote.networkError(error) }

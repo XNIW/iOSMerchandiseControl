@@ -6,6 +6,25 @@ import XCTest
 final class CatalogTextIntegrationTests: XCTestCase {
     private static var retainedContainers: [ModelContainer] = []
 
+    func testFastScrollCanSkipTheFifthRowWithoutSkippingOrDuplicatingPages() {
+        var window = CatalogWindow()
+        for page in 1...50 {
+            let shown = window
+            let rows = Array(shown.offset..<(shown.offset + shown.limit))
+            XCTAssertEqual(rows.last, page * CatalogWindow.step - 1)
+            XCTAssertLessThanOrEqual(rows.count, CatalogWindow.maximum)
+            XCTAssertFalse(CatalogWindow.approachesEnd(rows[rows.count - 6], in: rows, by: \.self))
+            // The first appearance may be any one of the last five rows.
+            let first = rows[rows.count - 1 - page % 5]
+            for id in [first] + Array(rows.suffix(5).reversed()) {
+                if CatalogWindow.approachesEnd(id, in: rows, by: \.self), shown == window {
+                    window.forward()
+                }
+            }
+            XCTAssertEqual(window.offset + window.limit, (page + 1) * CatalogWindow.step)
+        }
+    }
+
     func testQuotedCSVMultilineReachesPreviewAsCanonicalTextWithWarning() throws {
         let csv = """
         barcode;productName;retailPrice;supplier;category

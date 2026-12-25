@@ -442,6 +442,7 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
         copy.baseRemoteUpdatedAt = row.baseRemoteUpdatedAt; copy.baseVersion = row.baseVersion; copy.baseEventId = row.baseEventId
         copy.idempotencyKey = row.idempotencyKey; copy.entityRemoteIDRaw = row.entityRemoteIDRaw
         copy.createdAt = row.createdAt; copy.updatedAt = row.updatedAt; copy.lastAttemptAt = row.lastAttemptAt
+        copy.priceEffectiveAt = row.priceEffectiveAt
         copy.supersededByChangeID = row.supersededByChangeID
         return copy
     }

@@ -407,6 +407,37 @@ Testables UserInfoKeyValues UserInfos""".split())
             self.reg.lease(args(run=two, action="lease-acquire"))
             self.reg.lease(args(run=two, action="lease-release"))
 
+    def test_xcode_release_rechecks_owner_after_quiet_wait(self):
+        token, other = self.begin(), self.begin()
+        with self.reg.exclusive():
+            self.reg.lease(args(run=token, action="lease-acquire"))
+        request = args(run=token, action="lease-release", wait_seconds=150)
+        with patch.object(m.time, "sleep") as pause:
+            self.assertRaises(m.Hold, m.release_when_idle, self.reg,
+                              args(run=other, action="lease-release", wait_seconds=150))
+            pause.assert_not_called()
+            with patch.object(self.reg, "quiescent", side_effect=[False, False, True]):
+                m.release_when_idle(self.reg, request)
+            self.assertEqual([call.args[0] for call in pause.call_args_list], [1, 2])
+        self.assertFalse((self.reg.root / "xcode-lease.json").exists())
+
+    def test_xcode_release_timeout_and_interruption_preserve_lease(self):
+        token = self.begin()
+        with self.reg.exclusive():
+            self.reg.lease(args(run=token, action="lease-acquire"))
+        lease = self.reg.root / "xcode-lease.json"
+        original = lease.read_bytes()
+        request = args(run=token, action="lease-release", wait_seconds=2)
+        with patch.object(self.reg, "quiescent", return_value=False):
+            with patch.object(m.time, "sleep", side_effect=KeyboardInterrupt):
+                self.assertRaises(KeyboardInterrupt, m.release_when_idle, self.reg, request)
+            self.assertEqual(original, lease.read_bytes())
+            with patch.object(m.time, "sleep"), patch.object(m.time, "monotonic", side_effect=[1, 2, 3]):
+                self.assertRaises(m.LiveXcodeConsumers, m.release_when_idle, self.reg, request)
+            self.assertEqual(original, lease.read_bytes())
+        m.release_when_idle(self.reg, request)
+        self.assertFalse(lease.exists())
+
     def test_timeout_and_sdk_failure_survive_overall_success(self):
         token = self.begin()
         rc = m.execute(self.reg, args(run=token, timeout=0.2,

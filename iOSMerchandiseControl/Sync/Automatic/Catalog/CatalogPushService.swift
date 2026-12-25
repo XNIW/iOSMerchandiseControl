@@ -91,7 +91,8 @@ final class CatalogPushService: SyncCatalogPushProviding {
                             defaults: defaults) { context in
                             try Self.prepareMutation(changeID: changeID, context: context,
                                 ownerUserID: ownerUserID, scope: scope, isolatedRelations: isolatedRelations,
-                                checksVersion: reader != nil, observed: observed)
+                                checksVersion: reader != nil, usesReceipts: remote is any ReceiptedCatalogRemote,
+                                observed: observed)
                         }
                     }
                     do {
@@ -208,6 +209,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
                             context: context,
                             ownerUserID: ownerUserID,
                             plan: preparation.plan,
+                            singleChange: preparation.changeIDs.count == 1,
                             scope: scope
                         )
                     }
@@ -217,6 +219,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
                     result.categoryUpdates += outcome.result.categoryUpdates
                     result.productCreates += outcome.result.productCreates
                     result.productUpdates += outcome.result.productUpdates
+                    if outcome.projectedProduct { return result }
                 }
             }
 
@@ -273,6 +276,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
 
     nonisolated private struct CatalogPushOutcome: Sendable {
         var result: SyncCatalogPushResult
+        var projectedProduct = false
         var supplierIDs: [UUID] = []
         var categoryIDs: [UUID] = []
         var productIDs: [UUID] = []
@@ -319,6 +323,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
         let changedFields: [String]
         let values: CatalogConflictProductValues
         var assignedParentIDs: [String]?
+        var operation: CatalogProductOperation?
 
         // The persisted Save receipt names the intent BEFORE related creates
         // receive IDs. Never rewrite that receipt or the pending fingerprint.
@@ -379,10 +384,13 @@ final class CatalogPushService: SyncCatalogPushProviding {
     nonisolated private static let versionMiss = "catalog_version_miss_v1"
     nonisolated static func validRejection(_ code: String, sealedBody: String?) -> Bool {
         if SyncCatalogWriteRejectedWithoutCommit.classify(code) != nil { return true }
-        guard code == versionMiss, let sealedBody,
+        guard code == versionMiss || code == "catalog_receipt_stale_v1", let sealedBody,
               let envelope = try? JSONDecoder().decode(
                 LocalPendingBusinessAttemptStore.Envelope<StoredCatalogMutation>.self, from: Data(sealedBody.utf8)),
-              case .versionedProductEdit(let request) = envelope.payload.call,
+              let request = conditionalRequest(envelope.payload.call, rejection: code),
+              (code == versionMiss && request.operation == nil)
+                || (code == "catalog_receipt_stale_v1" &&
+                    request.operation?.id.uuidString.lowercased() == envelope.pending.changeID),
               request.schemaVersion == 2, request.expectedVersion.expectedDeletedAt == nil,
               SyncCatalogConditionalVersion.isValidTimestamp(request.expectedVersion.expectedUpdatedAt),
               request.ownerUserID.uuidString.lowercased() == envelope.pending.ownerUserID,
@@ -392,6 +400,38 @@ final class CatalogPushService: SyncCatalogPushProviding {
               request.matchesSavedIntent(envelope.pending.intendedFingerprintHash),
               envelope.pending.baselineFingerprintHash != nil else { return false }
         return true
+    }
+
+    // A server event can arrive before the first receipt (including when
+    // the response was lost). Only the sealed operation can disambiguate it.
+    // This check grants neither acknowledgement nor permission to apply a row.
+    nonisolated static func hasReceiptedEdit(changeID: String, product: UUID,
+        scope: Task126VerifiedOwnerStoreScope, context: ModelContext) throws -> Bool {
+        guard let change = try fetchPendingChange(changeID: changeID, context: context),
+              change.status == .pending, change.entityKind == .product, change.operation == .update,
+              change.entityRemoteID == product,
+              LocalPendingChangeScopeMatcher.matches(change, ownerUserID: scope.ownerUserID,
+                accountHash: scope.accountHash, storeIdentity: scope.storeIdentity),
+              let stored = try LocalPendingBusinessAttemptStore.load(StoredCatalogMutation.self,
+                change: change, kind: "catalog", context: context, scope: scope),
+              let request = conditionalRequest(stored.call, rejection: "catalog_receipt_stale_v1"),
+              request.id == product, request.ownerUserID == scope.ownerUserID, request.shopID == scope.shopID,
+              request.operation?.device == scope.deviceInstallID,
+              let entry = try LocalPendingBusinessAttemptStore.entry(changeID: changeID, context: context),
+              validRejection("catalog_receipt_stale_v1", sealedBody: entry.metadataPayloadJSON) else {
+            return false
+        }
+        return true
+    }
+
+    nonisolated private static func conditionalRequest(
+        _ call: CatalogRemoteCall, rejection: String
+    ) -> ConditionalProductCall? {
+        switch call {
+        case .versionedProductEdit(let request): return request
+        case .conditionalProductV2(let request) where rejection == "catalog_receipt_stale_v1": return request
+        default: return nil
+        }
     }
 
     nonisolated private static func invalidTextDiagnostic(changeID: String, error: CatalogTextValidationError) -> String {
@@ -490,7 +530,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
     nonisolated private static func prepareMutation(
         changeID: String, context: ModelContext, ownerUserID: UUID,
         scope: Task126VerifiedOwnerStoreScope, isolatedRelations: IsolatedCatalogRelations,
-        checksVersion: Bool, observed: ObservedProduct?
+        checksVersion: Bool, usesReceipts: Bool, observed: ObservedProduct?
     ) throws -> PreparedCatalogMutation? {
         guard let change = try fetchPendingChange(changeID: changeID, context: context),
               change.status == .pending,
@@ -603,6 +643,20 @@ final class CatalogPushService: SyncCatalogPushProviding {
         #if DEBUG
         let b6Original = PilotCommitTrace.b6ObservationEnabled ? LocalPendingChangeCASToken(change) : nil
         #endif
+        // Old attempts above retain their original bytes and dispatch vocabulary.
+        if usesReceipts {
+            switch call {
+            case .versionedProductEdit(var request):
+                request.operation = try CatalogProductOperation(changeID: change.changeID,
+                    device: scope.deviceInstallID, date: change.priceEffectiveAt ?? change.updatedAt)
+                call = .versionedProductEdit(request)
+            case .conditionalProductV2(var request):
+                request.operation = try CatalogProductOperation(changeID: change.changeID,
+                    device: scope.deviceInstallID, date: change.priceEffectiveAt ?? change.updatedAt)
+                call = .conditionalProductV2(request)
+            default: break
+            }
+        }
         change.lastAttemptAt = Date()
         let token = LocalPendingChangeCASToken(change)
         try LocalPendingBusinessAttemptStore.seal(StoredCatalogMutation(call: call,
@@ -895,10 +949,26 @@ final class CatalogPushService: SyncCatalogPushProviding {
             let rows = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
                 try await remote.createProducts([payload])
             }
-            guard rows.count == 1, let row = rows.first, row.id == payload.id else {
-                throw CatalogPushError.responseMismatch
+            if rows.isEmpty, let reader = remote as? any SyncVersionedCatalogRemote {
+                // INSERT ... ON CONFLICT DO NOTHING. Never overwrite an
+                // intervening edit on replay. The deterministic per-operation
+                // ID, scope and *complete* sealed create body must still match.
+                try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults)
+                let existing = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                    try await reader.fetchCatalogByIDs(supplierIDs: [], categoryIDs: [], productIDs: [payload.id])
+                }
+                guard existing.products.count == 1, let row = existing.products.first,
+                      row.ownerUserID == scope.ownerUserID, row.shopID == scope.shopID,
+                      readBackMatches(.product(row), call: call) else {
+                    throw CatalogPushError.conditionalWriteUnconfirmed
+                }
+                readBack = .product(row)
+            } else {
+                guard rows.count == 1, let row = rows.first, row.id == payload.id else {
+                    throw CatalogPushError.responseMismatch
+                }
+                readBack = .product(row)
             }
-            readBack = .product(row)
         case .updateProduct(let id, let payload):
             let row = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
                 try await remote.updateProduct(id: id, payload: payload)
@@ -915,6 +985,18 @@ final class CatalogPushService: SyncCatalogPushProviding {
         case .conditionalProductV2(let request), .versionedProductEdit(let request):
             guard request.schemaVersion == 2, request.ownerUserID == scope.ownerUserID,
                   request.shopID == scope.shopID else { throw CatalogPushError.responseMismatch }
+            if let operation = request.operation {
+                guard let writer = remote as? any ReceiptedCatalogRemote else {
+                    throw CatalogPushError.responseMismatch
+                }
+                let row = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
+                    try await writer.applyProduct(id: request.id, operation: operation,
+                        payload: request.values.updatePayload, expectedVersion: request.expectedVersion,
+                        changedFields: request.changedFields)
+                }
+                readBack = .product(row)
+                break
+            }
             let rows = try await Task126OwnerStoreGate.withAutomaticScope(scope) {
                 try await remote.updateProductConditionally(id: request.id, payload: request.values.updatePayload,
                     expectedVersion: request.expectedVersion, changedFields: request.changedFields)
@@ -985,6 +1067,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
                     || SupabaseRemoteDateParser.parse(row.deletedAt) != nil)
         case (.product(let row), .createProduct(let payload)):
             return row.id == payload.id
+                && SyncCatalogConditionalVersion.isValidTimestamp(row.updatedAt)
                 && SupabaseRemoteDateParser.parse(row.updatedAt) != nil
                 && row.barcode == payload.barcode
                 && row.itemNumber == payload.itemNumber
@@ -995,7 +1078,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
                 && row.supplierID == payload.supplierID
                 && row.categoryID == payload.categoryID
                 && equal(row.stockQuantity, payload.stockQuantity)
-                && SupabaseRemoteDateParser.parse(row.deletedAt) == nil
+                && row.deletedAt == nil
         case (.product(let row), .updateProduct(_, let payload)):
             return SupabaseRemoteDateParser.parse(row.updatedAt) != nil
                 && (payload.barcode == nil || row.barcode == payload.barcode)
@@ -1077,6 +1160,7 @@ final class CatalogPushService: SyncCatalogPushProviding {
         context: ModelContext,
         ownerUserID: UUID,
         plan: SyncCatalogPushPlan,
+        singleChange: Bool,
         scope: Task126VerifiedOwnerStoreScope
     ) throws -> CatalogPushOutcome {
         if try LocalCatalogConflictResolutionStore.resolvedChangeIDs(context: context).contains(mutation.pending.changeID) {
@@ -1219,7 +1303,24 @@ final class CatalogPushService: SyncCatalogPushProviding {
             switch readBack {
             case .supplier(let row): try LocalCatalogBodyProofStore.record(row, context: context, scope: scope)
             case .category(let row): try LocalCatalogBodyProofStore.record(row, context: context, scope: scope)
-            case .product(let row): try LocalCatalogBodyProofStore.record(row, context: context, scope: scope)
+            case .product(let row):
+                try LocalCatalogBodyProofStore.record(row, context: context, scope: scope)
+                // Never promote unconfirmed or partly matching local data into a
+                // manual preflight baseline. Check the entire acknowledged row.
+                if singleChange, businessMatches, dependents.isEmpty, !mutation.isTombstone, !mutation.isCreate,
+                   case .remote(let call) = mutation.action,
+                   let manifest = Task126OwnerStoreGate.activeManifestWithLeaseHeld(context.container),
+                   manifest.shopID == scope.shopID, manifest.accountHash == scope.accountHash,
+                   manifest.storeIdentity == scope.storeIdentity, manifest.deviceIdentityHash == scope.deviceIdentityHash {
+                    switch call {
+                    case .versionedProductEdit(let request), .conditionalProductV2(let request):
+                        if request.operation != nil, request.values.differingFields(from: .init(row: row)).isEmpty {
+                            outcome.projectedProduct = try SupabaseCatalogBaselineReader()
+                                .stageProductAcknowledgement(row, owner: ownerUserID, shop: scope.shopID, context: context)
+                        }
+                    default: break
+                    }
+                }
             }
         }
         try enqueueCatalogSyncEventWithLeaseHeld(

@@ -1306,6 +1306,53 @@ final class Task118AutomaticDomainTests: XCTestCase {
     }
 
     @MainActor
+    func testProductCreateReplayRequiresExactOperationAndWholeBodyAfterEmptyInsert() async throws {
+        for peerChanged in [true, false] {
+            let container = try makeContainer()
+            let owner = UUID()
+            let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+            defer { fixture.cleanup() }
+            let context = ModelContext(container)
+            let product = Product(barcode: "0000123", productName: "Original", retailPrice: 1650)
+            context.insert(product)
+            try LocalPendingChangeAccumulator(context: context, ownerUserID: owner,
+                storeIdentity: fixture.storeIdentity).recordProductChange(
+                    product: product, operation: .create, origin: .manualCatalogSave,
+                    changedFields: ["barcode", "productName", "retailPrice"])
+            try context.save()
+            let remote = VersionedCatalogRemote(ownerUserID: owner, shopID: fixture.shopID,
+                                                failFirstProductCreateAfterCommit: true)
+            remote.insertIfAbsent = true
+            let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+            do {
+                _ = try await service.pushPendingCatalog(ownerUserID: owner)
+                XCTFail("Expected lost create reply")
+            } catch Task118CatalogRemoteError.committedResponseLost {}
+            let id = try XCTUnwrap(remote.attemptedProductIDs().first)
+            if peerChanged {
+                remote.seedProduct(.init(id: id, ownerUserID: owner, shopID: fixture.shopID, barcode: "0000123",
+                    itemNumber: nil, productName: "Peer", secondProductName: nil, purchasePrice: nil,
+                    retailPrice: 1650, supplierID: nil, categoryID: nil, stockQuantity: nil,
+                    updatedAt: "2026-10-23T20:10:00.123457Z", deletedAt: nil))
+                do {
+                    _ = try await service.pushPendingCatalog(ownerUserID: owner)
+                    XCTFail("An equal price is not the whole create operation")
+                } catch { }
+                _ = try await service.pushPendingCatalog(ownerUserID: owner)
+            } else {
+                let replay = try await service.pushPendingCatalog(ownerUserID: owner)
+                XCTAssertEqual(replay.productCreates, 1)
+            }
+            let fresh = ModelContext(container)
+            XCTAssertEqual(remote.ignoredCreates, 1)
+            XCTAssertEqual(remote.remoteProductRowCount(), 1)
+            XCTAssertEqual(remote.persistedProductRow(id: id)?.productName, peerChanged ? "Peer" : "Original")
+            XCTAssertEqual(try activeChangeCount(context: fresh, ownerUserID: owner), peerChanged ? 1 : 0)
+            XCTAssertEqual(try fetchProduct(barcode: "0000123", context: fresh)?.remoteID, peerChanged ? nil : id)
+        }
+    }
+
+    @MainActor
     func testCatalogLostAckThenSecondSaveReopensAndReplaysOriginalPayloadBeforeLaterIntent() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2772,6 +2819,34 @@ final class Task118AutomaticDomainTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyAnUnconfirmedReceiptedEditCanDeferItsOwnBlockedEvent() async throws {
+        let owner = UUID()
+        let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
+        defer { fixture.cleanup() }
+        let container = try makeContainer()
+        let remote = LostProductReceiptRemote(ownerUserID: owner, shopID: fixture.shopID)
+        let seed = try insertR23CatalogChange(container: container, fixture: fixture, owner: owner, remote: remote)
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner, defaults: fixture.defaults)
+        func canDefer(_ product: UUID) throws -> Bool {
+            try CatalogPushService.hasReceiptedEdit(changeID: seed.changeID, product: product,
+                scope: scope, context: ModelContext(container))
+        }
+        XCTAssertFalse(try canDefer(seed.row.id))
+        let service = CatalogPushService(modelContainer: container, remote: remote, defaults: fixture.defaults)
+        for _ in 0..<2 {
+            do {
+                _ = try await service.pushPendingCatalog(ownerUserID: owner)
+                XCTFail("No receipt was delivered")
+            } catch Task118CatalogRemoteError.committedResponseLost {}
+            XCTAssertTrue(try canDefer(seed.row.id))
+            XCTAssertFalse(try canDefer(UUID()))
+        }
+        XCTAssertEqual(remote.attempts, [seed.changeID, seed.changeID])
+        XCTAssertTrue(remote.conditionalRequests.isEmpty)
+        XCTAssertTrue(remote.productUpdatePayloads().isEmpty)
+    }
+
+    @MainActor
     func testFreshEditUsesRawVersionAndKeepsBothValuesOnFirstConditionalMiss() async throws {
         let owner = UUID()
         let fixture = try makeAutomaticScopeFixture(ownerUserID: owner)
@@ -3476,7 +3551,35 @@ private enum Task118CatalogRemoteError: Error {
 }
 
 @MainActor
+private final class LostProductReceiptRemote: Task118CatalogRemote, ReceiptedCatalogRemote {
+    var attempts: [String] = []
+    func fetchCatalogByIDs(supplierIDs: Set<UUID>, categoryIDs: Set<UUID>, productIDs: Set<UUID>) async throws
+        -> (suppliers: [RemoteInventorySupplierRow], categories: [RemoteInventoryCategoryRow], products: [RemoteInventoryProductRow]) {
+        ([], [], productIDs.compactMap { persistedProductRow(id: $0) })
+    }
+
+    func applyProduct(id: UUID, operation: CatalogProductOperation, payload: SyncAutomaticProductUpdatePayload,
+                      expectedVersion: SyncCatalogConditionalVersion,
+                      changedFields: [String]) async throws -> RemoteInventoryProductRow {
+        attempts.append(operation.id.uuidString.lowercased())
+        throw Task118CatalogRemoteError.committedResponseLost
+    }
+}
+
+@MainActor
 private final class VersionedCatalogRemote: Task118CatalogRemote, SyncVersionedCatalogRemote {
+    var insertIfAbsent = false
+    private(set) var ignoredCreates = 0
+
+    override func createProducts(_ payloads: [SyncAutomaticProductCreatePayload]) async throws -> [RemoteInventoryProductRow] {
+        if insertIfAbsent, payloads.count == 1, let first = payloads.first,
+           persistedProductRow(id: first.id) != nil {
+            ignoredCreates += 1
+            return []
+        }
+        return try await super.createProducts(payloads)
+    }
+
     var hidden = Set<UUID>()
     var changeBeforeDispatch = false
     func fetchCatalogByIDs(supplierIDs: Set<UUID>, categoryIDs: Set<UUID>, productIDs: Set<UUID>) async throws

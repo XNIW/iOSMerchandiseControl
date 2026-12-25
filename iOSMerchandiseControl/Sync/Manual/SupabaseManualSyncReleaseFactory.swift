@@ -804,6 +804,9 @@ final class SyncCatalogPushAdapter: SupabaseManualSyncCatalogPushProviding {
     }
 
     func execute(plan: ManualPushPlan, ownerUserID: UUID) async -> SupabaseManualPushResult {
+        guard !manualPushService.requiresVersionedWriter(plan) else {
+            return .blocked(message: "Product writes require a version.")
+        }
         guard let pendingBatch = stagedPendingBatchesByFingerprint[plan.planFingerprint],
               pendingBatch.plan == plan, let original = pendingBatch.dispatchSnapshot,
               Set(pendingBatch.changeIDs) == Set(original.tokens.map(\.changeID)) else {

@@ -179,10 +179,12 @@ nonisolated final class SyncIncrementalLocalWorkDeferral: @unchecked Sendable, E
     private let fenceKey: String
     private let watermark: Int64
     private let observedSummary: SyncIncrementalPullSummary
+    private let receiptBlocked: Bool
 
     fileprivate init(scope: Task126VerifiedOwnerStoreScope, controller: SyncStoreGenerationController,
         container: ModelContainer, defaults: UserDefaults, generationLease: SyncStoreGenerationLease,
-        generationID: UUID, fenceKey: String, summary: SyncIncrementalPullSummary) {
+        generationID: UUID, fenceKey: String, summary: SyncIncrementalPullSummary, receiptBlocked: Bool = false) {
+        self.receiptBlocked = receiptBlocked
         self.scope = scope
         self.controller = controller
         self.container = container
@@ -204,7 +206,7 @@ nonisolated final class SyncIncrementalLocalWorkDeferral: @unchecked Sendable, E
 
     func matches(_ summary: SyncIncrementalPullSummary) -> Bool {
         matchesRejectedCatalogWork(summary)
-            && summary.eventsFetched == 0 && summary.eventsProcessed == 0
+            && (receiptBlocked || (summary.eventsFetched == 0 && summary.eventsProcessed == 0))
             && summary.totalApplied == 0 && summary.watermarkBefore == watermark
             && summary.watermarkAfter == watermark
     }
@@ -213,7 +215,8 @@ nonisolated final class SyncIncrementalLocalWorkDeferral: @unchecked Sendable, E
         var observed = summary
         observed.localWorkDeferral = nil
         return observed == observedSummary
-            && summary.requiresFullRecoveryReason == "ordinary_continuation_local_work_pending"
+            && summary.requiresFullRecoveryReason == (receiptBlocked
+                ? "sync_event_dirty_local" : "ordinary_continuation_local_work_pending")
             && !summary.verifiedConvergence && !summary.checkpointPublicationPending
             && summary.continuationReceipt == nil && summary.totalApplied == 0
     }
@@ -604,9 +607,32 @@ nonisolated struct SyncEventIncrementalDomainApplyService {
         // valid prefix could expose state written by a later event for the
         // same entity. Keep the whole page below the durable cursor and hand
         // control to the atomically verified full-recovery generation.
-        if classification.firstBlockedEventID != nil {
+        if let blocked = classification.firstBlockedEventID {
             summary.watermarkAfter = watermarkBefore
             summary.totalElapsedMs = mcNowMillis() - totalStarted
+            // Do not publish even a prefix. A blocked echo may instead let the
+            // engine replay the original immutable call before a FRESH drain.
+            // No such proof exists for ambiguous legacy writes or other domains.
+            if let controller, let generation = continuationGeneration,
+               classification.requiresFullRecoveryReason == "sync_event_dirty_local",
+               !protectedIDs.hasCappedImportMarker,
+               let event = sortedEvents.first(where: { $0.id == blocked }), event.domain == "catalog" {
+                let ids = entityIDs(for: event)
+                if ids.totalIDs == 1, let id = ids.productIDs.first,
+                   let changes = protectedIDs.productChanges[id], changes.count == 1,
+                   let changeID = changes.first,
+                   try Task126OwnerStoreGate.withValidatedAutomaticScopeLease(scope, defaults: defaults, operation: {
+                       try CatalogPushService.hasReceiptedEdit(changeID: changeID, product: id, scope: scope,
+                           context: ModelContext(modelContainer))
+                   }) {
+                    let deferral = SyncIncrementalLocalWorkDeferral(scope: scope, controller: controller,
+                        container: modelContainer, defaults: defaults, generationLease: generation.lease,
+                        generationID: generation.generationID, fenceKey: generation.fenceKey,
+                        summary: summary, receiptBlocked: true)
+                    try await MainActor.run { try deferral.validateForPush() }
+                    summary.localWorkDeferral = deferral
+                }
+            }
             return summary
         }
 

@@ -1915,6 +1915,7 @@ struct DatabaseView: View {
     @State private var mountedPresentationID: String?
     @State private var editorRestorationAttemptedPresentationID: String?
     @State private var productScrollAnchor: Data?
+    @State private var shiftingAnchor: Data?
     @State private var restoringStorefrontFilter: StorefrontListFilter?
     @State private var restoredAnchor: Data?
     
@@ -3900,10 +3901,20 @@ struct DatabaseView: View {
         catalogReadError = nil
         if reset {
             productScrollAnchor = nil
+            shiftingAnchor = nil
             restoredAnchor = nil
             catalogWindow = CatalogWindow()
             catalogPage = nil
         }
+    }
+
+    // Keep a single List across the transition from the initial @Query
+    // to the paged reader so SwiftUI retains the visible row identities.
+    private func displayedProducts(_ request: PageRequest) -> DisplayedPage? {
+        if request.filter.unrestricted && request.window == CatalogWindow() { return firstPage(request) }
+        guard let page = catalogPage, page.hasOnlyActiveRows, page.request.filter == request.filter,
+              page.request.presentation == request.presentation, page.request.scope == request.scope else { return nil }
+        return page
     }
 
     @ViewBuilder
@@ -3912,10 +3923,7 @@ struct DatabaseView: View {
         Group {
             if catalogReadError == request {
                 Button(L("catalog.scan.failed")) { invalidateCatalog(reset: false) }
-            } else if request.filter.unrestricted && request.window == CatalogWindow() {
-                productResults(firstPage(request))
-            } else if let page = catalogPage, page.hasOnlyActiveRows, page.request.filter == request.filter,
-                      page.request.presentation == request.presentation, page.request.scope == request.scope {
+            } else if let page = displayedProducts(request) {
                 productResults(page)
             } else {
                 ProgressView()
@@ -3985,6 +3993,7 @@ struct DatabaseView: View {
             if page.codes.isEmpty && request.window.offset > 0 {
                 restoredAnchor = nil
                 productScrollAnchor = nil
+                shiftingAnchor = nil
                 catalogWindow.offset = max(0, (page.total ?? request.window.offset) - request.window.limit)
                 return
             }
@@ -4034,94 +4043,118 @@ struct DatabaseView: View {
                 .task145B6Render(.deletion(query: barcodeFilter, emptyMessage: L("database.empty.filtered_title")),
                     validate: { b6ExactEmptyQueryIsCurrent(page) })
         } else {
-            let rowImageScope = imageScope
-            let rowStorefrontScope = storefrontScope
-            List {
-                // The unique barcode is also the scroll anchor. Give List the IDs
-                // directly so it needn't construct every row to discover them.
-                ForEach(visibleProducts, id: \.databaseRowID) { (product: Product) in
-                    VStack(alignment: .leading, spacing: 0) {
-                        DatabaseProductRow(
-                            product: product,
-                            imageScope: rowImageScope,
-                            storefrontScope: rowStorefrontScope,
-                            onEdit: {
-                                #if DEBUG
-                                Task144RootObservation.performanceAction("editor")
-                                #endif
-                                productToEdit = product
-                            },
-                            onHistory: {
-                                productForHistory = product
-                            },
-                            saveFeedback: savedProductFeedback(for: product),
-                            b6LocalAccess: {
-                                isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
-                                    modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
-                            }
-                        )
-                        .task145PerformanceRender("dataRender", qualifies: product.barcode == "T20-000001", validate: {
-                            Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
-                        })
-                        #if DEBUG
-                        .background {
-                            if Task144RootObservation.observesCachedCatalogCosts,
-                               product.barcode == "LOCAL-ROOT" {
-                                Task145PerformanceRenderBoundary(event: "task146.cached-catalog", qualifies: true,
-                                    validate: {
-                                        isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalRead(
-                                            .catalog, modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
-                                    }, onRendered: {
-                                        Task144RootObservation.recordCachedCatalogRender()
-                                        Task144LocalAvailabilityRootFixture.current?.showCachedCatalogDiagnosticsAfterRender()
-                                    })
-                            }
+            ScrollViewReader { reader in
+                pagedProductList(page, reader: reader)
+            }
+        }
+    }
+
+    private func pagedProductList(_ page: DisplayedPage, reader: ScrollViewProxy) -> some View {
+        let visibleProducts = page.rows
+        let rowImageScope = imageScope
+        let rowStorefrontScope = storefrontScope
+        return List {
+            // The unique barcode is also the scroll anchor. Give List the IDs
+            // directly so it needn't construct every row to discover them.
+            ForEach(visibleProducts, id: \.databaseRowID) { (product: Product) in
+                VStack(alignment: .leading, spacing: 0) {
+                    DatabaseProductRow(
+                        product: product,
+                        imageScope: rowImageScope,
+                        storefrontScope: rowStorefrontScope,
+                        onEdit: {
+                            #if DEBUG
+                            Task144RootObservation.performanceAction("editor")
+                            #endif
+                            productToEdit = product
+                        },
+                        onHistory: {
+                            productForHistory = product
+                        },
+                        saveFeedback: savedProductFeedback(for: product),
+                        b6LocalAccess: {
+                            isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalAccess(
+                                modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
                         }
-                        #endif
-                        .task145PerformanceRender("searchBroadRender", qualifies: barcodeFilter == "T20-000" && product.barcode == "T20-000001",
-                            facts: product.productName ?? "")
-                        .task145PerformanceRender("searchRender", qualifies: barcodeFilter == "T20-020000" && product.barcode == "T20-020000",
-                            facts: product.productName ?? "")
-                        .task145PerformanceRender("saveRender", qualifies: product.barcode == "T20-020000"
-                            && task145PerformanceSaveMatches(product.productName) && savedProductFeedback(for: product) != nil,
-                            facts: product.productName ?? "", validate: { productToEdit == nil })
+                    )
+                    .task145PerformanceRender("dataRender", qualifies: product.barcode == "T20-000001", validate: {
+                        Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                    })
+                    #if DEBUG
+                    .background {
+                        if Task144RootObservation.observesCachedCatalogCosts,
+                           product.barcode == "LOCAL-ROOT" {
+                            Task145PerformanceRenderBoundary(event: "task146.cached-catalog", qualifies: true,
+                                validate: {
+                                    isCurrentModelGeneration && Task126OwnerStoreGate.permitsSameScopeLocalRead(
+                                        .catalog, modelContainer: context.container, ownerUserID: currentPendingOwnerUserID)
+                                }, onRendered: {
+                                    Task144RootObservation.recordCachedCatalogRender()
+                                    Task144LocalAvailabilityRootFixture.current?.showCachedCatalogDiagnosticsAfterRender()
+                                })
+                        }
                     }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                    .onAppear {
-                        guard page.request == pageRequest, page.next, visibleProducts.count >= 5,
-                              product.databaseRowID == visibleProducts[visibleProducts.count - 5].databaseRowID else { return }
-                        catalogPage = page
-                        catalogWindow.forward()
-                    }
+                    #endif
+                    .task145PerformanceRender("searchBroadRender", qualifies: barcodeFilter == "T20-000" && product.barcode == "T20-000001",
+                        facts: product.productName ?? "")
+                    .task145PerformanceRender("searchRender", qualifies: barcodeFilter == "T20-020000" && product.barcode == "T20-020000",
+                        facts: product.productName ?? "")
+                    .task145PerformanceRender("saveRender", qualifies: product.barcode == "T20-020000"
+                        && task145PerformanceSaveMatches(product.productName) && savedProductFeedback(for: product) != nil,
+                        facts: product.productName ?? "", validate: { productToEdit == nil })
                 }
-                .onDelete { offsets in
-                    deleteProducts(at: offsets, page: page)
-                }
-                if storefrontFilter != .all,
-                   storefrontFilter != .conflict,
-                   storefrontAuthoringStore.filterHasNextPage {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                        Spacer()
-                    }
-                    .listRowSeparator(.hidden)
-                    .task {
-                        guard let storefrontScope else { return }
-                        storefrontAuthoringStore.loadNextFilterPage(scope: storefrontScope)
-                    }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                .onAppear {
+                    // Advancing changes pageRequest synchronously. Other
+                    // appearances from this page cannot start another read.
+                    guard page.next, shiftingAnchor == nil,
+                          CatalogWindow.approachesEnd(product.databaseRowID, in: visibleProducts, by: \.databaseRowID),
+                          page.request == pageRequest else { return }
+                    if catalogWindow.limit == CatalogWindow.maximum { shiftingAnchor = product.databaseRowID }
+                    catalogPage = page
+                    catalogWindow.forward()
                 }
             }
-            .id("database-products-\(resolvedLanguageCode)")
-            .listStyle(.insetGrouped)
-            .contentMargins(.top, 6, for: .scrollContent)
-            .contentMargins(.bottom, 12, for: .scrollContent)
-            .scrollPosition(id: $productScrollAnchor)
-            .onChange(of: productScrollAnchor) { _, anchor in
-                guard let anchor, page.request == pageRequest, catalogWindow.offset > 0,
-                      visibleProducts.prefix(5).contains(where: { $0.databaseRowID == anchor }) else { return }
-                catalogWindow.backward()
+            .onDelete { offsets in
+                deleteProducts(at: offsets, page: page)
             }
+            if storefrontFilter != .all,
+               storefrontFilter != .conflict,
+               storefrontAuthoringStore.filterHasNextPage {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                }
+                .listRowSeparator(.hidden)
+                .task {
+                    guard let storefrontScope else { return }
+                    storefrontAuthoringStore.loadNextFilterPage(scope: storefrontScope)
+                }
+            }
+        }
+        .id("database-products-\(resolvedLanguageCode)")
+        .listStyle(.insetGrouped)
+        .contentMargins(.top, 6, for: .scrollContent)
+        .contentMargins(.bottom, 12, for: .scrollContent)
+        .scrollPosition(id: $productScrollAnchor)
+        .onChange(of: page.request, initial: true) { _, _ in
+            // A retry can remount the List, or a revision can resolve to
+            // the same window. Consume the anchor only on the current page.
+            // List can pin itself to the bottom when the first 20 rows
+            // disappear. Restore a real row from the overlap before allowing
+            // another boundary to request data.
+            guard let anchor = shiftingAnchor, page.request == pageRequest else { return }
+            if visibleProducts.contains(where: { $0.databaseRowID == anchor }) {
+                reader.scrollTo(anchor, anchor: .center)
+            }
+            shiftingAnchor = nil
+        }
+        .onChange(of: productScrollAnchor) { _, anchor in
+            guard let anchor, shiftingAnchor == nil, page.request == pageRequest, catalogWindow.offset > 0,
+                  visibleProducts.prefix(5).contains(where: { $0.databaseRowID == anchor }) else { return }
+            shiftingAnchor = anchor
+            catalogWindow.backward()
         }
     }
 

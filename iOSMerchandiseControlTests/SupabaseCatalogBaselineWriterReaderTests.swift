@@ -43,6 +43,88 @@ final class SupabaseCatalogBaselineWriterReaderTests: XCTestCase {
         )
     }
 
+    func testAcknowledgedProductProjectionIsSparseAndCannotChangeTheOriginalOrNextFullPull() throws {
+        let context = try makeContext()
+        let owner = UUID(), shop = UUID(), id = UUID()
+        let time = clock()
+        let writer = SupabaseCatalogBaselineWriter(now: time)
+        let reader = SupabaseCatalogBaselineReader()
+        try insertCatalog(context: context, productRemoteID: id, supplierRemoteID: UUID(), productName: "First")
+        let product = try XCTUnwrap(try context.fetch(FetchDescriptor<Product>()).first)
+        let initial = try writer.commitLatestBaseline(context: context, ownerUserUUID: owner)
+        let first = try localProductFingerprint(context: context)
+        func ack(_ cents: Double, _ instant: String, _ store: UUID) throws -> Bool {
+            let row = RemoteInventoryProductRow(id: id, ownerUserID: owner, shopID: shop,
+                barcode: "100", itemNumber: "SKU", productName: "First", secondProductName: nil,
+                purchasePrice: 1, retailPrice: cents, supplierID: product.supplier?.remoteID,
+                categoryID: nil, stockQuantity: 3, updatedAt: instant, deletedAt: nil)
+            return try reader.stageProductAcknowledgement(row, owner: owner, shop: store, context: context)
+        }
+        let t1 = "2026-10-25T18:00:00.010Z", t2 = "2026-10-25T18:00:00.087Z"
+        XCTAssertFalse(try ack(1650, t1, UUID()))
+        XCTAssertTrue(try ack(1650, t1, shop))
+        try context.save()
+        XCTAssertTrue(try ack(1850, t2, shop))
+        try context.save()
+        XCTAssertTrue(try ack(1850, t2, shop))
+        XCTAssertFalse(try ack(1650, t1, shop))
+        XCTAssertFalse(try ack(1950, t2, shop))
+        let reopened = ModelContext(context.container)
+        let rows = try reopened.fetch(FetchDescriptor<SupabaseCatalogBaselineRecord>())
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertEqual(rows.first { $0.baselineRunID == initial.baselineRunID && $0.remoteID == id }?
+            .fingerprintCanonical, first.canonicalString)
+        XCTAssertEqual(try reader.readManualPushBaseline(context: reopened, ownerUserUUID: UUID()), .accountMismatch)
+        guard case .available(let read) = try reader.readManualPushBaseline(context: reopened, ownerUserUUID: owner)
+        else { return XCTFail("Missing acknowledged baseline") }
+        product.retailPrice = 1850
+        XCTAssertEqual(read.baseline.productFingerprintsByRemoteID[id], try localProductFingerprint(context: context))
+        XCTAssertEqual(read.baseline.remoteUpdatedAtByProductID[id], SupabaseRemoteDateParser.parse(t2))
+        XCTAssertEqual(read.baseline.remoteProductIDsByBarcode["100"], id)
+        XCTAssertEqual(read.baseline.supplierFingerprintsByRemoteID.count, 1)
+        product.retailPrice = 2050
+        try context.save()
+        let replacement = try writer.commitLatestBaseline(context: context, ownerUserUUID: owner)
+        guard case .available(let newer) = try reader.readManualPushBaseline(context: context, ownerUserUUID: owner)
+        else { return XCTFail("Missing replacement baseline") }
+        XCTAssertEqual(newer.runID, replacement.baselineRunID)
+        XCTAssertEqual(newer.baseline.productFingerprintsByRemoteID[id], try localProductFingerprint(context: context))
+    }
+
+    func testProductProjectionRequiresValidBaseActiveMembershipAndSameBarcode() throws {
+        let context = try makeContext()
+        let owner = UUID(), shop = UUID(), id = UUID()
+        let reader = SupabaseCatalogBaselineReader()
+        let row = RemoteInventoryProductRow(id: id, ownerUserID: owner, shopID: shop,
+            barcode: "100", itemNumber: "SKU", productName: "Current", secondProductName: nil,
+            purchasePrice: 1, retailPrice: 3, supplierID: nil, categoryID: nil, stockQuantity: 3,
+            updatedAt: "2026-12-25T00:00:00Z", deletedAt: nil)
+        func ack() throws -> Bool {
+            try reader.stageProductAcknowledgement(row, owner: owner, shop: shop, context: context)
+        }
+        XCTAssertFalse(try ack())
+        try insertCatalog(context: context, productRemoteID: id, productName: "First")
+        _ = try SupabaseCatalogBaselineWriter().commitLatestBaseline(context: context, ownerUserUUID: owner)
+        let run = try XCTUnwrap(try context.fetch(FetchDescriptor<SupabaseCatalogBaselineRun>()).first)
+        let record = try XCTUnwrap(try context.fetch(FetchDescriptor<SupabaseCatalogBaselineRecord>()).first)
+        record.remoteDeletedAt = Date()
+        XCTAssertFalse(try ack())
+        record.remoteDeletedAt = nil
+        record.barcodeCanonical = "101"
+        XCTAssertFalse(try ack())
+        record.barcodeCanonical = "100"
+        run.status = SupabaseCatalogBaselineStatus.stale.rawValue
+        XCTAssertFalse(try ack())
+        run.status = SupabaseCatalogBaselineStatus.valid.rawValue
+        XCTAssertTrue(try ack())
+        try context.save()
+        let change = try XCTUnwrap(try context.fetch(FetchDescriptor<SupabaseCatalogBaselineRecord>())
+            .first { $0.baselineRunID != run.baselineRunID })
+        change.ownerUserUUID = UUID()
+        try context.save()
+        XCTAssertEqual(try reader.readManualPushBaseline(context: context, ownerUserUUID: owner), .incomplete)
+    }
+
     func testFailedCommitDoesNotCreateLatestValidBaseline() throws {
         let context = try makeContext()
         let ownerID = UUID()

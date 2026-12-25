@@ -7332,6 +7332,49 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: owner, defaults: fixture.defaults) { _ in XCTFail("Revoked local writer") })
     }
 
+    func testOfflineWriterDuringInterruptedRecoveryNeedsSameJournalAndCanNeverResolveDiscovery() async throws {
+        let fixture = try makeFixture()
+        let product = localAvailabilityProduct(fixture: fixture)
+        let checkpoint = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "offline-interrupted-shop", products: [product], prices: [])
+        let recovered = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [checkpoint, checkpoint], productRows: [product]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(recovered.completedRecoveryJournal)
+        let owner = fixture.ownerUserID
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner, defaults: fixture.defaults)
+        let store = AccountBindingStore(defaults: fixture.defaults)
+        let shop = SelectedShopStore(defaults: fixture.defaults)
+        let manifest = try XCTUnwrap(fixture.controller.activeManifest)
+        XCTAssertTrue(store.beginSameScopeRecovery(accountHash: scope.accountHash,
+            storeIdentity: manifest.storeIdentity, reason: "TEST_OFFLINE_PENDING",
+            deviceIdentityHash: scope.deviceIdentityHash))
+        let pending = try XCTUnwrap(store.pendingRecoveryJournal)
+        shop.markResolutionUnresolved(accountHash: scope.accountHash)
+        let reopened = try reopenFixture(fixture)
+        let controller = reopened.controller
+        let container = controller.modelContainer
+        controller.authenticatedLocalOwner = { owner }
+        controller.startLocalBodyQualification(ownerUserID: owner)
+        let admitted = await controller.awaitLocalBodyQualification()
+        XCTAssertTrue(admitted)
+        XCTAssertFalse(shop.isResolutionReady(accountHash: scope.accountHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: owner,
+            defaults: fixture.defaults))
+        try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { context in
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            XCTAssertEqual(row.remoteID, product.id)
+        }
+        XCTAssertEqual(store.pendingRecoveryJournal?.replacement, pending.replacement)
+        XCTAssertEqual(controller.activeManifest, manifest)
+        XCTAssertTrue(shop.recordDeviceAuthorization(.init(status: "revoked", code: "TEST_DEVICE_REVOKED",
+            canWrite: false, serverTime: nil, lastSeenAt: nil, reasonCode: "revoked", recommendedAction: "none",
+            checkedAt: Date()), ownerUserID: owner, shopID: reopened.shopID, deviceIdentityHash: scope.deviceIdentityHash))
+        XCTAssertThrowsError(try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: container,
+            ownerUserID: owner, defaults: fixture.defaults) { _ in XCTFail("Revoked during staging") })
+    }
+
     func testAuthenticatedPhysicalProofAdmitsOnlyReadsWhileShopDiscoveryIsPending() async throws {
         let fixture = try makeFixture()
         let product = localAvailabilityProduct(fixture: fixture)
@@ -7398,12 +7441,19 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
             ownerUserID: reopened.ownerUserID, defaults: reopened.defaults))
         XCTAssertThrowsError(try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: reopened.ownerUserID,
             defaults: reopened.defaults))
+        let historyRead = try XCTUnwrap(Task126OwnerStoreGate.qualifiedLocalRead(.priceHistory,
+            modelContainer: container, ownerUserID: reopened.ownerUserID, defaults: reopened.defaults))
+        XCTAssertEqual(historyRead.manifest.shopID, reopened.shopID)
+        XCTAssertNil(Task126OwnerStoreGate.qualifiedLocalRead(.priceHistory,
+            modelContainer: container, ownerUserID: UUID(), defaults: reopened.defaults))
         XCTAssertTrue(selected.recordDeviceAuthorization(.init(status: "revoked", code: "TEST_DEVICE_REVOKED",
             canWrite: false, serverTime: nil, lastSeenAt: nil, reasonCode: "revoked", recommendedAction: "none",
             checkedAt: Date()), ownerUserID: reopened.ownerUserID, shopID: reopened.shopID,
             deviceIdentityHash: scope.deviceIdentityHash))
         XCTAssertFalse(Task126OwnerStoreGate.permitsSameScopeLocalRead(.catalog, modelContainer: container,
             ownerUserID: reopened.ownerUserID, defaults: reopened.defaults))
+        XCTAssertNil(Task126OwnerStoreGate.qualifiedLocalRead(.priceHistory,
+            modelContainer: container, ownerUserID: reopened.ownerUserID, defaults: reopened.defaults))
     }
 
     func testAuthenticatedPhysicalProofMissesNeverBypassTheRealValidatorOrCurrentAuthority() async throws {
@@ -10410,6 +10460,24 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
                 XCTAssertEqual(proof.remote.eventReads.last?.returnedCount, 1)
             }
         }
+    }
+
+    func testOnlyAnUnchangedSanitizedHeadCanCoalesceTimerSignals() async throws {
+        let fixture = try makeFixture()
+        let checkpoint = makeCheckpoint(fixture: fixture, maxEventID: 41, seed: "ordinary-signal-head")
+        func signal(_ mutation: String, rows: [RemoteSyncEventRow] = []) throws -> ScopedEventSignal? {
+            try ScopedEventSignal(ordinaryStrongNoWorkHead(checkpoint: checkpoint, watermark: 41,
+                mutation: mutation, rows: rows), shopID: checkpoint.shopId, scopeKey: checkpoint.scope.key, cursor: 41)
+        }
+        let same = try XCTUnwrap(signal("none"))
+        XCTAssertEqual(same, try signal("none"))
+        XCTAssertNotEqual(same, try signal("domain"))
+        let unexpected = try ordinaryContinuationEvent(fixture: fixture, productID: UUID(), id: 42)
+        XCTAssertNil(try signal("none", rows: [unexpected]))
+        for mutation in ["newEvent", "removedLastEvent", "scope", "shop", "asOf", "limit", "next", "hasMore"] {
+            XCTAssertNil(try signal(mutation), mutation)
+        }
+        XCTAssertThrowsError(try signal("nonCanonicalH"))
     }
 
     func testOrdinaryStrongNoWorkHeadRequiresFreshHAndExactFrozenFence() async throws {

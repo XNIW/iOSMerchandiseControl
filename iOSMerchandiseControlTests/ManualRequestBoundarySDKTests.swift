@@ -7,6 +7,44 @@ import XCTest
 /// by URLProtocol; these tests do not establish native TEST acceptance.
 @MainActor
 final class ManualRequestBoundarySDKTests: XCTestCase {
+    func testUnversionedProductWritesCannotReachManualSDK() async throws {
+        let f = try ManualBoundaryFixture(); defer { f.close() }
+        let payload = SupabaseManualPushProductUpdatePayload(barcode: nil, itemNumber: nil,
+            productName: nil, secondProductName: nil, purchasePrice: nil, retailPrice: 1850,
+            supplierID: nil, categoryID: nil, stockQuantity: nil)
+        let catalog = SupabaseManualPushRemoteClient(clientProvider: f.provider)
+        do {
+            _ = try await catalog.updateProduct(id: f.rowID, payload: payload)
+            XCTFail("Unversioned product update")
+        } catch SupabaseTransportClientError.schemaDrift { }
+        let adapter = f.adapter()
+        do {
+            _ = try await adapter.updateProduct(id: f.rowID, payload: payload)
+            XCTFail("Unversioned price mirror")
+        } catch SupabaseTransportClientError.schemaDrift { }
+        XCTAssertEqual(f.recorder.requests.count, 0)
+    }
+
+    func testCreateUsesInsertIfAbsentAndNeverMergesOverExistingProduct() async throws {
+        let f = try ManualBoundaryFixture(); defer { f.close() }
+        let adapter = f.catalogAdapter()
+        f.recorder.response = Data("[]".utf8)
+        let rows = try await Task126OwnerStoreGate.withAutomaticScope(f.scope) {
+            try await adapter.createProducts([.init(id: f.rowID, ownerUserID: f.ownerID, shopID: f.shopID,
+                barcode: "0000123", itemNumber: nil, productName: "Example", secondProductName: nil,
+                purchasePrice: nil, retailPrice: 1650, supplierID: nil, categoryID: nil, stockQuantity: nil)])
+        }
+        XCTAssertTrue(rows.isEmpty)
+        let request = try XCTUnwrap(f.recorder.requests.first)
+        XCTAssertEqual(f.recorder.requests.count, 1)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.path, "/rest/v1/inventory_products")
+        XCTAssertTrue(request.url?.query?.contains("on_conflict=id") == true)
+        let preference = try XCTUnwrap(request.value(forHTTPHeaderField: "Prefer"))
+        XCTAssertTrue(preference.contains("resolution=ignore-duplicates"))
+        XCTAssertFalse(preference.contains("merge-duplicates"))
+    }
+
     func testActualPriceSDKBodyIsPersistableByteForByteImmediatelyBeforeSingleHTTP() async throws {
         let f = try ManualBoundaryFixture(); defer { f.close() }
         let payload = f.payload(); f.recorder.response = try f.priceResponse(payload)
@@ -243,6 +281,11 @@ private final class ManualBoundaryFixture {
         provider = SupabaseClientProvider(config: .init(projectURL: URL(string: "https://\(host)")!, publishableKey: "manual-synthetic-publishable", productImageAPIBaseURL: nil), authStorage: storage, session: session, autoRefreshToken: false, authRegistry: SupabaseAuthClientRegistry())
     }
     func validateScope() throws { try Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults) }
+    func catalogAdapter() -> CatalogRemoteSupabaseAdapter {
+        let box = ManualBoundaryDefaults(value: defaults)
+        return CatalogRemoteSupabaseAdapter(remote: SupabaseTransportClient(clientProvider: provider),
+            conditionalScope: { try Task126OwnerStoreGate.requireCurrentAutomaticScope(defaults: box.value) })
+    }
     func adapter() -> ProductPriceManualPushRemoteSupabaseAdapter {
         let box = ManualBoundaryDefaults(value: defaults)
         return ProductPriceManualPushRemoteSupabaseAdapter(remote: SupabaseTransportClient(clientProvider: provider),

@@ -2679,7 +2679,11 @@ final class SyncStoreGenerationController: ObservableObject, @unchecked Sendable
                         // writer while discovery is unavailable. Revalidate the
                         // selection even across a switch away and back. Never
                         // set resolutionReady or renew a captured automatic scope.
-                        let localOnly = sameLocalSession && !expectedPendingJournal
+                        // A pending journal was already matched to this exact
+                        // active account, store and device above. Only a
+                        // same-scope recovery can pass those checks. Staging
+                        // does not invalidate the fully verified active copy.
+                        let localOnly = sameLocalSession
                             && currentShop.canWrite
                             && selectedStore.readSelectionStamp(accountHash: manifest.accountHash) == selectionStamp
                             && selectedStore.localAuthorizationRevision == authorizationRevision

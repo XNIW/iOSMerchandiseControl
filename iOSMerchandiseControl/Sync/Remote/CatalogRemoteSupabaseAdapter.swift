@@ -82,17 +82,18 @@ struct CatalogRemoteSupabaseAdapter: SyncAutomaticCatalogRemoteWriting {
     }
 
     func createProducts(_ payloads: [SyncAutomaticProductCreatePayload]) async throws -> [RemoteInventoryProductRow] {
-        let scope = try Task126OwnerStoreGate.requireCurrentAutomaticScope()
+        let scope = try conditionalScope()
         let ownerUserID = try await query.requireOwner()
         guard ownerUserID == scope.ownerUserID,
               payloads.allSatisfy({ $0.ownerUserID == ownerUserID && $0.shopID == scope.shopID }) else {
             throw SupabaseTransportClientError.permissionDeniedOrRLS(statusCode: nil, code: nil, message: "Owner mismatch.")
         }
         let client = await query.client()
+        guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
         do {
             return try await client
                 .from("inventory_products")
-                .upsert(payloads, onConflict: "id")
+                .upsert(payloads, onConflict: "id", ignoreDuplicates: true)
                 .select(Self.productColumns)
                 .execute()
                 .value
@@ -274,5 +275,220 @@ extension CatalogRemoteSupabaseAdapter {
             from: from,
             to: to
         )
+    }
+}
+
+/// The id and proposed instant travel in the immutable catalog envelope. A
+/// response for another device, scope, version or patch cannot spend that seal.
+nonisolated struct CatalogProductOperation: Codable, Equatable, Sendable {
+    let id: UUID
+    let device: String
+    let effectiveAt: String
+
+    init(changeID: String, device: String, date: Date) throws {
+        guard let id = UUID(uuidString: changeID), !device.isEmpty else {
+            throw SupabaseTransportClientError.schemaDrift(message: "Invalid product operation.")
+        }
+        self.id = id
+        self.device = device
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        effectiveAt = formatter.string(from: date)
+    }
+}
+
+protocol ReceiptedCatalogRemote: SyncVersionedCatalogRemote {
+    func applyProduct(id: UUID, operation: CatalogProductOperation,
+                      payload: SyncAutomaticProductUpdatePayload, expectedVersion: SyncCatalogConditionalVersion,
+                      changedFields: [String]) async throws -> RemoteInventoryProductRow
+}
+
+nonisolated struct CatalogProductRequest: Encodable, Sendable {
+    let p_operation: UUID
+    let p_owner: UUID
+    let p_shop: UUID
+    let p_product: UUID
+    let p_device: String
+    let p_expected: String
+    let p_effective: String
+    let p_patch: SyncCatalogConditionalProductWirePayload
+
+    // NSDictionary considers true equal to 1. A boolean in the returned
+    // patch must never confirm (or retire) a numeric business operation.
+    private enum Field: Decodable, Equatable {
+        case null, string(Data), number(Decimal)
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if value.decodeNil() { self = .null }
+            else if let text = try? value.decode(String.self) { self = .string(Data(text.utf8)) }
+            else {
+                guard (try? value.decode(Bool.self)) == nil else { throw CatalogProductRequest.invalid }
+                self = .number(try value.decode(Decimal.self))
+            }
+        }
+    }
+
+    private struct Receipt: Decodable {
+        let operation_id: UUID
+        let owner_user_id: UUID
+        let shop_id: UUID
+        let product_id: UUID
+        let device_id: String
+        let expected_at: String
+        let effective_at: String
+        let status: String
+        let patch: [String: Field]
+        let product: RemoteInventoryProductRow?
+    }
+
+    // Compare the exact six-digit instant. Foundation's fractional Date
+    // parsing alone is insufficient to guard a PostgreSQL row version.
+    private static func instant(_ raw: String) throws -> Int64 {
+        guard SyncCatalogConditionalVersion.isValidTimestamp(raw) else { throw invalid }
+        let seconds = String(raw.prefix(19))
+        let suffix = raw.dropFirst(19)
+        let fraction = suffix.drop(while: { $0 == "." }).prefix(while: { $0.isNumber })
+        let zone = suffix.suffix(raw.hasSuffix("Z") ? 1 : 6)
+        guard let base = ISO8601DateFormatter().date(from: seconds + zone),
+              let micros = Int64(fraction + String(repeating: "0", count: 6 - fraction.count)) else {
+            throw invalid
+        }
+        return Int64(base.timeIntervalSince1970) * 1_000_000 + micros
+    }
+
+    private static var invalid: SupabaseTransportClientError {
+        .schemaDrift(message: "Unconfirmed catalog receipt.")
+    }
+
+    func validated(_ data: Data) throws -> RemoteInventoryProductRow {
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard receipt.operation_id == p_operation, receipt.owner_user_id == p_owner,
+              receipt.shop_id == p_shop, receipt.product_id == p_product, receipt.device_id == p_device,
+              try Self.instant(receipt.expected_at) == Self.instant(p_expected),
+              try Self.instant(receipt.effective_at) == Self.instant(p_effective),
+              receipt.patch == (try JSONDecoder().decode([String: Field].self, from: JSONEncoder().encode(p_patch)))
+        else { throw Self.invalid }
+        if receipt.status == "stale", receipt.product == nil {
+            throw SyncCatalogWriteRejectedWithoutCommit(sqlstate: "catalog_receipt_stale_v1")
+        }
+        guard receipt.status == "applied", let row = receipt.product,
+              row.id == p_product, row.ownerUserID == p_owner, row.shopID == p_shop, row.deletedAt == nil,
+              try Self.instant(row.updatedAt) >= Self.instant(p_expected) else { throw Self.invalid }
+        return row
+    }
+}
+
+extension CatalogRemoteSupabaseAdapter: ReceiptedCatalogRemote {
+    func applyProduct(id: UUID, operation: CatalogProductOperation,
+                      payload: SyncAutomaticProductUpdatePayload, expectedVersion: SyncCatalogConditionalVersion,
+                      changedFields: [String]) async throws -> RemoteInventoryProductRow {
+        let scope = try conditionalScope()
+        try expectedVersion.validate()
+        guard operation.device == scope.deviceInstallID, expectedVersion.expectedDeletedAt == nil,
+              try await query.requireOwner() == scope.ownerUserID else {
+            throw Task126OwnerStoreGateError.scopeChanged
+        }
+        let request = CatalogProductRequest(p_operation: operation.id,
+            p_owner: scope.ownerUserID, p_shop: scope.shopID, p_product: id,
+            p_device: operation.device, p_expected: expectedVersion.expectedUpdatedAt, p_effective: operation.effectiveAt,
+            p_patch: try SyncCatalogConditionalProductWirePayload(payload: payload, changedFields: changedFields))
+        let client = await query.client()
+        guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+        let available: Bool = try await client.rpc("mobile_catalog_product_contract_v1",
+            params: ["p_shop": scope.shopID.uuidString, "p_device": operation.device]).execute().value
+        guard available, try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+        let data = try await client.rpc("mobile_catalog_apply_product_v1", params: request).execute().data
+        guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+        return try request.validated(data)
+    }
+}
+
+// Read-only view of accepted changes which could not occupy another legacy
+// second. This feed is never forwarded to the write outbox or recovery digest.
+nonisolated struct AdditionalCatalogPrice: Codable, Sendable {
+    let ordinal: Int64
+    let operation_id: UUID
+    let id: UUID
+    let shop_id: UUID
+    let product_id: UUID
+    let type: String
+    let price: Double
+    let effective_at: String
+    let accepted_at: String
+    let projected: Bool
+}
+
+nonisolated struct AdditionalCatalogHistory {
+    let shop: UUID
+    let product: UUID
+    private(set) var rows: [AdditionalCatalogPrice] = []
+    private var ids = Set<UUID>()
+    private var operations = Set<String>()
+    static let pageSize = 100
+    var cursor: Int64? { rows.last?.ordinal }
+
+    init(shop: UUID, product: UUID) {
+        self.shop = shop
+        self.product = product
+    }
+
+    mutating func append(_ page: [AdditionalCatalogPrice]) throws {
+        guard page.count <= Self.pageSize else { throw CatalogConflictResolutionError.invalidReceipt }
+        for row in page {
+            guard !row.projected, row.shop_id == shop, row.product_id == product,
+                  row.ordinal > 0, cursor.map({ row.ordinal < $0 }) ?? true,
+                  row.type == "PURCHASE" || row.type == "RETAIL",
+                  row.price.isFinite, row.price >= 0,
+                  SupabaseRemoteDateParser.parse(row.effective_at) != nil,
+                  SupabaseRemoteDateParser.parse(row.accepted_at) != nil,
+                  ids.insert(row.id).inserted, operations.insert(row.operation_id.uuidString + row.type).inserted else {
+                throw CatalogConflictResolutionError.invalidReceipt
+            }
+            rows.append(row)
+        }
+    }
+
+    private static let byteLimit = 2_000_000
+
+    mutating func restore(_ url: URL) throws {
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let size, size <= Self.byteLimit else { return }
+        let cached = try JSONDecoder().decode([AdditionalCatalogPrice].self, from: Data(contentsOf: url))
+        for index in stride(from: 0, to: cached.count, by: Self.pageSize) {
+            try append(Array(cached[index...].prefix(Self.pageSize)))
+        }
+    }
+
+    func store(_ url: URL) throws {
+        guard !rows.isEmpty else { return }
+        let data = try JSONEncoder().encode(rows)
+        if data.count <= Self.byteLimit {
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
+    }
+}
+
+extension CatalogRemoteSupabaseAdapter {
+    private nonisolated struct ExtraPage: Encodable, Sendable {
+        let p_shop: UUID
+        let p_product: UUID
+        let p_device: String
+        let p_before: Int64?
+        let p_only_extra = true
+    }
+
+    func additionalPrices(product: UUID, before: Int64?) async throws -> [AdditionalCatalogPrice] {
+        let scope = try conditionalScope()
+        let client = await query.client()
+        guard try await query.requireOwner() == scope.ownerUserID, try conditionalScope() == scope else {
+            throw Task126OwnerStoreGateError.scopeChanged
+        }
+        let params = ExtraPage(p_shop: scope.shopID, p_product: product,
+            p_device: scope.deviceInstallID, p_before: before)
+        let rows: [AdditionalCatalogPrice] = try await client.rpc("mobile_catalog_applied_prices_v1",
+            params: params).execute().value
+        guard try conditionalScope() == scope else { throw Task126OwnerStoreGateError.scopeChanged }
+        return rows
     }
 }

@@ -66,6 +66,8 @@ final class LocalPendingChange {
     var changedFieldsRaw: String
     var baselineFingerprintHash: String?
     var intendedFingerprintHash: String?
+    /// Optional for older stores. User-selected time on a proposed change to the list price.
+    var priceEffectiveAt: Date?
     var baseRemoteUpdatedAt: Date?
     var baseVersion: Int?
     var baseEventId: String?
@@ -226,6 +228,7 @@ nonisolated struct LocalPendingChangeCASToken: Codable, Equatable, Sendable {
     let changedFieldsRaw: String
     let baselineFingerprintHash: String?
     let intendedFingerprintHash: String?
+    let priceEffectiveAt: Date?
     let baseRemoteUpdatedAt: Date?
     let baseVersion: Int?
     let baseEventId: String?
@@ -253,6 +256,7 @@ nonisolated struct LocalPendingChangeCASToken: Codable, Equatable, Sendable {
         changedFieldsRaw = change.changedFieldsRaw
         baselineFingerprintHash = change.baselineFingerprintHash
         intendedFingerprintHash = change.intendedFingerprintHash
+        priceEffectiveAt = change.priceEffectiveAt
         baseRemoteUpdatedAt = change.baseRemoteUpdatedAt
         baseVersion = change.baseVersion
         baseEventId = change.baseEventId
@@ -293,7 +297,9 @@ nonisolated struct LocalPendingChangeCASToken: Codable, Equatable, Sendable {
             String(updatedAt.timeIntervalSinceReferenceDate.bitPattern),
             lastAttemptAt.map { String($0.timeIntervalSinceReferenceDate.bitPattern) } ?? "",
             supersededByChangeID ?? ""
-        ].joined(separator: "|"))
+        ].joined(separator: "|") + (priceEffectiveAt.map {
+            "|priceEffectiveAt=" + String($0.timeIntervalSinceReferenceDate.bitPattern)
+        } ?? ""))
     }
 }
 
@@ -466,6 +472,9 @@ nonisolated final class LocalPendingChangeAccumulator {
             intendedFingerprintHash: intendedHash,
             entityRemoteID: product.remoteID
         )
+        if changedFields.contains("purchasePrice") || changedFields.contains("retailPrice") {
+            change?.priceEffectiveAt = nil
+        }
         if operation == .delete {
             // The product itself goes away in this transaction. Retain the
             // displayed revision as a local check, never as the wire value.

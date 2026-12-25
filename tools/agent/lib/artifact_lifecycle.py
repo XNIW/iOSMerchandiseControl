@@ -28,6 +28,10 @@ class Hold(Exception):
     pass
 
 
+class LiveXcodeConsumers(Hold):
+    """Only this transient condition is eligible for a bounded release retry."""
+
+
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
@@ -919,8 +923,10 @@ class Registry:
             if lease["nonce"] != owner["lease_nonce"]:
                 raise Hold("Xcode lease nonce changed")
             if args.action == "lease-release":
-                if lease["run"] != run["token"] or not self.quiescent(run, for_cleanup=False):
-                    raise Hold("Xcode lease still has consumers or a different owner")
+                if lease["run"] != run["token"]:
+                    raise Hold("Xcode lease has a different owner")
+                if not self.quiescent(run, for_cleanup=False):
+                    raise LiveXcodeConsumers("Xcode lease still has consumers")
                 path.unlink()
                 return
             if live(owner["owner"]) or not self.quiescent(owner):
@@ -1271,6 +1277,26 @@ def execute(reg, args):
     return 124 if timed_out else (128 - raw if raw < 0 else raw)
 
 
+def release_when_idle(reg, args):
+    # ibtoold can outlive a successful build. Do not lose the lease, kill a
+    # consumer, or hold the registry lock while waiting for the tool to exit.
+    if not 0 <= args.wait_seconds <= 180:
+        raise Hold("Invalid Xcode lease release timeout")
+    deadline = time.monotonic() + args.wait_seconds
+    delay = 1
+    while True:
+        try:
+            with reg.exclusive():
+                reg.lease(args)
+            return
+        except LiveXcodeConsumers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 15)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", required=True)
@@ -1319,8 +1345,10 @@ def main():
     i.add_argument("--run", required=True)
     i.add_argument("--code", type=int, required=True)
     sub.add_parser("quiescent").add_argument("--run", required=True)
-    for action in ("lease-acquire", "lease-release"):
-        sub.add_parser(action).add_argument("--run", required=True)
+    sub.add_parser("lease-acquire").add_argument("--run", required=True)
+    release = sub.add_parser("lease-release")
+    release.add_argument("--run", required=True)
+    release.add_argument("--wait-seconds", type=int, default=0)
     c = sub.add_parser("cleanup")
     c.add_argument("--apply", action="store_true")
     x = sub.add_parser("exec")
@@ -1332,6 +1360,9 @@ def main():
         reg = Registry(args.root)
         if args.action == "exec":
             return execute(reg, args)
+        if args.action == "lease-release":
+            release_when_idle(reg, args)
+            return 0
         with reg.exclusive():
             if args.action == "begin":
                 print(reg.begin(args))

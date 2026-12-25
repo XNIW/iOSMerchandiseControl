@@ -1115,7 +1115,7 @@ mc_ios_acquire_xcode_lock() {
 
 mc_ios_release_xcode_lock() {
   if [[ -n "${MC_IOS_XCODE_LOCK:-}" && -n "${MC_ARTIFACT_RUN:-}" ]]; then
-    mc_artifact_call lease-release --run "$MC_ARTIFACT_RUN" || return "$MC_EXIT_BLOCKED"
+    mc_artifact_call lease-release --run "$MC_ARTIFACT_RUN" --wait-seconds 150 || return "$MC_EXIT_BLOCKED"
   fi
   MC_IOS_XCODE_LOCK=""
 }
