@@ -1977,6 +1977,7 @@
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testOrchestratorAcceptsVerifiedTerminalCommitAfterOuterCancellation",
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testOrchestratorPreservesRecoveryPhaseUntilExplicitRetryCTA",
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testOutboxOnlyPushDrainsWithoutFreshEntityMutation",
+        "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testQuietCatalogReviewStillRequiresSyncAndNeverMasksAdditionalWork",
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testRecoveryRequiredUsesExplicitRetryAndBoundedSafeAutomaticResumeSources",
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testRemoteProductUpdatesAreShopScopedAndReadBackChecked",
         "iOSMerchandiseControlTests/Task119AutomaticArchitectureTests/testSameScopeJournalAdmitsOnlyExactPushThenRecoveryThroughFacade",

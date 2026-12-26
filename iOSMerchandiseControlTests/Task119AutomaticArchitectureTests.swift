@@ -14,6 +14,37 @@ final class Task119AutomaticArchitectureTests: XCTestCase {
         return try String(contentsOf: url, encoding: .utf8)
     }
 
+    func testQuietCatalogReviewStillRequiresSyncAndNeverMasksAdditionalWork() {
+        let reviews = LocalPendingChangeSnapshot(pendingCatalogChangeCount: 1, staleBaselineCount: 1)
+        let input = SyncDecisionInputSnapshot(triggerSource: .remoteSyncEvent, isAuthenticated: true,
+            ownerUserID: UUID(), ownerStoreBindingResolution: .matched, accountBindingMatches: true,
+            networkStatus: .satisfied, pendingLocalChanges: reviews, pendingOutboxCount: 0,
+            requiresBootstrap: false, requiresFullRecovery: false, hasRecoveryDrift: false,
+            hasRealtimeEvent: true, isSyncBusy: false, hasStateReadFailure: false, requestsLightReconcile: false)
+        XCTAssertTrue(input.hasOnlyStaleCatalogReviews)
+        XCTAssertTrue(input.hasPendingLocalChanges)
+        XCTAssertEqual(SyncDecisionEngine.decide(input.input), .sequence([.drainEvents, .pushPending, .drainEvents]))
+        let additionalWork: [(inout SyncDecisionInputSnapshot) -> Void] = [
+            { $0.pendingLocalChanges.pendingCatalogChangeCount += 1 },
+            { $0.pendingLocalChanges.pendingProductPriceChangeCount += 1 },
+            { $0.pendingLocalChanges.pendingHistorySessionChangeCount += 1 },
+            { $0.pendingLocalChanges.blockedCount += 1 },
+            { $0.pendingLocalChanges.sentCount += 1 },
+            { $0.pendingLocalChanges.isCapped = true },
+            { $0.pendingOutboxCount = 1 },
+            { $0.hasStateReadFailure = true },
+            { $0.requiresBootstrap = true },
+            { $0.requiresFullRecovery = true },
+            { $0.hasRecoveryDrift = true },
+            { $0.isSyncBusy = true }
+        ]
+        for add in additionalWork {
+            var other = input
+            add(&other)
+            XCTAssertFalse(other.hasOnlyStaleCatalogReviews)
+        }
+    }
+
     func testAutomaticCoreSourcesDoNotReferenceManualBoundaryTypes() throws {
         let files = [
             "iOSMerchandiseControl/Sync/Automatic/Core/AutomaticSyncRuntimeFacade.swift",

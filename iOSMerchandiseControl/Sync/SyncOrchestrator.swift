@@ -711,7 +711,7 @@ final class SyncOrchestrator: ObservableObject {
             Task144RootObservation.recordScopeReplacementPhase("foreground.decision.enter")
 #endif
 // TASK145_C2_ADMISSION_END foreground.decision.enter
-            let (decidedAction, hasPendingLocalChanges, decidedBootstrapJournal) = await decideAction(
+            let (decidedAction, decisionSnapshot, decidedBootstrapJournal) = await decideAction(
                 source: source,
                 forceLightReconcile: forceIncremental
             )
@@ -785,7 +785,7 @@ final class SyncOrchestrator: ObservableObject {
                 }
                 // Pending work still needs qualification when the decision is
                 // temporarily blocked/busy. Pure bootstrap remains independent.
-                if hasPendingLocalChanges,
+                if decisionSnapshot.hasPendingLocalChanges,
                    beganWithoutBodyProof || !Task126OwnerStoreGate.hasCurrentLocalBodyProof(controller.modelContainer) {
                     pendingPopulatedQualificationScope = capturedPopulatedScope
                     deferForegroundCheck(source: .rootForeground, forceIncremental: forceIncremental)
@@ -1127,7 +1127,11 @@ final class SyncOrchestrator: ObservableObject {
             }
             // The 30-second safety poll and explicit lifecycle/mutation
             // triggers always perform the complete existing decision.
-            if let ownerScope, !hasPendingLocalChanges, !hasDeferredForegroundCheck,
+            // A stale catalog review cannot be sent by another timer tick.
+            // Keep the authorized event-head check, all wake-ups and the
+            // pending state. Never count that review as verified convergence.
+            let reviewOnly = result.status == .noWork && !result.didWork && decisionSnapshot.hasOnlyStaleCatalogReviews
+            if let ownerScope, !decisionSnapshot.hasPendingLocalChanges || reviewOnly, !hasDeferredForegroundCheck,
                !stateStore.recoveryJournalIsPending, result.localWorkReplan == nil,
                result.errorCode == nil, result.failure == nil, result.blockReason == nil,
                result.scheduledRetryAfter == nil,
@@ -1769,7 +1773,7 @@ final class SyncOrchestrator: ObservableObject {
     private func decideAction(
         source: SyncAutomaticTriggerSource,
         forceLightReconcile: Bool
-    ) async -> (action: SyncAction, hasPendingLocalChanges: Bool, bootstrapJournal: AccountRecoveryJournalSnapshot?) {
+    ) async -> (action: SyncAction, snapshot: SyncDecisionInputSnapshot, bootstrapJournal: AccountRecoveryJournalSnapshot?) {
         let snapshot = await decisionInputProvider.makeSnapshot(
             triggerSource: source,
             isAuthenticated: authViewModel.isSignedIn,
@@ -1782,11 +1786,11 @@ final class SyncOrchestrator: ObservableObject {
         // bootstrap and pending work retain precedence; only a local no-op is
         // upgraded to the bounded reconciliation path.
         if forceLightReconcile, action == .noOp {
-            return (.lightReconcile, snapshot.hasPendingLocalChanges, nil)
+            return (.lightReconcile, snapshot, nil)
         }
         let bootstrapJournal = action == .bootstrap && snapshot.pendingRecoveryJournal?.mode == .sameScopeRecovery
             ? snapshot.pendingRecoveryJournal : nil
-        return (action, snapshot.hasPendingLocalChanges, bootstrapJournal)
+        return (action, snapshot, bootstrapJournal)
     }
 
     private func acceptsLocalWorkReplan(_ deferral: SyncIncrementalLocalWorkDeferral,

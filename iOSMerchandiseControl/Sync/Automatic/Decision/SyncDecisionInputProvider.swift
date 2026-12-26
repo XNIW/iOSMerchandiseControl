@@ -31,6 +31,18 @@ nonisolated struct SyncDecisionInputSnapshot: Equatable, Sendable {
             || pendingOutboxCount > 0
     }
 
+    /// Only affects the next periodic signal after a completed no-work pass.
+    /// Reviews still count as pending for decision, readiness and recovery.
+    var hasOnlyStaleCatalogReviews: Bool {
+        let changes = pendingLocalChanges
+        return !hasStateReadFailure && !isSyncBusy && !requiresBootstrap && !requiresFullRecovery
+            && !hasRecoveryDrift && pendingRecoveryJournal == nil && pendingOutboxCount == 0
+            && changes.pendingCatalogChangeCount > 0
+            && changes.pendingCatalogChangeCount == changes.staleBaselineCount
+            && changes.pendingProductPriceChangeCount == 0 && changes.pendingHistorySessionChangeCount == 0
+            && changes.blockedCount == 0 && changes.sentCount == 0 && !changes.isCapped
+    }
+
     var input: SyncDecisionInput {
         SyncDecisionInput(
             trigger: triggerSource.syncTrigger,
