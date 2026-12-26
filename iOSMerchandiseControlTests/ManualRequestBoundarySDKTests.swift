@@ -7,11 +7,32 @@ import XCTest
 /// by URLProtocol; these tests do not establish native TEST acceptance.
 @MainActor
 final class ManualRequestBoundarySDKTests: XCTestCase {
-    func testConfiguredCatalogCannotFallBackToSeparatePriceWrites() throws {
+    func testConfiguredCatalogCannotFallBackToSeparatePriceWrites() async throws {
         let f = try ManualBoundaryFixture(); defer { f.close() }
-        let service = CatalogConflictResolutionService(remote: f.catalogAdapter())
+        let adapter = f.catalogAdapter()
+        let service = CatalogConflictResolutionService(remote: adapter)
         XCTAssertFalse(service.writesIndependentPrices)
         XCTAssertEqual(f.recorder.requests.count, 0)
+        let operation = try CatalogProductOperation(changeID: UUID().uuidString,
+            device: f.scope.deviceInstallID, date: Date())
+        let payload = SyncAutomaticProductUpdatePayload(barcode: nil, itemNumber: nil, productName: nil,
+            secondProductName: nil, purchasePrice: nil, retailPrice: 1950, supplierID: nil,
+            categoryID: nil, stockQuantity: nil, deletedAt: nil)
+        let version = SyncCatalogConditionalVersion(expectedUpdatedAt: "2026-12-25T09:00:00.000001Z",
+                                                     expectedDeletedAt: nil)
+        f.recorder.status = 404
+        f.recorder.response = Data(#"{"code":"PGRST202","message":"Unavailable"}"#.utf8)
+        do {
+            _ = try await Task126OwnerStoreGate.withAutomaticScope(f.scope) {
+                try await adapter.applyProduct(id: f.rowID, operation: operation, payload: payload,
+                    expectedVersion: version, changedFields: ["retailPrice"])
+            }
+            XCTFail("Missing contract cannot acknowledge a product")
+        } catch let error as PostgrestError {
+            XCTAssertEqual(error.code, "PGRST202")
+        }
+        XCTAssertFalse(service.writesIndependentPrices)
+        XCTAssertEqual(f.recorder.requests.map { $0.url?.path }, ["/rest/v1/rpc/mobile_catalog_product_contract_v1"])
     }
 
     func testUnversionedProductWritesCannotReachManualSDK() async throws {
