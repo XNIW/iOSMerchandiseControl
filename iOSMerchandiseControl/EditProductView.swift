@@ -1304,6 +1304,7 @@ struct EditProductView: View {
                 // in the parent intent. Publishing a second independent child would
                 // apply the proposal even after the operator chose the remote price.
                 let priceChanges = target.remoteID != nil && operation == .update
+                    && conflictResolutionService?.writesIndependentPrices != true
                     ? [] : createPriceHistoryIfNeeded(
                     for: target,
                     oldPurchase: oldPurchase,

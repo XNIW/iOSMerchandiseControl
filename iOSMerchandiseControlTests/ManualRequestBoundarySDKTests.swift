@@ -7,6 +7,13 @@ import XCTest
 /// by URLProtocol; these tests do not establish native TEST acceptance.
 @MainActor
 final class ManualRequestBoundarySDKTests: XCTestCase {
+    func testConfiguredCatalogCannotFallBackToSeparatePriceWrites() throws {
+        let f = try ManualBoundaryFixture(); defer { f.close() }
+        let service = CatalogConflictResolutionService(remote: f.catalogAdapter())
+        XCTAssertFalse(service.writesIndependentPrices)
+        XCTAssertEqual(f.recorder.requests.count, 0)
+    }
+
     func testUnversionedProductWritesCannotReachManualSDK() async throws {
         let f = try ManualBoundaryFixture(); defer { f.close() }
         let payload = SupabaseManualPushProductUpdatePayload(barcode: nil, itemNumber: nil,

@@ -3920,7 +3920,13 @@ struct DatabaseView: View {
                 ProgressView()
             }
         }
-        .task(id: request) { await updateCatalog(request) }
+        // A save and a qualification change can land in the same frame.
+        // SwiftUI may schedule the task with the earlier closure. Read the
+        // live request on entry, then fence every result against that request.
+        .task(id: request) {
+            guard !Task.isCancelled, isCurrentModelGeneration else { return }
+            await updateCatalog(pageRequest)
+        }
     }
 
     // Keep a single List across the transition from the initial @Query

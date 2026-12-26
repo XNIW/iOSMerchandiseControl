@@ -277,6 +277,7 @@ struct ProductPriceHistoryView: View {
     }
 
     private struct AddProductPriceView: View {
+        @Environment(\.catalogConflictResolutionService) private var historyService
         @Environment(\.modelContext) private var context
         @Environment(\.dismiss) private var dismiss
 
@@ -422,6 +423,7 @@ struct ProductPriceHistoryView: View {
                         context: freshContext,
                         ownerUserID: pendingOwnerUserID
                     )
+                    let coupled = freshProduct.remoteID != nil && historyService?.writesIndependentPrices != true
                     if !changedFields.isEmpty {
                         let proposal = try accumulator.recordProductChange(
                             product: freshProduct,
@@ -430,14 +432,14 @@ struct ProductPriceHistoryView: View {
                             changedFields: changedFields,
                             baselineFingerprintHash: baselineFingerprint
                         )
-                        if freshProduct.remoteID != nil {
+                        if coupled {
                             guard let proposal else { throw Task126OwnerStoreGateError.localRemoteConflictRequiresReview }
                             proposal.priceEffectiveAt = effectiveAt
                         }
                     }
                     // An explicit history-only entry has its own intent. A changed
                     // cloud price belongs exclusively to the conditional parent.
-                    if freshProduct.remoteID == nil || changedFields.isEmpty {
+                    if !coupled || changedFields.isEmpty {
                         let history = ProductPrice(
                             type: selectedType,
                             price: value,

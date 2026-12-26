@@ -487,6 +487,12 @@ nonisolated enum LocalCatalogConflictResolutionStore {
 @MainActor
 final class CatalogConflictResolutionService {
     private let remote: any SyncAutomaticCatalogIncrementalReading
+
+    // Only an explicitly composed legacy dual-domain writer owns a separate
+    // price intent. An unavailable server never changes the configured writer.
+    var writesIndependentPrices: Bool {
+        remote is any SyncAutomaticProductPriceRemoteWriting && !(remote is any ReceiptedCatalogRemote)
+    }
     private let defaults: UserDefaults
     private static let processEpoch = UUID()
 

@@ -592,6 +592,7 @@
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testActualPriceSDKBodyIsPersistableByteForByteImmediatelyBeforeSingleHTTP",
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testAmbiguousTransportFailureDoesNotReplayOrProduceRows",
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testCancellationDuringFinalHeldAuthNeverRunsCASOrBusinessHTTP",
+        "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testConfiguredCatalogCannotFallBackToSeparatePriceWrites",
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testCreateUsesInsertIfAbsentAndNeverMergesOverExistingProduct",
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testDurableCASCallbackFailurePreventsHTTP",
         "iOSMerchandiseControlTests/ManualRequestBoundarySDKTests/testFinalAuthOwnerMismatchDoesNotReachCASOrBusinessHTTP",
