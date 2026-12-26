@@ -8255,6 +8255,139 @@ final class AtomicGenerationRecoverySnapshotPullServiceTests: XCTestCase {
         XCTAssertEqual(try context.fetch(FetchDescriptor<LocalPendingChange>()).filter { !$0.status.isTerminal }.count, 2)
     }
 
+    func testDisputedArchivePermitsOnlyOneQualifiedRecoveryAfterRelaunch() async throws {
+        let (fixture, _, _, _) = try await makeDisputedArchive()
+        let store = AccountBindingStore(defaults: fixture.defaults)
+        let manifest = try XCTUnwrap(fixture.controller.activeManifest)
+        XCTAssertTrue(store.beginSameScopeRecovery(accountHash: manifest.accountHash, storeIdentity: manifest.storeIdentity,
+            reason: "sync_event_dirty_local", deviceIdentityHash: manifest.deviceIdentityHash))
+        let identity = SyncOrchestrator.automaticRecoveryResumeIdentity(for: try XCTUnwrap(store.pendingRecoveryJournal))
+        let start = Date()
+        func runtime() -> SyncStateStore {
+            SyncStateStore(defaults: fixture.defaults, retryJitter: { 1 },
+                storeGenerationController: fixture.controller, recoveryProcessEpoch: UUID())
+        }
+        let old = runtime()
+        let claim = try XCTUnwrap(old.claimAutomaticRecoveryAttempt(identity: identity, now: start))
+        let stage = UUID()
+        XCTAssertTrue(store.recordPendingRecoveryStaging(accountHash: manifest.accountHash, storeIdentity: manifest.storeIdentity,
+            deviceIdentityHash: manifest.deviceIdentityHash, generationID: stage))
+        XCTAssertTrue(store.recordPendingRecoveryVerified(accountHash: manifest.accountHash, storeIdentity: manifest.storeIdentity,
+            deviceIdentityHash: manifest.deviceIdentityHash, generationID: stage,
+            checkpointDigest: manifest.checkpoint.checkpointDigest, watermark: try XCTUnwrap(manifest.checkpoint.maxEventID),
+            baselineRunID: UUID()))
+        let failure = SyncAutomaticRunResult.failed(errorCode: "activationReadBackFailed",
+            failure: AutomaticSyncFailure(disposition: .stable, category: .integrity))
+        old.recordRunResult(failure, preserveRecoveryRequired: true, automaticRecoveryClaim: claim, now: start)
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID,
+            defaults: fixture.defaults, allowsPendingSameScopeRecovery: true)
+        let qualified = await fixture.controller.awaitLocalBodyQualification()
+        XCTAssertTrue(qualified)
+        let due = start.addingTimeInterval(3)
+        XCTAssertEqual(old.automaticRecoveryAttemptEligibility(identity: identity, now: due, archiveScope: scope), .exhausted)
+        let fresh = runtime()
+        XCTAssertEqual(fresh.automaticRecoveryAttemptEligibility(identity: identity, now: due), .exhausted)
+        XCTAssertNil(fresh.claimAutomaticRecoveryAttempt(identity: identity, now: start, archiveScope: scope))
+        let errorKey = "sync.runtime.orchestrator.lastRunErrorCode"
+        fixture.defaults.set("other", forKey: errorKey)
+        XCTAssertNil(fresh.claimAutomaticRecoveryAttempt(identity: identity, now: due, archiveScope: scope))
+        fixture.defaults.set("activationReadBackFailed", forKey: errorKey)
+        let retry = try XCTUnwrap(fresh.claimAutomaticRecoveryAttempt(identity: identity, now: due, archiveScope: scope))
+        XCTAssertEqual(retry.attemptInWindow, 2)
+        fresh.recordRunResult(failure, preserveRecoveryRequired: true, automaticRecoveryClaim: retry, now: due)
+        XCTAssertNil(runtime().claimAutomaticRecoveryAttempt(identity: identity, now: due.addingTimeInterval(300), archiveScope: scope))
+        XCTAssertEqual(store.pendingRecoveryJournal?.generationID, stage)
+    }
+
+    func testDisputedArchiveRejectsMissingVersionAttemptedOrSubstitutedIntent() async throws {
+        let (fixture, _, _, _) = try await makeDisputedArchive()
+        let container = fixture.controller.modelContainer
+        let scope = try Task126OwnerStoreGate.captureAutomaticScope(ownerUserID: fixture.ownerUserID, defaults: fixture.defaults)
+        let context = ModelContext(container)
+        let change = try XCTUnwrap(context.fetch(FetchDescriptor<LocalPendingChange>()).first)
+        let version = try XCTUnwrap(change.baseRemoteUpdatedAt)
+        let key = change.idempotencyKey
+        XCTAssertTrue(try SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: container, scope: scope))
+        change.baseRemoteUpdatedAt = nil
+        try context.save()
+        XCTAssertFalse(try SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: container, scope: scope))
+        change.baseRemoteUpdatedAt = version
+        change.lastAttemptAt = Date()
+        try context.save()
+        XCTAssertFalse(try SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: container, scope: scope))
+        change.lastAttemptAt = nil
+        change.idempotencyKey = UUID().uuidString.lowercased()
+        try context.save()
+        XCTAssertFalse(try SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: container, scope: scope))
+        change.idempotencyKey = key
+        change.ownerUserID = UUID().uuidString.lowercased()
+        try context.save()
+        XCTAssertFalse(try SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: container, scope: scope))
+    }
+
+    private func makeDisputedArchive() async throws
+        -> (AtomicRecoveryFixture, RemoteInventoryProductRow, RemoteInventoryProductPriceRow, LocalPendingChangeCASToken) {
+        let fixture = try makeFixture()
+        let row = localAvailabilityProduct(fixture: fixture)
+        let price = RemoteInventoryProductPriceRow(id: UUID(), ownerUserID: fixture.ownerUserID,
+            shopID: fixture.shopID, productID: row.id, type: "retail", price: 12, priceCanonical: "12",
+            effectiveAt: "2026-07-21 12:00:00", source: "TEST_ARCHIVE", note: nil,
+            createdAt: "2026-07-21 12:00:00", updatedAt: "2026-07-21T12:00:00.000000Z")
+        let first = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 41,
+            seed: "before-dispute", products: [row], prices: [price])
+        _ = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [first, first], productRows: [row], priceRows: [price]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        let store = AccountBindingStore(defaults: fixture.defaults)
+        let binding = try XCTUnwrap(store.currentBinding)
+        let intent = try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: fixture.controller.modelContainer,
+            ownerUserID: fixture.ownerUserID, defaults: fixture.defaults) { context in
+            let product = try XCTUnwrap(context.fetch(FetchDescriptor<Product>()).first)
+            let accumulator = LocalPendingChangeAccumulator(context: context, ownerUserID: fixture.ownerUserID,
+                storeIdentity: binding.storeIdentity)
+            let change = try XCTUnwrap(accumulator.recordProductChange(product: product, operation: .delete,
+                origin: .manualCatalogSave, changedFields: ["tombstone"],
+                baselineFingerprintHash: LocalPendingChangeLogicalKey.productFingerprintHash(product)))
+            try accumulator.supersedeProductPriceChanges(for: product)
+            change.status = .staleBaseline
+            context.delete(product)
+            try context.save()
+            return LocalPendingChangeCASToken(change)
+        }
+        return (fixture, row, price, intent)
+    }
+
+    func testSameScopeRecoveryKeepsDisputedArchiveAndItsPriceCascadeAfterReopen() async throws {
+        let (fixture, row, price, intent) = try await makeDisputedArchive()
+        let store = AccountBindingStore(defaults: fixture.defaults)
+        let binding = try XCTUnwrap(store.currentBinding)
+        let other = RemoteInventoryProductRow(id: UUID(), ownerUserID: fixture.ownerUserID, shopID: fixture.shopID,
+            barcode: "000012", itemNumber: nil, productName: "Independent", secondProductName: nil, purchasePrice: nil,
+            retailPrice: 1300, supplierID: nil, categoryID: nil, stockQuantity: nil,
+            updatedAt: "2026-07-21T12:05:00.000000Z", deletedAt: nil)
+        let rows = [row, other].sorted { $0.id.uuidString < $1.id.uuidString }
+        let next = try makeCatalogPriceCheckpoint(fixture: fixture, maxEventID: 43,
+            seed: "after-dispute", products: rows, prices: [price])
+        let oldGeneration = try XCTUnwrap(fixture.controller.activeManifest?.generationID)
+        XCTAssertTrue(store.beginSameScopeRecovery(accountHash: binding.accountHash, storeIdentity: binding.storeIdentity,
+            reason: "sync_event_dirty_local", deviceIdentityHash: DeviceInstallIDStore.identityHash(for: fixture.deviceInstallID)))
+        let summary = try await makeService(fixture: fixture, transport: AtomicRecoveryTestTransport(
+            ownerUserID: fixture.ownerUserID, checkpoints: [next, next], productRows: rows, priceRows: [price]))
+            .recoverFromRemoteSnapshot(ownerUserID: fixture.ownerUserID)
+        XCTAssertTrue(summary.completedRecoveryJournal)
+        XCTAssertNil(store.pendingRecoveryJournal)
+        let reopened = try reopenFixture(fixture)
+        XCTAssertNotEqual(reopened.controller.activeManifest?.generationID, oldGeneration)
+        let qualified = await reopened.controller.awaitLocalBodyQualification()
+        XCTAssertTrue(qualified)
+        let context = ModelContext(reopened.controller.modelContainer)
+        let changes = try context.fetch(FetchDescriptor<LocalPendingChange>())
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertTrue(intent.matches(try XCTUnwrap(changes.first)))
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Product>()).map(\.remoteID), [other.id])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<ProductPrice>()), 0)
+    }
+
     func testAcknowledgedNewPriceThenOwnedParentDeleteRemainsQualifiedAfterReopen() async throws {
         let fixture = try await makeAcknowledgedPriceQualificationFixture()
         try Task126OwnerStoreGate.withLocalMutationFence(modelContainer: fixture.controller.modelContainer,

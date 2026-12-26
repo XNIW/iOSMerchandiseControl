@@ -9,6 +9,56 @@ import SwiftData
 nonisolated enum SameScopeRecoveryLocalWorkTransfer {
     private static let limit = LocalPendingChangeAccumulator.defaultMaxActiveChanges
 
+    // An archive removes the product and its prices in the same local transaction.
+    // Only the original, unattempted intent can stand in for that missing graph.
+    private static func archiveID(_ change: LocalPendingChange, scope: Task126VerifiedOwnerStoreScope) -> UUID? {
+        guard change.entityKindRaw == "product", change.operationRaw == "delete",
+              change.originRaw == "manualCatalogSave", change.changedFieldsRaw == "tombstone",
+              change.statusRaw == "staleBaseline" || change.statusRaw == "pending",
+              change.recordSchemaVersion == 1, change.lastAttemptAt == nil,
+              change.supersededByChangeID == nil, change.priceEffectiveAt == nil,
+              change.baseVersion == nil, change.baseEventId == nil,
+              let base = change.baseRemoteUpdatedAt, base.timeIntervalSince1970.isFinite,
+              let id = change.entityRemoteID, change.entityRemoteIDRaw == id.uuidString.lowercased(),
+              change.logicalKey == LocalPendingChangeLogicalKey.remoteEntity(kind: .product, remoteID: id),
+              UUID(uuidString: change.changeID)?.uuidString.lowercased() == change.changeID,
+              change.idempotencyKey == change.changeID,
+              let hash = change.baselineFingerprintHash, hash == change.intendedFingerprintHash,
+              hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              change.ownerUserID == scope.ownerUserID.uuidString.lowercased(), change.ownerHash == scope.accountHash,
+              change.storeId == scope.storeIdentity.storeId, change.localStoreId == scope.storeIdentity.localStoreId,
+              change.syncProtocolVersion == scope.storeIdentity.syncProtocolVersion,
+              change.schemaVersion == scope.storeIdentity.schemaVersion,
+              change.storeEpoch == scope.storeIdentity.storeEpoch else { return nil }
+        return id
+    }
+
+    /// Read-only preflight for an older process blocked before publication.
+    /// The transfer independently rechecks the full graph under both fences.
+    static func hasDisputedArchive(in active: ModelContainer, scope: Task126VerifiedOwnerStoreScope) throws -> Bool {
+        let context = ModelContext(active)
+        var descriptor = FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
+            $0.entityKindRaw == "product" && $0.operationRaw == "delete" && $0.statusRaw == "staleBaseline"
+        })
+        descriptor.fetchLimit = 2
+        let archives = try context.fetch(descriptor)
+        guard archives.count == 1, let archive = archives.first, let id = archiveID(archive, scope: scope) else { return false }
+        let key = archive.logicalKey
+        let changeID = archive.changeID
+        let remoteID: UUID? = id
+        let other = FetchDescriptor<LocalPendingChange>(predicate: #Predicate {
+            $0.logicalKey == key && $0.statusRaw != "superseded" && $0.statusRaw != "acknowledged"
+        })
+        guard try context.fetchCount(other) == 1,
+              try context.fetchCount(FetchDescriptor<Product>(predicate: #Predicate { $0.remoteID == remoteID })) == 0,
+              try context.fetchCount(FetchDescriptor<SyncEventOutboxEntry>(predicate: #Predicate { $0.id == changeID })) == 0,
+              try !ManualPendingAtomicRequestStore.protectedChangeIDs(context: context).contains(changeID),
+              try !LocalCatalogConflictResolutionStore.receipts(context: context).contains(where: {
+                  $0.1.resolvedChangeIDs.contains(changeID) || $0.1.decision.successor?.changeID == changeID
+              }) else { return false }
+        return true
+    }
+
     static func apply(
         from active: ModelContainer, to staging: ModelContainer,
         scope: Task126VerifiedOwnerStoreScope, sourceGenerationID: UUID? = nil, stagingGenerationID: UUID
@@ -144,7 +194,23 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
         }
         let wantedSupplierKeys = Set(suppliers.keys)
         let wantedCategoryKeys = Set(categories.keys)
-        let wantedProductKeys = Set(products.keys)
+        var archives: [String: LocalPendingChange] = [:]
+        for change in grouped[.product] ?? [] where products[change.logicalKey] == nil {
+            guard sourceGenerationID != nil, archiveID(change, scope: scope) != nil,
+                  sealedByChangeID[change.changeID] == nil, !protectedManual.contains(change.changeID),
+                  !reservedSuccessors.contains(change.changeID), archives[change.logicalKey] == nil
+            else { throw SyncStoreGenerationError.activationReadBackFailed }
+            archives[change.logicalKey] = change
+        }
+        if !archives.isEmpty {
+            let removedIDs = Set(archives.values.compactMap(\.entityRemoteID))
+            for change in grouped[.product] ?? [] where archives[change.logicalKey] == nil {
+                if let id = change.entityRemoteID, removedIDs.contains(id) {
+                    throw SyncStoreGenerationError.activationReadBackFailed
+                }
+            }
+        }
+        let wantedProductKeys = Set(products.keys).union(archives.keys)
         let wantedPriceKeys = Set(prices.keys)
         let wantedHistoryKeys = Set(histories.keys)
         var targetSuppliers: [String: Supplier] = [:]
@@ -162,7 +228,10 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
         } }
         if !wantedProductKeys.isEmpty { try scan(Product.self, context: destination, sort: [SortDescriptor(\Product.barcode)]) { row in
             let key = LocalPendingChangeLogicalKey.product(remoteID: row.remoteID, barcode: row.barcode)
-            if wantedProductKeys.contains(key) { targetProducts[key] = row }
+            if wantedProductKeys.contains(key) {
+                guard targetProducts[key] == nil else { throw SyncStoreGenerationError.activationReadBackFailed }
+                targetProducts[key] = row
+            }
         } }
         if !wantedPriceKeys.isEmpty { try scan(ProductPrice.self, context: destination, sort: [SortDescriptor(\ProductPrice.createdAt)]) { row in
             guard let product = row.product else { throw SyncStoreGenerationError.activationReadBackFailed }
@@ -181,6 +250,18 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
             let copy = copyChange(original)
             destination.insert(copy)
             copiedChanges[original.changeID] = copy
+        }
+        // Preserve the verified ledger and the request's original version. Hide
+        // only the matching staged projection. Never turn a conflict into a write.
+        for (key, archive) in archives {
+            guard let target = targetProducts.removeValue(forKey: key), target.remoteID == archive.entityRemoteID,
+                  let copy = copiedChanges[archive.changeID], let base = archive.baseRemoteUpdatedAt,
+                  let version = target.remoteUpdatedAt else { throw SyncStoreGenerationError.activationReadBackFailed }
+            if target.remoteDeletedAt != nil || abs(base.timeIntervalSince(version)) >= 0.000001
+                || LocalPendingChangeLogicalKey.productFingerprintHash(target) != archive.baselineFingerprintHash {
+                copy.status = .staleBaseline
+            }
+            destination.delete(target)
         }
         for (key, original) in suppliers {
             let changes = (grouped[.supplier] ?? []).filter { $0.logicalKey == key }
@@ -315,7 +396,7 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
             switch change.entityKind {
             case .supplier: found = suppliers[change.logicalKey] != nil
             case .productCategory: found = categories[change.logicalKey] != nil
-            case .product: found = products[change.logicalKey] != nil
+            case .product: found = products[change.logicalKey] != nil || archives[change.logicalKey] === change
             case .productPrice: found = prices[change.logicalKey] != nil
             case .historySession: found = histories[change.logicalKey] != nil
             case .importBatch: found = false // A cap marker cannot prove an unbounded import's complete intent.
@@ -367,6 +448,16 @@ nonisolated enum SameScopeRecoveryLocalWorkTransfer {
         }
         try destination.save()
         let readBack = ModelContext(staging)
+        if !archives.isEmpty {
+            let ids = archives.values.compactMap(\.entityRemoteID)
+            for start in stride(from: 0, to: ids.count, by: 128) {
+                let batch = Array(ids.dropFirst(start).prefix(128)).map { Optional($0) }
+                let hidden = FetchDescriptor<Product>(predicate: #Predicate { batch.contains($0.remoteID) })
+                guard try readBack.fetchCount(hidden) == 0 else { throw SyncStoreGenerationError.activationReadBackFailed }
+            }
+            let orphans = FetchDescriptor<ProductPrice>(predicate: #Predicate { $0.product == nil })
+            guard try readBack.fetchCount(orphans) == 0 else { throw SyncStoreGenerationError.activationReadBackFailed }
+        }
         var readBackChanges = FetchDescriptor<LocalPendingChange>()
         readBackChanges.fetchLimit = 2 * limit + 1
         let saved = try readBack.fetch(readBackChanges)

@@ -721,9 +721,40 @@ final class SyncStateStore: ObservableObject {
         return readBack.finalization.storeIdentity.hasSameProvenance(as: record.finalization.storeIdentity)
     }
 
+    // A previous process may have required a product body for an owned
+    // archive even though the body was removed by the Save itself. Reopen
+    // exactly that first failed verification once. Never reset the attempt
+    // record or authorize a write, an ambiguous outcome or a published retry.
+    private func canResumeDisputedArchive(_ record: SyncAutomaticRecoveryAttemptRecord,
+        scope: Task126VerifiedOwnerStoreScope?) -> Bool {
+        guard let scope, record.schemaVersion == 4, record.totalAttempts == 1,
+              let completed = record.lastCompletedAt, record.failure?.disposition == .stable,
+              record.failure?.category == .integrity, record.legacyContinuation == nil,
+              let lifecycle = record.lifecycle, lifecycle.operation == .automatic, lifecycle.state == .blocked,
+              lifecycle.phase == .prepared, lifecycle.generationID == nil, lifecycle.originPayload == nil,
+              lifecycle.processEpoch != recoveryProcessEpoch, !Self.liveRecoveryInvocations.contains(record.invocationID),
+              defaults.string(forKey: "\(keyPrefix).lastRunErrorCode") == "activationReadBackFailed",
+              defaults.double(forKey: "\(keyPrefix).lastRunCompletedAt") == completed,
+              let journal = pendingRecoveryJournal, journal.mode == .sameScopeRecovery, journal.phase == .verified,
+              journal.replacement == scope.pendingReplacement, journal.deviceIdentityHash == scope.deviceIdentityHash,
+              SyncOrchestrator.automaticRecoveryResumeIdentity(for: journal) == record.identity,
+              let generationID = journal.generationID, journal.baselineRunID != nil, journal.checkpointDigest != nil,
+              let controller = storeGenerationController, controller.loadFailureCode == nil,
+              let manifest = controller.activeManifest, manifest.generationID != generationID,
+              manifest.accountHash == scope.accountHash, manifest.shopID == scope.shopID,
+              manifest.storeIdentity.hasSameProvenance(as: scope.storeIdentity),
+              manifest.deviceIdentityHash == scope.deviceIdentityHash,
+              Task126OwnerStoreGate.permitsSameScopeLocalAccess(modelContainer: controller.modelContainer,
+                  ownerUserID: scope.ownerUserID, defaults: defaults),
+              (try? SameScopeRecoveryLocalWorkTransfer.hasDisputedArchive(in: controller.modelContainer, scope: scope)) == true,
+              (try? Task126OwnerStoreGate.revalidateAutomaticScope(scope, defaults: defaults)) != nil else { return false }
+        return true
+    }
+
     func automaticRecoveryAttemptEligibility(
         identity: String,
-        now: Date = Date()
+        now: Date = Date(),
+        archiveScope: Task126VerifiedOwnerStoreScope? = nil
     ) -> SyncAutomaticRecoveryAttemptEligibility {
         guard Self.isRedactedIdentity(identity), now.timeIntervalSince1970.isFinite else { return .exhausted }
         guard defaults.object(forKey: automaticRecoveryAttemptKey) != nil else {
@@ -747,7 +778,9 @@ final class SyncStateStore: ObservableObject {
         if let continuation = record.legacyContinuation {
             guard legacyContinuationIsCurrent(continuation) else { return .exhausted }
         }
-        guard record.lastCompletedAt != nil, record.failure?.disposition == .transient else { return .exhausted }
+        guard record.lastCompletedAt != nil,
+              record.failure?.disposition == .transient || canResumeDisputedArchive(record, scope: archiveScope)
+        else { return .exhausted }
         let remaining = record.nextAllowedAt - now.timeIntervalSince1970
         return remaining > 0 ? .cooldown(remaining) : .ready
     }
@@ -977,7 +1010,8 @@ final class SyncStateStore: ObservableObject {
 
     func claimAutomaticRecoveryAttempt(identity: String, now: Date = Date(),
         legacyContinuation: SyncLegacyRecoveryContinuation? = nil,
-        reconciliation: SyncRecoveryReconciliation? = nil) -> SyncAutomaticRecoveryAttemptClaim? {
+        reconciliation: SyncRecoveryReconciliation? = nil,
+        archiveScope: Task126VerifiedOwnerStoreScope? = nil) -> SyncAutomaticRecoveryAttemptClaim? {
         if let reconciliation {
             guard legacyContinuation == nil else { return nil }
             return claimRecoveryReconciliation(reconciliation, identity: identity, now: now)
@@ -986,7 +1020,7 @@ final class SyncStateStore: ObservableObject {
         if let legacyContinuation {
             guard self.legacyRecoveryContinuation(identity: identity, now: now) == legacyContinuation else { return nil }
         } else {
-            guard automaticRecoveryAttemptEligibility(identity: identity, now: now) == .ready,
+            guard automaticRecoveryAttemptEligibility(identity: identity, now: now, archiveScope: archiveScope) == .ready,
                   automaticRecoveryAttemptRecord().map({ $0.identity != identity || $0.legacyContinuation == nil }) ?? true else { return nil }
         }
         let previous = automaticRecoveryAttemptRecord()

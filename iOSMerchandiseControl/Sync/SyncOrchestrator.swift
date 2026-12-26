@@ -641,7 +641,8 @@ final class SyncOrchestrator: ObservableObject {
                 case .none:
                     reconciliation = nil
                     legacyContinuation = stateStore.legacyRecoveryContinuation(identity: automaticRecoveryIdentity, now: now())
-                    eligibility = stateStore.automaticRecoveryAttemptEligibility(identity: automaticRecoveryIdentity, now: now())
+                    eligibility = stateStore.automaticRecoveryAttemptEligibility(identity: automaticRecoveryIdentity,
+                        now: now(), archiveScope: scope)
                 }
             }
             switch eligibility {
@@ -916,7 +917,8 @@ final class SyncOrchestrator: ObservableObject {
                                 identity: identity, now: orchestrator.now()) == .ready
                         }
                         recoveryInvocation.claim = orchestrator.stateStore.claimAutomaticRecoveryAttempt(identity: identity,
-                            now: orchestrator.now(), legacyContinuation: legacyContinuation, reconciliation: reconciliation)
+                            now: orchestrator.now(), legacyContinuation: legacyContinuation, reconciliation: reconciliation,
+                            archiveScope: automaticRecoveryScope)
                         return recoveryInvocation.claim != nil
                     }
                 }
